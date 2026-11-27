@@ -194,6 +194,29 @@ impl Platforms {
     }
 }
 
+/// What a user is doing right now, from a presence update.
+#[derive(Debug, Clone, Default, PartialEq)]
+pub struct PresenceInfo {
+    pub status: String,
+    pub platforms: Platforms,
+    pub activity: Option<String>,
+}
+
+impl PresenceInfo {
+    pub fn online(&self) -> bool {
+        !matches!(self.status.as_str(), "" | "offline" | "invisible")
+    }
+
+    pub fn status_text(&self) -> &'static str {
+        match self.status.as_str() {
+            "online" => "Online",
+            "idle" => "Idle",
+            "dnd" => "Do Not Disturb",
+            _ => "Offline",
+        }
+    }
+}
+
 /// The message a reply points at (often partial or missing).
 #[derive(Debug, Clone, Deserialize)]
 pub struct RefMessage {
@@ -208,6 +231,9 @@ pub struct RefMessage {
 #[derive(Debug, Clone, Deserialize)]
 pub struct Message {
     pub id: String,
+    /// Message type: 0 normal, 7 member joined, 19 reply, ...
+    #[serde(rename = "type", default)]
+    pub kind: u8,
     pub channel_id: String,
     #[serde(default)]
     pub guild_id: Option<String>,
@@ -271,7 +297,7 @@ pub fn group_stamp(t: &DateTime<Local>, now: &DateTime<Local>, use_24h: bool) ->
     match days {
         0 => format!("Today at {when}"),
         1 => format!("Yesterday at {when}"),
-        _ => format!("{} {when}", t.format("%d/%m/%Y")),
+        _ => format!("{}, {when}", t.format("%m/%d/%y")),
     }
 }
 

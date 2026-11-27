@@ -1,4 +1,4 @@
-use crate::model::{Message, MessageUpdate, Platforms, User};
+use crate::model::{Message, MessageUpdate, Platforms, PresenceInfo, User};
 use anyhow::{Result, anyhow, bail};
 use futures_util::{SinkExt, Stream, StreamExt};
 use serde_json::{Value, json};
@@ -8,10 +8,17 @@ use tokio_tungstenite::{connect_async, tungstenite::Message as Ws};
 
 const GATEWAY_URL: &str = "wss://gateway.discord.gg/?v=10&encoding=json";
 
+#[derive(Debug, Clone, PartialEq)]
+pub struct Activity {
+    pub name: String,
+    /// Discord application id; lets other people see the game's icon.
+    pub application_id: Option<String>,
+}
+
 #[derive(Debug, Clone)]
 pub enum GatewayCommand {
     /// Set (or clear) the "Playing ..." activity.
-    SetActivity(Option<String>),
+    SetActivity(Option<Activity>),
 }
 
 #[derive(Debug, Clone)]
@@ -23,7 +30,7 @@ pub enum GatewayEvent {
     MessageDelete { channel_id: String, id: String },
     Presence {
         user_id: String,
-        platforms: Platforms,
+        info: PresenceInfo,
     },
     Typing {
         channel_id: String,
@@ -49,10 +56,16 @@ pub fn connect(token: String) -> impl Stream<Item = GatewayEvent> {
     })
 }
 
-fn presence(activity: &Option<String>) -> Value {
+fn presence(activity: &Option<Activity>) -> Value {
     let activities: Vec<Value> = activity
         .iter()
-        .map(|name| json!({ "name": name, "type": 0 }))
+        .map(|a| {
+            let mut v = json!({ "name": a.name, "type": 0 });
+            if let Some(id) = &a.application_id {
+                v["application_id"] = json!(id);
+            }
+            v
+        })
         .collect();
     json!({ "since": null, "activities": activities, "status": "online", "afk": false })
 }
@@ -153,17 +166,40 @@ pub fn parse_platforms(client_status: &Value) -> Platforms {
     }
 }
 
+/// Status, platforms and the main activity from a presence object.
+pub fn parse_presence(d: &Value) -> PresenceInfo {
+    let platforms = parse_platforms(&d["client_status"]);
+    let status = d["status"]
+        .as_str()
+        .map(String::from)
+        .unwrap_or_else(|| if platforms.any() { "online" } else { "offline" }.to_string());
+    let activity = d["activities"].as_array().and_then(|list| {
+        list.iter()
+            .find(|a| a["type"].as_u64() != Some(4))
+            .and_then(|a| a["name"].as_str())
+            .or_else(|| {
+                list.iter()
+                    .find(|a| a["type"].as_u64() == Some(4))
+                    .and_then(|a| a["state"].as_str())
+            })
+            .map(String::from)
+    });
+    PresenceInfo {
+        status,
+        platforms,
+        activity,
+    }
+}
+
 /// Presences included in READY (friends / merged presences), best effort since
 /// the layout differs between account types.
-pub fn parse_ready_presences(d: &Value) -> Vec<(String, Platforms)> {
+pub fn parse_ready_presences(d: &Value) -> Vec<(String, PresenceInfo)> {
     let mut out = Vec::new();
     let mut take = |list: &Value| {
         for p in list.as_array().into_iter().flatten() {
-            let id = p["user_id"]
-                .as_str()
-                .or_else(|| p["user"]["id"].as_str());
+            let id = p["user_id"].as_str().or_else(|| p["user"]["id"].as_str());
             if let Some(id) = id {
-                out.push((id.to_string(), parse_platforms(&p["client_status"])));
+                out.push((id.to_string(), parse_presence(p)));
             }
         }
     };
@@ -175,10 +211,8 @@ pub fn parse_ready_presences(d: &Value) -> Vec<(String, Platforms)> {
 async fn dispatch(payload: &Value, out: &mut futures::channel::mpsc::Sender<GatewayEvent>) {
     let d = payload["d"].clone();
     if payload["t"].as_str() == Some("READY") {
-        for (user_id, platforms) in parse_ready_presences(&d) {
-            let _ = out
-                .send(GatewayEvent::Presence { user_id, platforms })
-                .await;
+        for (user_id, info) in parse_ready_presences(&d) {
+            let _ = out.send(GatewayEvent::Presence { user_id, info }).await;
         }
     }
     let event = match payload["t"].as_str() {
@@ -193,7 +227,7 @@ async fn dispatch(payload: &Value, out: &mut futures::channel::mpsc::Sender<Gate
         }),
         Some("PRESENCE_UPDATE") => d["user"]["id"].as_str().map(|id| GatewayEvent::Presence {
             user_id: id.to_string(),
-            platforms: parse_platforms(&d["client_status"]),
+            info: parse_presence(&d),
         }),
         Some("TYPING_START") => {
             let member = &d["member"];
@@ -230,7 +264,28 @@ mod tests {
         });
         let got = parse_ready_presences(&ready);
         assert_eq!(got.len(), 2);
-        assert!(got[0].1.web && got[1].1.mobile);
+        assert!(got[0].1.platforms.web && got[1].1.platforms.mobile);
+        assert_eq!(got[0].1.status, "online"); // missing status but a platform is online
+    }
+
+    #[test]
+    fn parses_status_and_activity() {
+        let info = parse_presence(&json!({
+            "status": "dnd",
+            "client_status": {"desktop": "dnd"},
+            "activities": [
+                {"type": 4, "name": "Custom Status", "state": "busy"},
+                {"type": 0, "name": "Void Stranger", "application_id": "100"}
+            ]
+        }));
+        assert_eq!(info.status, "dnd");
+        assert_eq!(info.activity.as_deref(), Some("Void Stranger"));
+        assert!(info.online());
+        let only_custom = parse_presence(&json!({
+            "status": "idle", "activities": [{"type": 4, "name": "Custom Status", "state": "afk"}]
+        }));
+        assert_eq!(only_custom.activity.as_deref(), Some("afk"));
+        assert!(!parse_presence(&json!({"status": "offline"})).online());
     }
     use tokio::net::TcpListener;
 
@@ -269,6 +324,7 @@ mod tests {
                     }
                     Some(3) => {
                         assert_eq!(v["d"]["activities"][0]["name"], "VALORANT");
+                        assert_eq!(v["d"]["activities"][0]["application_id"], "42");
                         seen_presence = true;
                     }
                     _ => {}
@@ -290,7 +346,10 @@ mod tests {
         while let Some(event) = rx.next().await {
             match event {
                 GatewayEvent::Connected(cmd) => {
-                    cmd.send(GatewayCommand::SetActivity(Some("VALORANT".into())))
+                    cmd.send(GatewayCommand::SetActivity(Some(Activity {
+                        name: "VALORANT".into(),
+                        application_id: Some("42".into()),
+                    })))
                         .await
                         .unwrap();
                 }

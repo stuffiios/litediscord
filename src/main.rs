@@ -16,7 +16,7 @@ use gateway::{GatewayCommand, GatewayEvent};
 use iced::widget::image::Handle;
 use iced::widget::scrollable::Viewport;
 use iced::widget::{
-    Column, Space, button, checkbox, column, container, image, rich_text, row, scrollable, span,
+    Column, Space, stack, button, checkbox, column, container, image, rich_text, row, scrollable, span,
     text, text_input,
 };
 use iced::{
@@ -24,7 +24,7 @@ use iced::{
     font::{self, Weight},
 };
 use markdown::Block;
-use model::{CH_CATEGORY, Channel, Guild, GuildEmoji, Message, Platforms, User, snowflake};
+use model::{CH_CATEGORY, Channel, Guild, GuildEmoji, Message, PresenceInfo, User, snowflake};
 use std::collections::{HashMap, HashSet};
 use std::time::{Duration, Instant};
 use theme::{NamedTheme, Palette};
@@ -57,6 +57,12 @@ enum Phase {
 enum Section {
     Home,
     Guild(String),
+}
+
+#[derive(Debug, Clone, Copy, PartialEq)]
+enum HomeTab {
+    Online,
+    All,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq)]
@@ -94,7 +100,15 @@ enum Msg {
     Sent(Result<Message, String>),
 
     Gateway(GatewayEvent),
-    GameTick(Option<String>),
+    GameTick(Option<games::Detected>),
+    DetectableLoaded(Option<Vec<u8>>),
+    FriendsLoaded(Result<Vec<User>, String>),
+    SetHomeTab(HomeTab),
+    ShowFriends,
+    OpenDm(String),
+    DmOpened(Result<Channel, String>),
+    DmFilter(String),
+    ToggleCategory(String),
     ToggleGames(bool),
     Tick,
 
@@ -141,7 +155,7 @@ struct App {
     gw: Option<mpsc::Sender<GatewayCommand>>,
     gw_status: String,
 
-    game: Option<String>,
+    game: Option<games::Detected>,
     report_games: bool,
 
     unread_channels: HashSet<String>,
@@ -163,13 +177,18 @@ struct App {
     plugin_settings: HashMap<String, String>,
     plugin_filter: String,
     owners: HashMap<String, String>,
-    platforms: HashMap<String, Platforms>,
+    presence: HashMap<String, PresenceInfo>,
+    friends: Vec<User>,
+    show_friends: bool,
+    home_tab: HomeTab,
+    dm_filter: String,
+    collapsed: HashSet<String>,
     emojis: HashMap<String, GuildEmoji>,
     emoji_guilds: HashSet<String>,
 }
 
 enum Row {
-    Category(String),
+    Category { id: String, name: String },
     Channel(Channel),
 }
 
@@ -196,7 +215,10 @@ fn channel_rows(chs: &[Channel]) -> Vec<Row> {
             continue;
         }
         kids.sort_by_key(pos);
-        rows.push(Row::Category(cat.label()));
+        rows.push(Row::Category {
+            id: cat.id.clone(),
+            name: cat.label(),
+        });
         rows.extend(kids.into_iter().map(|c| Row::Channel(c.clone())));
     }
     rows
@@ -217,7 +239,7 @@ impl App {
             .iter()
             .find(|t| t.name == cfg.theme)
             .map(|t| t.palette)
-            .unwrap_or(Palette::DARK);
+            .unwrap_or(Palette::DISCORD);
 
         let mut app = App {
             phase: Phase::Login,
@@ -257,16 +279,178 @@ impl App {
             plugin_settings: cfg.plugin_settings.clone(),
             plugin_filter: String::new(),
             owners: HashMap::new(),
-            platforms: HashMap::new(),
+            presence: HashMap::new(),
+            friends: Vec::new(),
+            show_friends: true,
+            home_tab: HomeTab::Online,
+            dm_filter: String::new(),
+            collapsed: HashSet::new(),
             emojis: HashMap::new(),
             emoji_guilds: HashSet::new(),
         };
+
+        #[cfg(debug_assertions)]
+        if let Ok(mode) = std::env::var("DISCORD_LITE_DEMO") {
+            app.load_demo(&mode);
+            return (app, Task::none());
+        }
 
         let task = match saved.filter(|t| !t.trim().is_empty()) {
             Some(token) => app.start_login(token),
             None => Task::none(),
         };
-        (app, task)
+        let detect = Task::perform(games::load_detectable(), Msg::DetectableLoaded);
+        (app, Task::batch([task, detect]))
+    }
+
+    /// Debug-only fake data so the UI can be rendered and checked without a login.
+    #[cfg(debug_assertions)]
+    fn load_demo(&mut self, mode: &str) {
+        use serde_json::json;
+        let user = |id: &str, name: &str, global: &str| {
+            json!({"id": id, "username": name, "global_name": global})
+        };
+        let me: User = serde_json::from_value(user("1", "dyingsoon", ")")).unwrap();
+        self.me = Some(me);
+        self.phase = Phase::Ready;
+        self.gw_status = "Connected".into();
+        self.guilds = serde_json::from_value(json!([
+            {"id": "g1", "name": "/dies"}, {"id": "g2", "name": "Gaming Hub"},
+            {"id": "g3", "name": "ls"}
+        ]))
+        .unwrap();
+        let chans = |v: serde_json::Value| -> Vec<Channel> { serde_json::from_value(v).unwrap() };
+        self.channels.insert(
+            "g1".into(),
+            chans(json!([
+                {"id": "c1", "type": 4, "name": "001", "position": 0},
+                {"id": "c1a", "type": 0, "name": "annc", "position": 1, "parent_id": "c1"},
+                {"id": "c3", "type": 4, "name": "003", "position": 1},
+                {"id": "chat", "type": 0, "name": "chat", "position": 0, "parent_id": "c3"},
+                {"id": "c5", "type": 4, "name": "005", "position": 2},
+                {"id": "us", "type": 0, "name": "us", "position": 0, "parent_id": "c5"},
+                {"id": "them", "type": 0, "name": "them", "position": 1, "parent_id": "c5"},
+                {"id": "prt", "type": 0, "name": "prt", "position": 2, "parent_id": "c5"},
+                {"id": "ar", "type": 4, "name": "archive", "position": 3},
+                {"id": "intl", "type": 0, "name": "international-chat", "position": 0, "parent_id": "ar"}
+            ])),
+        );
+        let people = [
+            ("2", "luna", "luna the goat"),
+            ("3", "tav", "Tav"),
+            ("4", "youssef1920", "youssef"),
+            ("5", "moody", "moody"),
+            ("6", "toyaa", "toyaa"),
+            ("7", "waffle", "Le Waffle 2"),
+        ];
+        self.dms = people
+            .iter()
+            .take(5)
+            .enumerate()
+            .map(|(i, (id, n, g))| {
+                chans(json!([{"id": format!("dm{i}"), "type": 1,
+                    "recipients": [user(id, n, g)]}]))
+                .remove(0)
+            })
+            .collect();
+        self.friends = people
+            .iter()
+            .map(|(id, n, g)| serde_json::from_value(user(id, n, g)).unwrap())
+            .collect();
+        let pres = |status: &str, activity: Option<&str>, desktop: bool| PresenceInfo {
+            status: status.into(),
+            platforms: model::Platforms {
+                desktop,
+                mobile: !desktop,
+                web: false,
+            },
+            activity: activity.map(String::from),
+        };
+        self.presence.insert("2".into(), pres("dnd", Some("Never leave home. Life is evil."), true));
+        self.presence.insert("3".into(), pres("dnd", None, true));
+        self.presence.insert("4".into(), pres("idle", None, false));
+        self.presence.insert("5".into(), pres("dnd", Some("Void Stranger"), true));
+        self.presence.insert("6".into(), pres("online", None, true));
+        self.game = Some(games::Detected {
+            name: "Void Stranger".into(),
+            app_id: None,
+            icon_url: None,
+        });
+
+        let msg = |v: serde_json::Value| -> Message { serde_json::from_value(v).unwrap() };
+        let au = |id: &str| match id {
+            "7" => user("7", "waffle", "Le Waffle 2"),
+            "6" => user("6", "toyaa", "toyaa"),
+            "2" => user("2", "luna", "luna the goat"),
+            _ => user("9", "micki", "micki"),
+        };
+        let list = vec![
+            msg(json!({"id": "101", "channel_id": "chat", "content": "evil burger",
+                "timestamp": "2026-11-25T21:11:00+00:00", "author": au("7")})),
+            msg(json!({"id": "102", "type": 7, "channel_id": "chat", "content": "",
+                "timestamp": "2026-11-26T08:51:00+00:00", "author": au("9")})),
+            msg(json!({"id": "103", "type": 19, "channel_id": "chat", "content": "hamburger",
+                "timestamp": "2026-11-26T09:59:00+00:00", "author": au("6"),
+                "referenced_message": {"author": au("7"), "content": "evil burger"}})),
+            msg(json!({"id": "104", "channel_id": "chat",
+                "content": "CHICKEN SANDWHICH\nhttps://klipy.com/gifs/scarseven",
+                "timestamp": "2026-11-26T10:00:00+00:00", "author": au("7")})),
+            msg(json!({"id": "105", "channel_id": "chat", "content": "woo",
+                "timestamp": "2026-11-26T10:01:00+00:00", "author": au("6")})),
+            msg(json!({"id": "106", "channel_id": "chat", "content": "woo again",
+                "timestamp": "2026-11-26T10:02:00+00:00", "author": au("6")})),
+            msg(json!({"id": "107", "channel_id": "chat",
+                "content": "hey <@1> try `cargo run` and **bold** *italic* ~~gone~~",
+                "timestamp": "2026-11-27T01:30:00+00:00", "author": au("2"),
+                "edited_timestamp": "2026-11-27T01:31:00+00:00",
+                "mentions": [user("1", "dyingsoon", ")")],
+                "reactions": [{"count": 3, "emoji": {"name": "fire"}, "me": true},
+                              {"count": 1, "emoji": {"name": "eyes"}}]})),
+            msg(json!({"id": "108", "channel_id": "chat",
+                "content": "```\nfn main() {\n    println!(\"hi\");\n}\n```",
+                "timestamp": "2026-11-27T01:32:00+00:00", "author": au("2")})),
+        ];
+        self.messages.insert("chat".into(), list.clone());
+        self.exhausted.insert("chat".into());
+        self.messages.insert(
+            "dm0".into(),
+            list.iter().take(5).cloned().map(|mut m| {
+                m.channel_id = "dm0".into();
+                m
+            }).collect(),
+        );
+        self.section = Section::Guild("g1".into());
+        self.current = Some(self.channels["g1"][3].clone());
+        self.unread_channels.insert("us".into());
+        self.unread_guilds.insert("g2".into());
+        match mode {
+            "home" => {
+                self.section = Section::Home;
+                self.show_friends = true;
+            }
+            "dm" => {
+                self.section = Section::Home;
+                self.show_friends = false;
+                self.current = Some(self.dms[0].clone());
+            }
+            "settings" => {
+                self.settings_open = true;
+                self.settings_tab = SettingsTab::Plugins;
+                self.enabled.insert("force_owner_crown".into());
+            }
+            "owner" => {
+                self.enabled.insert("force_owner_crown".into());
+                self.enabled.insert("platform_indicators".into());
+                self.owners.insert("g1".into(), "7".into());
+                self.enabled.insert("show_me_your_name".into());
+            }
+            _ => {}
+        }
+        if let Ok(t) = std::env::var("DISCORD_LITE_THEME") {
+            if let Some(th) = self.themes.iter().find(|x| x.name == t) {
+                self.palette = th.palette;
+            }
+        }
     }
 
     fn start_login(&mut self, token: String) -> Task<Msg> {
@@ -415,9 +599,15 @@ impl App {
         if let Some(gw) = &self.gw {
             let custom = self.setting("custom_rpc").trim();
             let activity = if self.on("custom_rpc") && !custom.is_empty() {
-                Some(custom.to_string())
+                Some(gateway::Activity {
+                    name: custom.to_string(),
+                    application_id: None,
+                })
             } else if self.report_games {
-                self.game.clone()
+                self.game.as_ref().map(|g| gateway::Activity {
+                    name: g.name.clone(),
+                    application_id: g.app_id.clone(),
+                })
             } else {
                 None
             };
@@ -503,7 +693,14 @@ impl App {
                 self.phase = Phase::Ready;
                 self.section = Section::Home;
                 self.save_config();
-                return self.want_images(urls);
+                let friends = match self.api.clone() {
+                    Some(api) => Task::perform(
+                        async move { api.friends().await.map_err(|e| e.to_string()) },
+                        Msg::FriendsLoaded,
+                    ),
+                    None => Task::none(),
+                };
+                return Task::batch([self.want_images(urls), friends]);
             }
             Msg::Loaded(Err(e)) => {
                 self.phase = Phase::Login;
@@ -531,9 +728,10 @@ impl App {
                 self.unread_guilds.clear();
             }
 
-            Msg::SelectHome => {
+            Msg::SelectHome | Msg::ShowFriends => {
                 self.settings_open = false;
                 self.section = Section::Home;
+                self.show_friends = true;
             }
             Msg::SelectGuild(id) => {
                 self.settings_open = false;
@@ -572,7 +770,7 @@ impl App {
                 Ok(chs) => {
                     let first = channel_rows(&chs).into_iter().find_map(|r| match r {
                         Row::Channel(c) => Some(c),
-                        Row::Category(_) => None,
+                        Row::Category { .. } => None,
                     });
                     self.channels.insert(id.clone(), chs);
                     self.refresh_guild_unread(&id);
@@ -591,6 +789,7 @@ impl App {
             },
             Msg::SelectChannel(ch) => {
                 self.settings_open = false;
+                self.show_friends = false;
                 self.unread_channels.remove(&ch.id);
                 let cached = self.messages.contains_key(&ch.id);
                 let id = ch.id.clone();
@@ -742,11 +941,11 @@ impl App {
                         }
                     }
                 }
-                GatewayEvent::Presence { user_id, platforms } => {
-                    if platforms.any() {
-                        self.platforms.insert(user_id, platforms);
+                GatewayEvent::Presence { user_id, info } => {
+                    if info.online() {
+                        self.presence.insert(user_id, info);
                     } else {
-                        self.platforms.remove(&user_id);
+                        self.presence.remove(&user_id);
                     }
                 }
                 GatewayEvent::Typing {
@@ -782,8 +981,59 @@ impl App {
                 if game != self.game {
                     self.game = game;
                     self.send_activity();
+                    if let Some(url) = self.game.as_ref().and_then(|g| g.icon_url.clone()) {
+                        return self.want_images(vec![url]);
+                    }
                 }
             }
+            Msg::DetectableLoaded(bytes) => {
+                if let Some(b) = bytes {
+                    games::install_detectable(&b);
+                }
+            }
+            Msg::FriendsLoaded(result) => match result {
+                Ok(mut list) => {
+                    list.sort_by_key(|u| u.display().to_lowercase());
+                    let urls = list.iter().map(|u| u.avatar_url()).collect();
+                    self.friends = list;
+                    return self.want_images(urls);
+                }
+                Err(e) => self.chat_error = Some(format!("Couldn't load friends: {e}")),
+            },
+            Msg::SetHomeTab(t) => self.home_tab = t,
+            Msg::DmFilter(v) => self.dm_filter = v,
+            Msg::ToggleCategory(id) => {
+                if !self.collapsed.remove(&id) {
+                    self.collapsed.insert(id);
+                }
+            }
+            Msg::OpenDm(uid) => {
+                let existing = self
+                    .dms
+                    .iter()
+                    .find(|c| {
+                        c.kind == model::CH_DM && c.recipients.first().is_some_and(|u| u.id == uid)
+                    })
+                    .cloned();
+                if let Some(c) = existing {
+                    return self.update(Msg::SelectChannel(c));
+                }
+                if let Some(api) = self.api.clone() {
+                    return Task::perform(
+                        async move { api.open_dm(&uid).await.map_err(|e| e.to_string()) },
+                        Msg::DmOpened,
+                    );
+                }
+            }
+            Msg::DmOpened(Ok(ch)) => {
+                if !self.dms.iter().any(|c| c.id == ch.id) {
+                    self.dms.insert(0, ch.clone());
+                }
+                let urls = ch.recipients.iter().map(|u| u.avatar_url()).collect();
+                let task = self.want_images(urls);
+                return Task::batch([task, self.update(Msg::SelectChannel(ch))]);
+            }
+            Msg::DmOpened(Err(e)) => self.chat_error = Some(format!("Couldn't open DM: {e}")),
             Msg::ToggleGames(v) => {
                 self.report_games = v;
                 self.save_config();
@@ -979,6 +1229,8 @@ impl App {
     fn main_pane(&self) -> Element<'_, Msg> {
         if self.settings_open {
             self.settings_view()
+        } else if self.section == Section::Home && self.show_friends {
+            self.friends_view()
         } else {
             self.chat()
         }
@@ -1028,37 +1280,104 @@ impl App {
 
     fn sidebar(&self) -> Element<'_, Msg> {
         let p = self.palette;
-        let (title, items): (String, Vec<Element<'_, Msg>>) = match &self.section {
-            Section::Home => (
-                "Direct Messages".into(),
-                self.dms.iter().map(|c| self.dm_item(c)).collect(),
-            ),
-            Section::Guild(id) => {
-                let name = self
-                    .guilds
-                    .iter()
-                    .find(|g| &g.id == id)
-                    .map(|g| g.name.clone())
-                    .unwrap_or_default();
-                let items = match self.channels.get(id) {
-                    Some(chs) => channel_rows(chs)
-                        .into_iter()
-                        .map(|r| match r {
-                            Row::Category(n) => container(
-                                text(n.to_uppercase()).size(12).font(bold()).color(p.muted),
-                            )
-                            .padding([14, 8])
-                            .into(),
-                            Row::Channel(c) => self.channel_item(&c),
-                        })
-                        .collect(),
-                    None => vec![text("Loading channels...").size(13).color(p.muted).into()],
-                };
-                (name, items)
-            }
+        let body: Element<'_, Msg> = match &self.section {
+            Section::Home => self.home_sidebar(),
+            Section::Guild(id) => self.guild_sidebar(id),
         };
+        container(column![body, self.user_panel()])
+            .width(Length::Fixed(240.0))
+            .height(Length::Fill)
+            .style(bg(p.sidebar))
+            .into()
+    }
 
-        let header = container(text(title).size(15).font(bold()).color(p.header))
+    fn home_sidebar(&self) -> Element<'_, Msg> {
+        let p = self.palette;
+        let search = container(
+            text_input("Find or start a conversation", &self.dm_filter)
+                .on_input(Msg::DmFilter)
+                .padding(8)
+                .size(14)
+                .style(input_style(p)),
+        )
+        .padding([10, 10]);
+
+        let sel = self.show_friends;
+        let color = if sel { p.header } else { p.muted };
+        let friends_btn = container(
+            button(text("Friends").size(16).color(color))
+                .width(Length::Fill)
+                .padding([10, 12])
+                .on_press(Msg::ShowFriends)
+                .style(self.sidebar_button_style(sel, color)),
+        )
+        .padding([0, 8]);
+
+        let label = container(text("Direct Messages").size(13).color(p.muted)).padding([14, 16]);
+
+        let f = self.dm_filter.to_lowercase();
+        let items: Vec<Element<'_, Msg>> = self
+            .dms
+            .iter()
+            .filter(|c| f.is_empty() || c.label().to_lowercase().contains(&f))
+            .map(|c| self.dm_item(c))
+            .collect();
+        let list =
+            scrollable(Column::with_children(items).spacing(2).padding([0, 8])).height(Length::Fill);
+
+        column![search, friends_btn, label, list].into()
+    }
+
+    fn guild_sidebar(&self, id: &str) -> Element<'_, Msg> {
+        let p = self.palette;
+        let name = self
+            .guilds
+            .iter()
+            .find(|g| g.id == id)
+            .map(|g| g.name.clone())
+            .unwrap_or_default();
+
+        let mut items: Vec<Element<'_, Msg>> = Vec::new();
+        match self.channels.get(id) {
+            Some(chs) => {
+                let mut hidden = false;
+                for r in channel_rows(chs) {
+                    match r {
+                        Row::Category { id: cid, name } => {
+                            hidden = self.collapsed.contains(&cid);
+                            let arrow = if hidden { ">" } else { "v" };
+                            items.push(
+                                button(
+                                    row![
+                                        text(arrow).size(11).color(p.muted),
+                                        text(name).size(13).font(bold()).color(p.muted),
+                                    ]
+                                    .spacing(6)
+                                    .align_y(Alignment::Center),
+                                )
+                                .padding([14, 8])
+                                .on_press(Msg::ToggleCategory(cid))
+                                .style(move |_, _| button::Style {
+                                    background: None,
+                                    text_color: p.muted,
+                                    ..Default::default()
+                                })
+                                .into(),
+                            );
+                        }
+                        Row::Channel(c) => {
+                            let current = self.current.as_ref().is_some_and(|cur| cur.id == c.id);
+                            if !hidden || current {
+                                items.push(self.channel_item(&c));
+                            }
+                        }
+                    }
+                }
+            }
+            None => items.push(text("Loading channels...").size(13).color(p.muted).into()),
+        }
+
+        let header = container(text(name).size(16).font(bold()).color(p.header))
             .padding([14, 16])
             .width(Length::Fill)
             .style(move |_| container::Style {
@@ -1070,15 +1389,9 @@ impl App {
                 },
                 ..Default::default()
             });
-
         let list =
             scrollable(Column::with_children(items).spacing(2).padding(8)).height(Length::Fill);
-
-        container(column![header, list, self.user_panel()])
-            .width(Length::Fixed(240.0))
-            .height(Length::Fill)
-            .style(bg(p.sidebar))
-            .into()
+        column![header, list].into()
     }
 
     fn sidebar_button_style(
@@ -1109,7 +1422,7 @@ impl App {
         let selected = self.current.as_ref().is_some_and(|cur| cur.id == c.id);
         let unread = self.unread_channels.contains(&c.id);
         let color = if selected || unread { p.header } else { p.muted };
-        let mut t = text(format!("# {}", c.label())).size(15).color(color);
+        let mut t = text(format!("# {}", c.label())).size(16).color(color);
         if unread && !selected {
             t = t.font(bold());
         }
@@ -1126,20 +1439,67 @@ impl App {
         let selected = self.current.as_ref().is_some_and(|cur| cur.id == c.id);
         let unread = self.unread_channels.contains(&c.id);
         let color = if selected || unread { p.header } else { p.muted };
-        let mut t = text(c.label()).size(15).color(color);
+        let mut t = text(c.label()).size(16).color(color);
         if unread && !selected {
             t = t.font(bold());
         }
-        let face: Element<'_, Msg> = match c.recipients.first() {
-            Some(u) => self.avatar(u, 32.0),
-            None => letter_avatar("0", "#", 32.0),
-        };
-        button(row![face, t].spacing(10).align_y(Alignment::Center))
+
+        let (face, subtitle): (Element<'_, Msg>, Option<String>) =
+            match (c.kind == model::CH_DM, c.recipients.first()) {
+                (true, Some(u)) => {
+                    let info = self.presence.get(&u.id);
+                    let status = info.map(|i| i.status.as_str()).unwrap_or("offline");
+                    (
+                        self.status_avatar(u, 32.0, status, p.sidebar),
+                        info.and_then(|i| i.activity.clone()),
+                    )
+                }
+                _ => (
+                    letter_avatar("0", "#", 32.0),
+                    Some(format!("{} Members", c.recipients.len() + 1)),
+                ),
+            };
+
+        let mut names = Column::new().push(t);
+        if let Some(s) = subtitle {
+            names = names.push(text(s).size(12).color(p.muted));
+        }
+        button(row![face, names].spacing(10).align_y(Alignment::Center))
             .width(Length::Fill)
             .padding([5, 8])
             .on_press(Msg::SelectChannel(c.clone()))
             .style(self.sidebar_button_style(selected, color))
             .into()
+    }
+
+    /// Avatar with Discord's status dot in the corner.
+    fn status_avatar(&self, u: &User, size: f32, status: &str, edge: Color) -> Element<'_, Msg> {
+        let face = self.avatar(u, size);
+        let dot_color = status_color(status);
+        let d = size * 0.38;
+        let dot = container(Space::new())
+            .width(Length::Fixed(d))
+            .height(Length::Fixed(d))
+            .style(move |_| container::Style {
+                background: Some(Background::Color(dot_color)),
+                border: Border {
+                    color: edge,
+                    width: 2.0,
+                    radius: (d / 2.0).into(),
+                },
+                ..Default::default()
+            });
+        stack![
+            face,
+            container(dot)
+                .width(Length::Fill)
+                .height(Length::Fill)
+                .align_x(iced::alignment::Horizontal::Right)
+                .align_y(iced::alignment::Vertical::Bottom)
+        ]
+        .width(Length::Fixed(size))
+        .height(Length::Fixed(size))
+        .into()
     }
 
     fn avatar(&self, u: &User, size: f32) -> Element<'_, Msg> {
@@ -1164,31 +1524,59 @@ impl App {
             .as_ref()
             .map(|u| u.display().to_string())
             .unwrap_or_default();
-        let status = match (&self.game, self.report_games) {
-            (Some(g), true) => format!("Playing {g}"),
-            _ => self.gw_status.clone(),
-        };
         let connected = self.gw.is_some();
 
-        let info = column![
-            text(name).size(14).font(bold()).color(p.header),
-            text(status)
-                .size(12)
-                .color(if connected { p.green } else { p.muted }),
-        ]
-        .spacing(2)
-        .width(Length::Fill);
+        let custom = self.setting("custom_rpc").trim().to_string();
+        let playing: Option<(String, Option<Handle>)> = if self.on("custom_rpc") && !custom.is_empty()
+        {
+            Some((format!("Playing {custom}"), None))
+        } else if self.report_games {
+            self.game.as_ref().map(|g| {
+                let icon = g.icon_url.as_ref().and_then(|u| self.images.get(u)).cloned();
+                (format!("Playing {}", g.name), icon)
+            })
+        } else {
+            None
+        };
 
+        let subtitle: Element<'_, Msg> = match playing {
+            Some((label, icon)) => {
+                let mut r = row![].spacing(5).align_y(Alignment::Center);
+                if let Some(h) = icon {
+                    r = r.push(
+                        image(h)
+                            .width(Length::Fixed(16.0))
+                            .height(Length::Fixed(16.0))
+                            .border_radius(4.0),
+                    );
+                }
+                r.push(text(label).size(12).color(p.green)).into()
+            }
+            None => text(if connected {
+                "Online".to_string()
+            } else {
+                self.gw_status.clone()
+            })
+            .size(12)
+            .color(p.muted)
+            .into(),
+        };
+
+        let info = column![text(name).size(14).font(bold()).color(p.header), subtitle]
+            .spacing(2)
+            .width(Length::Fill);
+
+        let status = if connected { "online" } else { "offline" };
         let face: Element<'_, Msg> = match &self.me {
-            Some(u) => self.avatar(u, 32.0),
-            None => letter_avatar("0", "?", 32.0),
+            Some(u) => self.status_avatar(u, 36.0, status, p.panel),
+            None => letter_avatar("0", "?", 36.0),
         };
 
         let top = row![
             face,
             info,
             button(text("Settings").size(12).color(p.text))
-                .padding([4, 8])
+                .padding([5, 9])
                 .on_press(Msg::OpenSettings)
                 .style(move |_, status| {
                     let base = if matches!(status, button::Status::Hovered) {
@@ -1199,19 +1587,173 @@ impl App {
                     button::Style {
                         background: Some(Background::Color(base)),
                         text_color: p.text,
-                        border: border::rounded(4),
+                        border: border::rounded(6),
                         ..Default::default()
                     }
                 }),
         ]
-        .spacing(8)
+        .spacing(10)
         .align_y(Alignment::Center);
 
-        container(top)
-            .padding(10)
+        container(
+            container(top)
+                .padding(10)
+                .width(Length::Fill)
+                .style(move |_| container::Style {
+                    background: Some(Background::Color(p.panel)),
+                    border: border::rounded(8),
+                    ..Default::default()
+                }),
+        )
+        .padding(8)
+        .width(Length::Fill)
+        .into()
+    }
+
+    fn friends_view(&self) -> Element<'_, Msg> {
+        let p = self.palette;
+        let tab = |label: &'static str, t: HomeTab| {
+            let sel = self.home_tab == t;
+            button(text(label).size(15).color(if sel { p.header } else { p.muted }))
+                .padding([4, 12])
+                .on_press(Msg::SetHomeTab(t))
+                .style(move |_, st| {
+                    let bgc = if sel {
+                        Some(p.selected)
+                    } else if matches!(st, button::Status::Hovered) {
+                        Some(p.hover)
+                    } else {
+                        None
+                    };
+                    button::Style {
+                        background: bgc.map(Background::Color),
+                        text_color: p.text,
+                        border: border::rounded(6),
+                        ..Default::default()
+                    }
+                })
+        };
+
+        let header = container(
+            row![
+                text("Friends").size(16).font(bold()).color(p.header),
+                tab("Online", HomeTab::Online),
+                tab("All", HomeTab::All),
+            ]
+            .spacing(12)
+            .align_y(Alignment::Center),
+        )
+        .padding([12, 16])
+        .width(Length::Fill)
+        .style(move |_| container::Style {
+            border: Border {
+                color: p.rail,
+                width: 1.0,
+                ..Border::default()
+            },
+            ..Default::default()
+        });
+
+        let shown: Vec<&User> = self
+            .friends
+            .iter()
+            .filter(|u| {
+                self.home_tab == HomeTab::All
+                    || self.presence.get(&u.id).is_some_and(|i| i.online())
+            })
+            .collect();
+
+        let title = match self.home_tab {
+            HomeTab::Online => format!("Online - {}", shown.len()),
+            HomeTab::All => format!("All friends - {}", shown.len()),
+        };
+        let mut list = Column::new().spacing(2).padding([8, 16]).push(
+            container(text(title).size(13).color(p.muted)).padding([8, 0]),
+        );
+
+        if shown.is_empty() {
+            list = list.push(
+                text(if self.friends.is_empty() {
+                    "No friends to show yet."
+                } else {
+                    "Nobody is online right now."
+                })
+                .size(14)
+                .color(p.muted),
+            );
+        }
+
+        for u in shown {
+            let info = self.presence.get(&u.id);
+            let status = info.map(|i| i.status.as_str()).unwrap_or("offline");
+            let sub = info
+                .and_then(|i| i.activity.clone())
+                .unwrap_or_else(|| info.map(|i| i.status_text()).unwrap_or("Offline").to_string());
+            let content = row![
+                self.status_avatar(u, 36.0, status, p.chat),
+                column![
+                    row![
+                        text(u.display().to_string()).size(16).font(bold()).color(p.header),
+                        text(u.username.clone()).size(13).color(p.muted),
+                    ]
+                    .spacing(8)
+                    .align_y(Alignment::Center),
+                    text(sub).size(13).color(p.muted),
+                ]
+                .spacing(1)
+                .width(Length::Fill),
+                text("Message").size(13).color(p.muted),
+            ]
+            .spacing(12)
+            .align_y(Alignment::Center);
+            list = list.push(
+                button(content)
+                    .width(Length::Fill)
+                    .padding([10, 12])
+                    .on_press(Msg::OpenDm(u.id.clone()))
+                    .style(move |_, st| button::Style {
+                        background: matches!(st, button::Status::Hovered)
+                            .then(|| Background::Color(p.hover)),
+                        text_color: p.text,
+                        border: border::rounded(8),
+                        ..Default::default()
+                    }),
+            );
+        }
+
+        container(column![header, scrollable(list).height(Length::Fill)])
             .width(Length::Fill)
-            .style(bg(p.panel))
+            .height(Length::Fill)
+            .style(bg(p.chat))
             .into()
+    }
+
+    fn join_row<'a>(&'a self, m: &'a Message, now: &chrono::DateTime<Local>) -> Element<'a, Msg> {
+        let p = self.palette;
+        let stamp = m
+            .local_time()
+            .map(|t| model::group_stamp(&t, now, self.on("clock24")))
+            .unwrap_or_default();
+        container(
+            row![
+                container(text("->").size(16).font(bold()).color(p.green))
+                    .width(Length::Fixed(40.0))
+                    .center_x(Length::Fixed(40.0)),
+                row![
+                    text(m.author.display().to_string())
+                        .size(16)
+                        .font(bold())
+                        .color(p.header),
+                    text(" joined the server.").size(16).color(p.muted),
+                    text(format!("   {stamp}")).size(12).color(p.muted),
+                ]
+                .align_y(Alignment::Center),
+            ]
+            .spacing(14)
+            .align_y(Alignment::Center),
+        )
+        .padding([6, 0])
+        .into()
     }
 
     fn chat(&self) -> Element<'_, Msg> {
@@ -1319,7 +1861,8 @@ impl App {
             text_input(&placeholder, &self.input)
                 .on_input(Msg::InputChanged)
                 .on_submit(Msg::Send)
-                .padding(12)
+                .padding(14)
+                .size(16)
                 .style(input_style(p)),
         )
         .padding([0, 16]);
@@ -1405,6 +1948,9 @@ impl App {
         now: &chrono::DateTime<Local>,
     ) -> Element<'a, Msg> {
         let p = self.palette;
+        if m.kind == 7 {
+            return self.join_row(m, now);
+        }
         let mentioned = &m.mentions;
         let content = markdown::resolve_tokens(
             &m.content,
@@ -1474,7 +2020,12 @@ impl App {
                 }
             }
             if self.on("platform_indicators") {
-                if let Some(pl) = self.platforms.get(&m.author.id) {
+                if let Some(pl) = self
+                    .presence
+                    .get(&m.author.id)
+                    .map(|i| i.platforms)
+                    .filter(|x| x.any())
+                {
                     head = head.push(
                         container(text(pl.label()).size(10).color(p.muted))
                             .padding([1, 5])
@@ -1499,7 +2050,7 @@ impl App {
             match block {
                 Block::Text(spans) => {
                     if !spans.is_empty() {
-                        body = body.push(self.rich(&spans, 15.0));
+                        body = body.push(self.rich(&spans, 16.0));
                     }
                 }
                 Block::Quote(spans) => {
@@ -1509,7 +2060,7 @@ impl App {
                                 .width(Length::Fixed(4.0))
                                 .height(Length::Fill)
                                 .style(bg(p.selected)),
-                            self.rich(&spans, 15.0),
+                            self.rich(&spans, 16.0),
                         ]
                         .spacing(10),
                     );
@@ -1648,18 +2199,7 @@ impl App {
                 };
                 outer = outer.push(
                     row![
-                        Space::new().width(Length::Fixed(20.0)),
-                        container(Space::new())
-                            .width(Length::Fixed(28.0))
-                            .height(Length::Fixed(10.0))
-                            .style(move |_| container::Style {
-                                border: Border {
-                                    color: p.selected,
-                                    width: 2.0,
-                                    radius: border::top_left(6.0),
-                                },
-                                ..Default::default()
-                            }),
+                        Space::new().width(Length::Fixed(54.0)),
                         face,
                         text(format!("@{who}")).size(13).font(bold()).color(p.muted),
                         text(preview).size(13).color(p.muted),
@@ -1963,6 +2503,15 @@ fn bold() -> Font {
     }
 }
 
+fn status_color(status: &str) -> Color {
+    match status {
+        "online" => Color::from_rgb8(35, 165, 90),
+        "idle" => Color::from_rgb8(240, 178, 50),
+        "dnd" => Color::from_rgb8(237, 66, 69),
+        _ => Color::from_rgb8(128, 132, 142),
+    }
+}
+
 fn lighten(c: Color) -> Color {
     Color::from_rgb(
         c.r + (1.0 - c.r) * 0.45,
@@ -2156,7 +2705,7 @@ mod tests {
         let names: Vec<String> = channel_rows(&chs)
             .into_iter()
             .map(|r| match r {
-                Row::Category(n) => format!("[{n}]"),
+                Row::Category { name, .. } => format!("[{name}]"),
                 Row::Channel(c) => c.label(),
             })
             .collect();

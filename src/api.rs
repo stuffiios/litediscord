@@ -67,6 +67,31 @@ impl Api {
         self.get(&format!("/guilds/{guild_id}/emojis")).await
     }
 
+    /// Accepted friends only.
+    pub async fn friends(&self) -> Result<Vec<User>> {
+        #[derive(serde::Deserialize)]
+        struct Rel {
+            #[serde(rename = "type")]
+            kind: u8,
+            user: User,
+        }
+        let rels: Vec<Rel> = self.get("/users/@me/relationships").await?;
+        Ok(rels.into_iter().filter(|r| r.kind == 1).map(|r| r.user).collect())
+    }
+
+    /// Opens (or fetches the existing) DM channel with a user.
+    pub async fn open_dm(&self, user_id: &str) -> Result<Channel> {
+        let resp = self
+            .client
+            .post(format!("{BASE}/users/@me/channels"))
+            .header("Authorization", &self.token)
+            .json(&serde_json::json!({ "recipient_id": user_id }))
+            .send()
+            .await
+            .context("network error")?;
+        Self::decode(resp).await
+    }
+
     pub async fn dms(&self) -> Result<Vec<Channel>> {
         self.get("/users/@me/channels").await
     }

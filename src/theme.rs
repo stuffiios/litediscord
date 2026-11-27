@@ -51,6 +51,24 @@ impl Palette {
         red: c(237, 66, 69),
     };
 
+    /// Colors sampled from Discord's current dark theme.
+    pub const DISCORD: Palette = Palette {
+        rail: c(18, 18, 20),
+        sidebar: c(18, 18, 20),
+        panel: c(32, 32, 36),
+        chat: c(26, 26, 30),
+        input: c(34, 35, 39),
+        hover: c(35, 35, 40),
+        selected: c(44, 44, 48),
+        text: c(220, 221, 224),
+        muted: c(139, 140, 148),
+        header: c(242, 243, 245),
+        accent: c(88, 101, 242),
+        link: c(0, 168, 252),
+        green: c(35, 165, 90),
+        red: c(237, 66, 69),
+    };
+
     pub const ASH: Palette = Palette {
         rail: c(35, 38, 41),
         sidebar: c(46, 49, 54),
@@ -97,6 +115,7 @@ pub fn presets() -> Vec<NamedTheme> {
         palette,
     };
     vec![
+        mk("Discord", Palette::DISCORD),
         mk("Dark", Palette::DARK),
         mk("Ash", Palette::ASH),
         mk("Onyx", Palette::ONYX),
@@ -155,6 +174,24 @@ pub fn presets() -> Vec<NamedTheme> {
                 link: c(139, 233, 253),
                 green: c(80, 250, 123),
                 red: c(255, 85, 85),
+                ..Palette::DARK
+            },
+        ),
+        mk(
+            "Midnight Red",
+            Palette {
+                rail: c(10, 5, 7),
+                sidebar: c(20, 9, 12),
+                panel: c(14, 7, 9),
+                chat: c(26, 11, 15),
+                input: c(38, 17, 23),
+                hover: c(42, 18, 25),
+                selected: c(53, 23, 31),
+                text: c(232, 220, 223),
+                muted: c(160, 138, 144),
+                accent: c(224, 36, 59),
+                link: c(255, 107, 129),
+                red: c(255, 92, 92),
                 ..Palette::DARK
             },
         ),
