@@ -1,0 +1,2250 @@
+mod api;
+mod config;
+mod games;
+mod gateway;
+mod markdown;
+mod model;
+mod nitro;
+mod plugins;
+mod theme;
+
+use api::{Api, PAGE_SIZE};
+use chrono::Local;
+use gateway::{GatewayCommand, GatewayEvent};
+use iced::widget::image::Handle;
+use iced::widget::scrollable::Viewport;
+use iced::widget::{
+    Column, Space, button, checkbox, column, container, image, rich_text, row, scrollable, span,
+    text, text_input,
+};
+use iced::{
+    Alignment, Background, Border, Color, Element, Font, Length, Subscription, Task, Theme, border,
+    font::{self, Weight},
+};
+use markdown::Block;
+use model::{CH_CATEGORY, Channel, Guild, GuildEmoji, Message, Platforms, User, snowflake};
+use std::collections::{HashMap, HashSet};
+use std::time::{Duration, Instant};
+use theme::{NamedTheme, Palette};
+use tokio::sync::mpsc;
+
+const MAX_CACHED_MESSAGES: usize = 2000;
+const MAX_MEDIA_CACHED: usize = 40;
+const TYPING_TTL: Duration = Duration::from_secs(8);
+const GROUP_GAP_MINUTES: i64 = 7;
+
+fn main() -> iced::Result {
+    let app = iced::application(App::new, App::update, App::view)
+        .subscription(App::subscription)
+        .theme(|_: &App| Theme::Dark)
+        .title(|_: &App| "Discord Lite".to_string())
+        .window_size((1150.0, 720.0));
+    #[cfg(windows)]
+    let app = app.default_font(Font::with_name("Segoe UI"));
+    app.run()
+}
+
+#[derive(Debug, Clone, PartialEq)]
+enum Phase {
+    Login,
+    Loading,
+    Ready,
+}
+
+#[derive(Debug, Clone, PartialEq)]
+enum Section {
+    Home,
+    Guild(String),
+}
+
+#[derive(Debug, Clone, Copy, PartialEq)]
+enum SettingsTab {
+    Appearance,
+    Plugins,
+    Account,
+}
+
+#[derive(Debug, Clone)]
+struct Bootstrap {
+    me: User,
+    guilds: Vec<Guild>,
+    dms: Vec<Channel>,
+}
+
+#[derive(Debug, Clone)]
+enum Msg {
+    TokenChanged(String),
+    RememberToggled(bool),
+    Login,
+    Loaded(Result<Bootstrap, String>),
+    Logout,
+
+    SelectHome,
+    SelectGuild(String),
+    ChannelsLoaded(String, Result<Vec<Channel>, String>),
+    SelectChannel(Channel),
+    MessagesLoaded(String, Result<Vec<Message>, String>),
+    Scrolled(Viewport),
+    OlderLoaded(String, Result<Vec<Message>, String>),
+
+    InputChanged(String),
+    Send,
+    Sent(Result<Message, String>),
+
+    Gateway(GatewayEvent),
+    GameTick(Option<String>),
+    ToggleGames(bool),
+    Tick,
+
+    ImageLoaded(String, Option<Handle>),
+    MediaLoaded(String, Option<Handle>),
+    OpenLink(String),
+
+    OpenSettings,
+    CloseSettings,
+    SetTab(SettingsTab),
+    SetTheme(String),
+    ReloadThemes,
+    OpenThemesFolder,
+    TogglePlugin(String, bool),
+    PluginSetting(String, String),
+    PluginFilter(String),
+    ApplyRpc,
+    OwnerLoaded(String, Option<String>),
+    EmojisLoaded(String, Result<Vec<GuildEmoji>, String>),
+}
+
+struct App {
+    phase: Phase,
+    token_input: String,
+    remember: bool,
+    error: Option<String>,
+
+    token: Option<String>,
+    api: Option<Api>,
+    me: Option<User>,
+
+    guilds: Vec<Guild>,
+    channels: HashMap<String, Vec<Channel>>,
+    dms: Vec<Channel>,
+    section: Section,
+    current: Option<Channel>,
+    messages: HashMap<String, Vec<Message>>,
+    loading_older: HashSet<String>,
+    exhausted: HashSet<String>,
+
+    input: String,
+    chat_error: Option<String>,
+
+    gw: Option<mpsc::Sender<GatewayCommand>>,
+    gw_status: String,
+
+    game: Option<String>,
+    report_games: bool,
+
+    unread_channels: HashSet<String>,
+    unread_guilds: HashSet<String>,
+    typing: HashMap<String, Vec<(String, String, Instant)>>,
+
+    images: HashMap<String, Handle>,
+    images_pending: HashSet<String>,
+    media: HashMap<String, Handle>,
+    media_pending: HashSet<String>,
+
+    themes: Vec<NamedTheme>,
+    theme_name: String,
+    palette: Palette,
+
+    settings_open: bool,
+    settings_tab: SettingsTab,
+    enabled: HashSet<String>,
+    plugin_settings: HashMap<String, String>,
+    plugin_filter: String,
+    owners: HashMap<String, String>,
+    platforms: HashMap<String, Platforms>,
+    emojis: HashMap<String, GuildEmoji>,
+    emoji_guilds: HashSet<String>,
+}
+
+enum Row {
+    Category(String),
+    Channel(Channel),
+}
+
+/// Text channels grouped under their categories, in Discord's order.
+fn channel_rows(chs: &[Channel]) -> Vec<Row> {
+    let pos = |c: &&Channel| c.position.unwrap_or(0);
+    let mut rows = Vec::new();
+
+    let mut top: Vec<&Channel> = chs
+        .iter()
+        .filter(|c| c.is_text() && c.parent_id.is_none())
+        .collect();
+    top.sort_by_key(pos);
+    rows.extend(top.into_iter().map(|c| Row::Channel(c.clone())));
+
+    let mut cats: Vec<&Channel> = chs.iter().filter(|c| c.kind == CH_CATEGORY).collect();
+    cats.sort_by_key(pos);
+    for cat in cats {
+        let mut kids: Vec<&Channel> = chs
+            .iter()
+            .filter(|c| c.is_text() && c.parent_id.as_deref() == Some(cat.id.as_str()))
+            .collect();
+        if kids.is_empty() {
+            continue;
+        }
+        kids.sort_by_key(pos);
+        rows.push(Row::Category(cat.label()));
+        rows.extend(kids.into_iter().map(|c| Row::Channel(c.clone())));
+    }
+    rows
+}
+
+fn all_themes() -> Vec<NamedTheme> {
+    let mut v = theme::presets();
+    v.extend(theme::load_custom(&config::themes_dir()));
+    v
+}
+
+impl App {
+    fn new() -> (Self, Task<Msg>) {
+        let cfg = config::load();
+        let saved = std::env::var("DISCORD_TOKEN").ok().or(cfg.token.clone());
+        let themes = all_themes();
+        let palette = themes
+            .iter()
+            .find(|t| t.name == cfg.theme)
+            .map(|t| t.palette)
+            .unwrap_or(Palette::DARK);
+
+        let mut app = App {
+            phase: Phase::Login,
+            token_input: String::new(),
+            remember: cfg.token.is_some(),
+            error: None,
+            token: None,
+            api: None,
+            me: None,
+            guilds: Vec::new(),
+            channels: HashMap::new(),
+            dms: Vec::new(),
+            section: Section::Home,
+            current: None,
+            messages: HashMap::new(),
+            loading_older: HashSet::new(),
+            exhausted: HashSet::new(),
+            input: String::new(),
+            chat_error: None,
+            gw: None,
+            gw_status: "Connecting...".into(),
+            game: None,
+            report_games: cfg.report_games,
+            unread_channels: HashSet::new(),
+            unread_guilds: HashSet::new(),
+            typing: HashMap::new(),
+            images: HashMap::new(),
+            images_pending: HashSet::new(),
+            media: HashMap::new(),
+            media_pending: HashSet::new(),
+            themes,
+            theme_name: cfg.theme.clone(),
+            palette,
+            settings_open: false,
+            settings_tab: SettingsTab::Appearance,
+            enabled: cfg.plugins.iter().cloned().collect(),
+            plugin_settings: cfg.plugin_settings.clone(),
+            plugin_filter: String::new(),
+            owners: HashMap::new(),
+            platforms: HashMap::new(),
+            emojis: HashMap::new(),
+            emoji_guilds: HashSet::new(),
+        };
+
+        let task = match saved.filter(|t| !t.trim().is_empty()) {
+            Some(token) => app.start_login(token),
+            None => Task::none(),
+        };
+        (app, task)
+    }
+
+    fn start_login(&mut self, token: String) -> Task<Msg> {
+        let token = token.trim().trim_matches('"').to_string();
+        let api = Api::new(token.clone());
+        self.token = Some(token);
+        self.api = Some(api.clone());
+        self.phase = Phase::Loading;
+        self.error = None;
+        Task::perform(bootstrap(api), Msg::Loaded)
+    }
+
+    fn save_config(&self) {
+        config::save(&config::Config {
+            token: if self.remember { self.token.clone() } else { None },
+            report_games: self.report_games,
+            theme: self.theme_name.clone(),
+            plugins: {
+                let mut v: Vec<String> = self.enabled.iter().cloned().collect();
+                v.sort();
+                v
+            },
+            plugin_settings: self.plugin_settings.clone(),
+        });
+    }
+
+    // ---- loading -------------------------------------------------------------------
+
+    fn load_messages(&self, channel_id: &str) -> Task<Msg> {
+        let Some(api) = self.api.clone() else {
+            return Task::none();
+        };
+        let id = channel_id.to_string();
+        Task::perform(
+            async move {
+                let result = api.messages(&id, None).await.map_err(|e| e.to_string());
+                (id, result)
+            },
+            |(id, result)| Msg::MessagesLoaded(id, result),
+        )
+    }
+
+    fn load_older(&mut self, channel_id: &str) -> Task<Msg> {
+        let Some(api) = self.api.clone() else {
+            return Task::none();
+        };
+        let Some(oldest) = self
+            .messages
+            .get(channel_id)
+            .and_then(|l| l.first())
+            .map(|m| m.id.clone())
+        else {
+            return Task::none();
+        };
+        self.loading_older.insert(channel_id.to_string());
+        let id = channel_id.to_string();
+        Task::perform(
+            async move {
+                let result = api
+                    .messages(&id, Some(&oldest))
+                    .await
+                    .map_err(|e| e.to_string());
+                (id, result)
+            },
+            |(id, result)| Msg::OlderLoaded(id, result),
+        )
+    }
+
+    fn load_channels(&self, guild_id: &str) -> Task<Msg> {
+        let Some(api) = self.api.clone() else {
+            return Task::none();
+        };
+        let id = guild_id.to_string();
+        Task::perform(
+            async move {
+                let result = api.guild_channels(&id).await.map_err(|e| e.to_string());
+                (id, result)
+            },
+            |(id, result)| Msg::ChannelsLoaded(id, result),
+        )
+    }
+
+    /// Downloads avatars and icons we don't have yet.
+    fn want_images(&mut self, urls: Vec<String>) -> Task<Msg> {
+        let tasks: Vec<Task<Msg>> = urls
+            .into_iter()
+            .filter(|u| !self.images.contains_key(u) && self.images_pending.insert(u.clone()))
+            .map(|u| {
+                Task::perform(
+                    async move {
+                        let bytes = api::fetch_bytes(&u).await;
+                        (u, bytes)
+                    },
+                    |(u, bytes)| Msg::ImageLoaded(u, bytes.map(Handle::from_bytes)),
+                )
+            })
+            .collect();
+        Task::batch(tasks)
+    }
+
+    /// Downloads inline attachment images (capped so memory stays small).
+    fn want_media(&mut self, urls: Vec<String>) -> Task<Msg> {
+        let tasks: Vec<Task<Msg>> = urls
+            .into_iter()
+            .filter(|u| !self.media.contains_key(u) && self.media_pending.insert(u.clone()))
+            .map(|u| {
+                Task::perform(
+                    async move {
+                        let bytes = api::fetch_bytes(&u).await;
+                        (u, bytes)
+                    },
+                    |(u, bytes)| Msg::MediaLoaded(u, bytes.map(Handle::from_bytes)),
+                )
+            })
+            .collect();
+        Task::batch(tasks)
+    }
+
+    fn images_for(&mut self, list: &[Message]) -> Task<Msg> {
+        let mut avatars = Vec::new();
+        let mut media = Vec::new();
+        for m in list {
+            avatars.push(m.author.avatar_url());
+            if let Some(r) = m.referenced_message.as_ref().and_then(|r| r.author.as_ref()) {
+                avatars.push(r.avatar_url());
+            }
+        }
+        // Only fetch thumbnails for the newest messages.
+        for m in list.iter().rev().take(25) {
+            for a in m.attachments.iter().filter(|a| a.is_image()) {
+                media.push(a.thumb_url());
+            }
+        }
+        Task::batch([self.want_images(avatars), self.want_media(media)])
+    }
+
+    fn on(&self, id: &str) -> bool {
+        self.enabled.contains(id)
+    }
+
+    fn setting(&self, id: &str) -> &str {
+        self.plugin_settings.get(id).map(String::as_str).unwrap_or("")
+    }
+
+    fn send_activity(&self) {
+        if let Some(gw) = &self.gw {
+            let custom = self.setting("custom_rpc").trim();
+            let activity = if self.on("custom_rpc") && !custom.is_empty() {
+                Some(custom.to_string())
+            } else if self.report_games {
+                self.game.clone()
+            } else {
+                None
+            };
+            let _ = gw.try_send(GatewayCommand::SetActivity(activity));
+        }
+    }
+
+    fn refresh_guild_unread(&mut self, guild_id: &str) {
+        if let Some(chs) = self.channels.get(guild_id) {
+            if !chs.iter().any(|c| self.unread_channels.contains(&c.id)) {
+                self.unread_guilds.remove(guild_id);
+            }
+        }
+    }
+
+    fn push_message(&mut self, m: Message) -> Task<Msg> {
+        let is_current = self.current.as_ref().is_some_and(|c| c.id == m.channel_id);
+        let own = self.me.as_ref().is_some_and(|u| u.id == m.author.id);
+
+        if let Some(users) = self.typing.get_mut(&m.channel_id) {
+            users.retain(|(id, _, _)| *id != m.author.id);
+        }
+
+        let mut task = Task::none();
+        let known = self
+            .messages
+            .get(&m.channel_id)
+            .is_some_and(|l| l.iter().any(|x| x.id == m.id));
+        if self.messages.contains_key(&m.channel_id) && !known {
+            let one = [m.clone()];
+            task = self.images_for(&one);
+            if let Some(list) = self.messages.get_mut(&m.channel_id) {
+                list.push(m.clone());
+                if list.len() > MAX_CACHED_MESSAGES {
+                    list.remove(0);
+                }
+            }
+        }
+
+        // Keep the DM list ordered by recent activity.
+        if let Some(dm) = self.dms.iter_mut().find(|c| c.id == m.channel_id) {
+            dm.last_message_id = Some(m.id.clone());
+            self.dms
+                .sort_by_key(|c| std::cmp::Reverse(snowflake(&c.last_message_id)));
+        }
+
+        if !is_current && !own {
+            self.unread_channels.insert(m.channel_id.clone());
+            if let Some(g) = &m.guild_id {
+                self.unread_guilds.insert(g.clone());
+            }
+        }
+        task
+    }
+
+    // ---- update --------------------------------------------------------------------
+
+    fn update(&mut self, msg: Msg) -> Task<Msg> {
+        match msg {
+            Msg::TokenChanged(t) => self.token_input = t,
+            Msg::RememberToggled(v) => self.remember = v,
+            Msg::Login => {
+                if self.token_input.trim().is_empty() {
+                    self.error = Some("Paste your account token first.".into());
+                } else {
+                    let token = std::mem::take(&mut self.token_input);
+                    return self.start_login(token);
+                }
+            }
+            Msg::Loaded(Ok(b)) => {
+                let mut urls: Vec<String> = vec![b.me.avatar_url()];
+                urls.extend(b.guilds.iter().filter_map(|g| g.icon_url()));
+                urls.extend(
+                    b.dms
+                        .iter()
+                        .flat_map(|c| c.recipients.iter().map(|u| u.avatar_url())),
+                );
+                self.me = Some(b.me);
+                self.guilds = b.guilds;
+                self.dms = b.dms;
+                self.dms
+                    .sort_by_key(|c| std::cmp::Reverse(snowflake(&c.last_message_id)));
+                self.phase = Phase::Ready;
+                self.section = Section::Home;
+                self.save_config();
+                return self.want_images(urls);
+            }
+            Msg::Loaded(Err(e)) => {
+                self.phase = Phase::Login;
+                self.token = None;
+                self.api = None;
+                self.error = Some(e);
+            }
+            Msg::Logout => {
+                self.phase = Phase::Login;
+                self.settings_open = false;
+                self.remember = false;
+                self.save_config();
+                self.token = None;
+                self.api = None;
+                self.me = None;
+                self.guilds.clear();
+                self.channels.clear();
+                self.dms.clear();
+                self.messages.clear();
+                self.exhausted.clear();
+                self.loading_older.clear();
+                self.current = None;
+                self.gw = None;
+                self.unread_channels.clear();
+                self.unread_guilds.clear();
+            }
+
+            Msg::SelectHome => {
+                self.settings_open = false;
+                self.section = Section::Home;
+            }
+            Msg::SelectGuild(id) => {
+                self.settings_open = false;
+                self.section = Section::Guild(id.clone());
+                let mut tasks = Vec::new();
+                if !self.channels.contains_key(&id) {
+                    tasks.push(self.load_channels(&id));
+                }
+                if self.emoji_guilds.insert(id.clone()) {
+                    if let Some(api) = self.api.clone() {
+                        let gid = id.clone();
+                        tasks.push(Task::perform(
+                            async move {
+                                let r = api.guild_emojis(&gid).await.map_err(|e| e.to_string());
+                                (gid, r)
+                            },
+                            |(gid, r)| Msg::EmojisLoaded(gid, r),
+                        ));
+                    }
+                }
+                if self.on("force_owner_crown") && !self.owners.contains_key(&id) {
+                    if let Some(api) = self.api.clone() {
+                        let gid = id.clone();
+                        tasks.push(Task::perform(
+                            async move {
+                                let owner = api.guild_owner(&gid).await.ok().flatten();
+                                (gid, owner)
+                            },
+                            |(gid, owner)| Msg::OwnerLoaded(gid, owner),
+                        ));
+                    }
+                }
+                return Task::batch(tasks);
+            }
+            Msg::ChannelsLoaded(id, result) => match result {
+                Ok(chs) => {
+                    let first = channel_rows(&chs).into_iter().find_map(|r| match r {
+                        Row::Channel(c) => Some(c),
+                        Row::Category(_) => None,
+                    });
+                    self.channels.insert(id.clone(), chs);
+                    self.refresh_guild_unread(&id);
+                    let viewing = self.section == Section::Guild(id.clone());
+                    let in_guild = self
+                        .current
+                        .as_ref()
+                        .is_some_and(|c| self.channels[&id].iter().any(|g| g.id == c.id));
+                    if viewing && !in_guild {
+                        if let Some(c) = first {
+                            return self.update(Msg::SelectChannel(c));
+                        }
+                    }
+                }
+                Err(e) => self.chat_error = Some(e),
+            },
+            Msg::SelectChannel(ch) => {
+                self.settings_open = false;
+                self.unread_channels.remove(&ch.id);
+                let cached = self.messages.contains_key(&ch.id);
+                let id = ch.id.clone();
+                self.current = Some(ch);
+                self.chat_error = None;
+                let guild_ids: Vec<String> = self.unread_guilds.iter().cloned().collect();
+                for g in guild_ids {
+                    self.refresh_guild_unread(&g);
+                }
+                if !cached {
+                    return self.load_messages(&id);
+                }
+            }
+            Msg::MessagesLoaded(id, result) => match result {
+                Ok(list) => {
+                    if list.len() < PAGE_SIZE {
+                        self.exhausted.insert(id.clone());
+                    }
+                    let task = self.images_for(&list);
+                    // Keep locally-flagged deleted messages the server no longer returns.
+                    let mut merged = list;
+                    if let Some(existing) = self.messages.get(&id) {
+                        for m in existing {
+                            if m.deleted && !merged.iter().any(|x| x.id == m.id) {
+                                merged.push(m.clone());
+                            }
+                        }
+                        merged.sort_by_key(|m| m.id.parse::<u64>().unwrap_or(0));
+                    }
+                    self.messages.insert(id, merged);
+                    return task;
+                }
+                Err(e) => {
+                    if self.current.as_ref().is_some_and(|c| c.id == id) {
+                        self.chat_error = Some(e);
+                    }
+                }
+            },
+            Msg::Scrolled(vp) => {
+                let Some(ch) = self.current.clone() else {
+                    return Task::none();
+                };
+                // Distance from the top of the history (the list is bottom-anchored).
+                let from_top = vp.absolute_offset_reversed().y;
+                let loaded = self.messages.contains_key(&ch.id);
+                if from_top < 250.0
+                    && loaded
+                    && !self.loading_older.contains(&ch.id)
+                    && !self.exhausted.contains(&ch.id)
+                {
+                    return self.load_older(&ch.id);
+                }
+            }
+            Msg::OlderLoaded(id, result) => {
+                self.loading_older.remove(&id);
+                match result {
+                    Ok(older) => {
+                        if older.len() < PAGE_SIZE {
+                            self.exhausted.insert(id.clone());
+                        }
+                        let task = self.images_for(&older);
+                        if let Some(list) = self.messages.get_mut(&id) {
+                            let known: HashSet<String> =
+                                list.iter().map(|m| m.id.clone()).collect();
+                            let fresh: Vec<Message> = older
+                                .into_iter()
+                                .filter(|m| !known.contains(&m.id))
+                                .collect();
+                            list.splice(0..0, fresh);
+                        }
+                        return task;
+                    }
+                    Err(e) => {
+                        if self.current.as_ref().is_some_and(|c| c.id == id) {
+                            self.chat_error = Some(format!("Couldn't load older messages: {e}"));
+                        }
+                    }
+                }
+            }
+
+            Msg::InputChanged(v) => self.input = v,
+            Msg::Send => {
+                let content = self.input.trim().to_string();
+                if content.is_empty() {
+                    return Task::none();
+                }
+                let (Some(api), Some(ch)) = (self.api.clone(), self.current.clone()) else {
+                    return Task::none();
+                };
+                self.input.clear();
+                let mut content = content;
+                if self.on("text_replace") {
+                    content = plugins::text_replace(&content, self.setting("text_replace"));
+                }
+                if self.on("clear_urls") {
+                    content = plugins::clear_urls(&content);
+                }
+                if self.on("fake_nitro") {
+                    content = nitro::rewrite(&content, &self.emojis);
+                }
+                return Task::perform(
+                    async move { api.send(&ch.id, &content).await.map_err(|e| e.to_string()) },
+                    Msg::Sent,
+                );
+            }
+            Msg::Sent(Ok(m)) => {
+                self.chat_error = None;
+                return self.push_message(m);
+            }
+            Msg::Sent(Err(e)) => self.chat_error = Some(format!("Message not sent: {e}")),
+
+            Msg::Gateway(event) => match event {
+                GatewayEvent::Connected(tx) => {
+                    self.gw = Some(tx);
+                    self.gw_status = "Connected".into();
+                    self.send_activity();
+                    // Catch up on anything missed while disconnected.
+                    if let Some(c) = self.current.clone() {
+                        return self.load_messages(&c.id);
+                    }
+                }
+                GatewayEvent::Ready(u) => {
+                    if self.me.is_none() {
+                        self.me = Some(u);
+                    }
+                }
+                GatewayEvent::MessageCreate(m) => return self.push_message(m),
+                GatewayEvent::MessageUpdate(u) => {
+                    if let Some(list) = self.messages.get_mut(&u.channel_id) {
+                        if let Some(m) = list.iter_mut().find(|m| m.id == u.id) {
+                            if let Some(content) = u.content {
+                                m.content = content;
+                                m.edited_timestamp = u.edited_timestamp;
+                            }
+                            if let Some(r) = u.reactions {
+                                m.reactions = r;
+                            }
+                        }
+                    }
+                }
+                GatewayEvent::MessageDelete { channel_id, id } => {
+                    if let Some(list) = self.messages.get_mut(&channel_id) {
+                        if self.enabled.contains("message_logger") {
+                            if let Some(m) = list.iter_mut().find(|m| m.id == id) {
+                                m.deleted = true;
+                            }
+                        } else {
+                            list.retain(|m| m.id != id);
+                        }
+                    }
+                }
+                GatewayEvent::Presence { user_id, platforms } => {
+                    if platforms.any() {
+                        self.platforms.insert(user_id, platforms);
+                    } else {
+                        self.platforms.remove(&user_id);
+                    }
+                }
+                GatewayEvent::Typing {
+                    channel_id,
+                    user_id,
+                    name,
+                } => {
+                    if self.me.as_ref().is_some_and(|u| u.id == user_id) {
+                        return Task::none();
+                    }
+                    let name = name.or_else(|| {
+                        self.dms
+                            .iter()
+                            .find(|c| c.id == channel_id)
+                            .and_then(|c| c.recipients.iter().find(|u| u.id == user_id))
+                            .map(|u| u.display().to_string())
+                    });
+                    let entry = self.typing.entry(channel_id).or_default();
+                    entry.retain(|(id, _, _)| *id != user_id);
+                    entry.push((
+                        user_id,
+                        name.unwrap_or_else(|| "Someone".into()),
+                        Instant::now(),
+                    ));
+                }
+                GatewayEvent::Disconnected(reason) => {
+                    self.gw = None;
+                    self.gw_status = format!("Reconnecting... ({reason})");
+                }
+            },
+
+            Msg::GameTick(game) => {
+                if game != self.game {
+                    self.game = game;
+                    self.send_activity();
+                }
+            }
+            Msg::ToggleGames(v) => {
+                self.report_games = v;
+                self.save_config();
+                self.send_activity();
+            }
+            Msg::Tick => {
+                let now = Instant::now();
+                for users in self.typing.values_mut() {
+                    users.retain(|(_, _, at)| now.duration_since(*at) < TYPING_TTL);
+                }
+                self.typing.retain(|_, v| !v.is_empty());
+            }
+
+            Msg::ImageLoaded(url, handle) => {
+                if let Some(h) = handle {
+                    self.images.insert(url, h);
+                }
+            }
+            Msg::MediaLoaded(url, handle) => {
+                if let Some(h) = handle {
+                    if self.media.len() >= MAX_MEDIA_CACHED {
+                        self.media.clear();
+                        self.media_pending.clear();
+                        self.media_pending.insert(url.clone());
+                    }
+                    self.media.insert(url, h);
+                }
+            }
+            Msg::OpenLink(url) => {
+                if url.starts_with("http://") || url.starts_with("https://") {
+                    config::open_external(&url);
+                }
+            }
+
+            Msg::OpenSettings => self.settings_open = true,
+            Msg::CloseSettings => self.settings_open = false,
+            Msg::SetTab(t) => self.settings_tab = t,
+            Msg::SetTheme(name) => {
+                if let Some(t) = self.themes.iter().find(|t| t.name == name) {
+                    self.palette = t.palette;
+                    self.theme_name = name;
+                    self.save_config();
+                }
+            }
+            Msg::ReloadThemes => {
+                self.themes = all_themes();
+                if let Some(t) = self.themes.iter().find(|t| t.name == self.theme_name) {
+                    self.palette = t.palette;
+                }
+            }
+            Msg::OpenThemesFolder => {
+                let dir = config::themes_dir();
+                let _ = std::fs::create_dir_all(&dir);
+                config::open_external(&dir.to_string_lossy());
+            }
+            Msg::TogglePlugin(id, v) => {
+                if v {
+                    self.enabled.insert(id.clone());
+                } else {
+                    self.enabled.remove(&id);
+                }
+                self.save_config();
+                if id == "custom_rpc" {
+                    self.send_activity();
+                }
+                if id == "force_owner_crown" && v {
+                    if let (Section::Guild(g), Some(api)) = (self.section.clone(), self.api.clone()) {
+                        if !self.owners.contains_key(&g) {
+                            return Task::perform(
+                                async move {
+                                    let owner = api.guild_owner(&g).await.ok().flatten();
+                                    (g, owner)
+                                },
+                                |(g, owner)| Msg::OwnerLoaded(g, owner),
+                            );
+                        }
+                    }
+                }
+            }
+            Msg::PluginSetting(id, v) => {
+                self.plugin_settings.insert(id, v);
+                self.save_config();
+            }
+            Msg::PluginFilter(v) => self.plugin_filter = v,
+            Msg::ApplyRpc => self.send_activity(),
+            Msg::OwnerLoaded(gid, owner) => {
+                if let Some(o) = owner {
+                    self.owners.insert(gid, o);
+                }
+            }
+            Msg::EmojisLoaded(gid, result) => match result {
+                Ok(list) => {
+                    for e in list {
+                        self.emojis.entry(e.name.clone()).or_insert(e);
+                    }
+                }
+                Err(_) => {
+                    // allow a retry the next time this server is opened
+                    self.emoji_guilds.remove(&gid);
+                }
+            },
+        }
+        Task::none()
+    }
+
+    fn subscription(&self) -> Subscription<Msg> {
+        let mut subs = vec![Subscription::run(games::watch).map(Msg::GameTick)];
+        if self.phase == Phase::Ready {
+            if let Some(token) = &self.token {
+                subs.push(
+                    Subscription::run_with(token.clone(), |t| gateway::connect(t.clone()))
+                        .map(Msg::Gateway),
+                );
+            }
+        }
+        if !self.typing.is_empty() {
+            subs.push(iced::time::every(Duration::from_secs(1)).map(|_| Msg::Tick));
+        }
+        Subscription::batch(subs)
+    }
+
+    // ---- views ---------------------------------------------------------------------
+
+    fn view(&self) -> Element<'_, Msg> {
+        let p = self.palette;
+        match self.phase {
+            Phase::Login => self.login_view(),
+            Phase::Loading => container(text("Connecting to Discord...").size(20).color(p.text))
+                .center(Length::Fill)
+                .style(bg(p.chat))
+                .into(),
+            Phase::Ready => row![self.rail(), self.sidebar(), self.main_pane()].into(),
+        }
+    }
+
+    fn login_view(&self) -> Element<'_, Msg> {
+        let p = self.palette;
+        let mut card = Column::new()
+            .spacing(14)
+            .width(Length::Fixed(440.0))
+            .push(text("Discord Lite").size(28).font(bold()).color(p.header))
+            .push(
+                text("Paste your account token to sign in.")
+                    .size(14)
+                    .color(p.muted),
+            )
+            .push(
+                text_input("Account token", &self.token_input)
+                    .secure(true)
+                    .on_input(Msg::TokenChanged)
+                    .on_submit(Msg::Login)
+                    .padding(10)
+                    .style(input_style(p)),
+            )
+            .push(
+                checkbox(self.remember)
+                    .label("Remember me on this PC")
+                    .on_toggle(Msg::RememberToggled)
+                    .text_size(14),
+            )
+            .push(
+                button(text("Log in").color(Color::WHITE).center())
+                    .width(Length::Fill)
+                    .padding(10)
+                    .on_press(Msg::Login)
+                    .style(move |_, status| solid_button(p.accent, status)),
+            );
+
+        if let Some(e) = &self.error {
+            card = card.push(text(e.clone()).size(14).color(p.red));
+        }
+
+        card = card.push(
+            text(
+                "Unofficial client. Using a third-party client with a user account is against \
+                 Discord's Terms of Service and can get the account disabled. Never share your \
+                 token with anyone.",
+            )
+            .size(12)
+            .color(p.muted),
+        );
+
+        container(container(card).padding(32).style(move |_| container::Style {
+            background: Some(Background::Color(p.sidebar)),
+            border: border::rounded(8),
+            ..Default::default()
+        }))
+        .center(Length::Fill)
+        .style(bg(p.chat))
+        .into()
+    }
+
+    fn main_pane(&self) -> Element<'_, Msg> {
+        if self.settings_open {
+            self.settings_view()
+        } else {
+            self.chat()
+        }
+    }
+
+    fn rail(&self) -> Element<'_, Msg> {
+        let p = self.palette;
+        let home_unread = self
+            .dms
+            .iter()
+            .any(|c| self.unread_channels.contains(&c.id));
+
+        let mut list = Column::new().spacing(8).padding([8, 0]);
+        list = list.push(rail_button(
+            p,
+            RailIcon::Text("DM".into()),
+            self.section == Section::Home,
+            home_unread,
+            Msg::SelectHome,
+        ));
+        list = list.push(
+            container(Space::new())
+                .width(Length::Fixed(32.0))
+                .height(Length::Fixed(2.0))
+                .style(bg(p.selected)),
+        );
+        for g in &self.guilds {
+            let icon = match g.icon_url().and_then(|u| self.images.get(&u)) {
+                Some(h) => RailIcon::Image(h.clone()),
+                None => RailIcon::Text(initials(&g.name)),
+            };
+            list = list.push(rail_button(
+                p,
+                icon,
+                self.section == Section::Guild(g.id.clone()),
+                self.unread_guilds.contains(&g.id),
+                Msg::SelectGuild(g.id.clone()),
+            ));
+        }
+
+        container(scrollable(list.align_x(Alignment::Center)).width(Length::Fixed(72.0)))
+            .width(Length::Fixed(72.0))
+            .height(Length::Fill)
+            .style(bg(p.rail))
+            .into()
+    }
+
+    fn sidebar(&self) -> Element<'_, Msg> {
+        let p = self.palette;
+        let (title, items): (String, Vec<Element<'_, Msg>>) = match &self.section {
+            Section::Home => (
+                "Direct Messages".into(),
+                self.dms.iter().map(|c| self.dm_item(c)).collect(),
+            ),
+            Section::Guild(id) => {
+                let name = self
+                    .guilds
+                    .iter()
+                    .find(|g| &g.id == id)
+                    .map(|g| g.name.clone())
+                    .unwrap_or_default();
+                let items = match self.channels.get(id) {
+                    Some(chs) => channel_rows(chs)
+                        .into_iter()
+                        .map(|r| match r {
+                            Row::Category(n) => container(
+                                text(n.to_uppercase()).size(12).font(bold()).color(p.muted),
+                            )
+                            .padding([14, 8])
+                            .into(),
+                            Row::Channel(c) => self.channel_item(&c),
+                        })
+                        .collect(),
+                    None => vec![text("Loading channels...").size(13).color(p.muted).into()],
+                };
+                (name, items)
+            }
+        };
+
+        let header = container(text(title).size(15).font(bold()).color(p.header))
+            .padding([14, 16])
+            .width(Length::Fill)
+            .style(move |_| container::Style {
+                background: Some(Background::Color(p.sidebar)),
+                border: Border {
+                    color: p.rail,
+                    width: 1.0,
+                    ..Border::default()
+                },
+                ..Default::default()
+            });
+
+        let list =
+            scrollable(Column::with_children(items).spacing(2).padding(8)).height(Length::Fill);
+
+        container(column![header, list, self.user_panel()])
+            .width(Length::Fixed(240.0))
+            .height(Length::Fill)
+            .style(bg(p.sidebar))
+            .into()
+    }
+
+    fn sidebar_button_style(
+        &self,
+        selected: bool,
+        color: Color,
+    ) -> impl Fn(&Theme, button::Status) -> button::Style + 'static {
+        let p = self.palette;
+        move |_, status| {
+            let background = if selected {
+                Some(p.selected)
+            } else if matches!(status, button::Status::Hovered) {
+                Some(p.hover)
+            } else {
+                None
+            };
+            button::Style {
+                background: background.map(Background::Color),
+                text_color: color,
+                border: border::rounded(4),
+                ..Default::default()
+            }
+        }
+    }
+
+    fn channel_item(&self, c: &Channel) -> Element<'_, Msg> {
+        let p = self.palette;
+        let selected = self.current.as_ref().is_some_and(|cur| cur.id == c.id);
+        let unread = self.unread_channels.contains(&c.id);
+        let color = if selected || unread { p.header } else { p.muted };
+        let mut t = text(format!("# {}", c.label())).size(15).color(color);
+        if unread && !selected {
+            t = t.font(bold());
+        }
+        button(t)
+            .width(Length::Fill)
+            .padding([6, 10])
+            .on_press(Msg::SelectChannel(c.clone()))
+            .style(self.sidebar_button_style(selected, color))
+            .into()
+    }
+
+    fn dm_item(&self, c: &Channel) -> Element<'_, Msg> {
+        let p = self.palette;
+        let selected = self.current.as_ref().is_some_and(|cur| cur.id == c.id);
+        let unread = self.unread_channels.contains(&c.id);
+        let color = if selected || unread { p.header } else { p.muted };
+        let mut t = text(c.label()).size(15).color(color);
+        if unread && !selected {
+            t = t.font(bold());
+        }
+        let face: Element<'_, Msg> = match c.recipients.first() {
+            Some(u) => self.avatar(u, 32.0),
+            None => letter_avatar("0", "#", 32.0),
+        };
+        button(row![face, t].spacing(10).align_y(Alignment::Center))
+            .width(Length::Fill)
+            .padding([5, 8])
+            .on_press(Msg::SelectChannel(c.clone()))
+            .style(self.sidebar_button_style(selected, color))
+            .into()
+    }
+
+    fn avatar(&self, u: &User, size: f32) -> Element<'_, Msg> {
+        match self.images.get(&u.avatar_url()) {
+            Some(h) => image(h.clone())
+                .width(Length::Fixed(size))
+                .height(Length::Fixed(size))
+                .border_radius(size / 2.0)
+                .into(),
+            None => letter_avatar(
+                &u.id,
+                &u.display().chars().take(1).collect::<String>().to_uppercase(),
+                size,
+            ),
+        }
+    }
+
+    fn user_panel(&self) -> Element<'_, Msg> {
+        let p = self.palette;
+        let name = self
+            .me
+            .as_ref()
+            .map(|u| u.display().to_string())
+            .unwrap_or_default();
+        let status = match (&self.game, self.report_games) {
+            (Some(g), true) => format!("Playing {g}"),
+            _ => self.gw_status.clone(),
+        };
+        let connected = self.gw.is_some();
+
+        let info = column![
+            text(name).size(14).font(bold()).color(p.header),
+            text(status)
+                .size(12)
+                .color(if connected { p.green } else { p.muted }),
+        ]
+        .spacing(2)
+        .width(Length::Fill);
+
+        let face: Element<'_, Msg> = match &self.me {
+            Some(u) => self.avatar(u, 32.0),
+            None => letter_avatar("0", "?", 32.0),
+        };
+
+        let top = row![
+            face,
+            info,
+            button(text("Settings").size(12).color(p.text))
+                .padding([4, 8])
+                .on_press(Msg::OpenSettings)
+                .style(move |_, status| {
+                    let base = if matches!(status, button::Status::Hovered) {
+                        p.hover
+                    } else {
+                        p.selected
+                    };
+                    button::Style {
+                        background: Some(Background::Color(base)),
+                        text_color: p.text,
+                        border: border::rounded(4),
+                        ..Default::default()
+                    }
+                }),
+        ]
+        .spacing(8)
+        .align_y(Alignment::Center);
+
+        container(top)
+            .padding(10)
+            .width(Length::Fill)
+            .style(bg(p.panel))
+            .into()
+    }
+
+    fn chat(&self) -> Element<'_, Msg> {
+        let p = self.palette;
+        let Some(ch) = &self.current else {
+            return container(
+                text("Select a channel to start chatting")
+                    .size(18)
+                    .color(p.muted),
+            )
+            .center(Length::Fill)
+            .style(bg(p.chat))
+            .into();
+        };
+
+        let title = if ch.is_dm() {
+            format!("@ {}", ch.label())
+        } else {
+            format!("# {}", ch.label())
+        };
+        let header = container(text(title.clone()).size(16).font(bold()).color(p.header))
+            .padding([14, 16])
+            .width(Length::Fill)
+            .style(move |_| container::Style {
+                background: Some(Background::Color(p.chat)),
+                border: Border {
+                    color: p.rail,
+                    width: 1.0,
+                    ..Border::default()
+                },
+                ..Default::default()
+            });
+
+        let body: Element<'_, Msg> = match self.messages.get(&ch.id) {
+            Some(list) => {
+                let mut col = Column::new().spacing(2).padding([8, 16]);
+
+                if self.exhausted.contains(&ch.id) {
+                    col = col.push(
+                        column![
+                            text(format!("Welcome to {title}!"))
+                                .size(26)
+                                .font(bold())
+                                .color(p.header),
+                            text("This is the beginning of the conversation.")
+                                .size(14)
+                                .color(p.muted),
+                        ]
+                        .spacing(6)
+                        .padding([24, 0]),
+                    );
+                } else if self.loading_older.contains(&ch.id) {
+                    col = col.push(
+                        container(text("Loading older messages...").size(13).color(p.muted))
+                            .center_x(Length::Fill)
+                            .padding(8),
+                    );
+                }
+
+                let now = Local::now();
+                let mut prev: Option<&Message> = None;
+                for m in list {
+                    let time = m.local_time();
+                    let day_changed = match (prev.and_then(|p| p.local_time()), time) {
+                        (Some(a), Some(b)) => a.date_naive() != b.date_naive(),
+                        (None, Some(_)) => true,
+                        _ => false,
+                    };
+                    if day_changed {
+                        if let Some(t) = &time {
+                            col = col.push(day_divider(p, &model::day_label(t)));
+                        }
+                    }
+                    let group_start = day_changed
+                        || m.referenced_message.is_some()
+                        || match prev {
+                            None => true,
+                            Some(pm) => {
+                                pm.author.id != m.author.id
+                                    || match (pm.local_time(), time) {
+                                        (Some(a), Some(b)) => {
+                                            (b - a).num_minutes() >= GROUP_GAP_MINUTES
+                                        }
+                                        _ => true,
+                                    }
+                            }
+                        };
+                    col = col.push(self.message_view(m, group_start, &now));
+                    prev = Some(m);
+                }
+                scrollable(col)
+                    .anchor_bottom()
+                    .on_scroll(Msg::Scrolled)
+                    .height(Length::Fill)
+                    .width(Length::Fill)
+                    .into()
+            }
+            None => container(text("Loading messages...").color(p.muted))
+                .center(Length::Fill)
+                .into(),
+        };
+
+        let placeholder = format!("Message {title}");
+        let input = container(
+            text_input(&placeholder, &self.input)
+                .on_input(Msg::InputChanged)
+                .on_submit(Msg::Send)
+                .padding(12)
+                .style(input_style(p)),
+        )
+        .padding([0, 16]);
+
+        let typing_line = self.typing_text(&ch.id);
+
+        let mut col = Column::new().push(header).push(body);
+        if let Some(e) = &self.chat_error {
+            col = col.push(container(text(e.clone()).size(13).color(p.red)).padding([4, 16]));
+        }
+        col = col.push(input).push(
+            container(text(typing_line).size(12).color(p.muted))
+                .padding([2, 16])
+                .height(Length::Fixed(22.0)),
+        );
+
+        container(col)
+            .width(Length::Fill)
+            .height(Length::Fill)
+            .style(bg(p.chat))
+            .into()
+    }
+
+    fn typing_text(&self, channel_id: &str) -> String {
+        let names: Vec<&str> = self
+            .typing
+            .get(channel_id)
+            .map(|v| v.iter().map(|(_, n, _)| n.as_str()).collect())
+            .unwrap_or_default();
+        match names.as_slice() {
+            [] => String::new(),
+            [a] => format!("{a} is typing..."),
+            [a, b] => format!("{a} and {b} are typing..."),
+            _ => "Several people are typing...".into(),
+        }
+    }
+
+    fn rich(&self, spans: &[markdown::Span], size: f32) -> Element<'static, Msg> {
+        let p = self.palette;
+        let items: Vec<iced::widget::text::Span<'static, String, Font>> = spans
+            .iter()
+            .map(|s| {
+                let mut f = Font::DEFAULT;
+                if s.style.bold {
+                    f.weight = Weight::Bold;
+                }
+                if s.style.italic {
+                    f.style = font::Style::Italic;
+                }
+                let mut sp = span::<String, Font>(s.text.clone())
+                    .font(f)
+                    .color(p.text)
+                    .underline(s.style.underline)
+                    .strikethrough(s.style.strike);
+                if s.code {
+                    sp = sp
+                        .font(Font::MONOSPACE)
+                        .background(Background::Color(p.panel))
+                        .padding([0, 4]);
+                }
+                if s.link {
+                    sp = sp.color(p.link).link(s.text.clone());
+                }
+                if s.mention {
+                    sp = sp
+                        .color(lighten(p.accent))
+                        .background(Background::Color(Color { a: 0.25, ..p.accent }))
+                        .padding([0, 2]);
+                }
+                sp
+            })
+            .collect();
+        rich_text(items)
+            .on_link_click(Msg::OpenLink)
+            .size(size)
+            .into()
+    }
+
+    fn message_view<'a>(
+        &'a self,
+        m: &'a Message,
+        group_start: bool,
+        now: &chrono::DateTime<Local>,
+    ) -> Element<'a, Msg> {
+        let p = self.palette;
+        let mentioned = &m.mentions;
+        let content = markdown::resolve_tokens(
+            &m.content,
+            |id| {
+                mentioned
+                    .iter()
+                    .find(|u| u.id == id)
+                    .map(|u| u.display().to_string())
+                    .or_else(|| {
+                        self.me
+                            .as_ref()
+                            .filter(|u| u.id == id)
+                            .map(|u| u.display().to_string())
+                    })
+            },
+            |id| {
+                self.channels
+                    .values()
+                    .flatten()
+                    .find(|c| c.id == id)
+                    .and_then(|c| c.name.clone())
+            },
+        );
+
+        let mut body = Column::new().spacing(2).width(Length::Fill);
+
+        if group_start {
+            let stamp = m
+                .local_time()
+                .map(|t| model::group_stamp(&t, now, self.on("clock24")))
+                .unwrap_or_default();
+            let mut head = row![
+                text(m.author.display().to_string())
+                    .size(15)
+                    .font(bold())
+                    .color(p.header),
+                text(stamp).size(11).color(p.muted),
+            ]
+            .spacing(8)
+            .align_y(Alignment::Center);
+            if self.on("show_me_your_name") && m.author.display() != m.author.username {
+                head = head.push(
+                    text(format!("({})", m.author.username))
+                        .size(11)
+                        .color(p.muted),
+                );
+            }
+            if self.on("force_owner_crown") {
+                let is_owner = match &self.section {
+                    Section::Guild(g) => self.owners.get(g).is_some_and(|o| *o == m.author.id),
+                    Section::Home => false,
+                };
+                if is_owner {
+                    let gold = Color::from_rgb8(250, 166, 26);
+                    head = head.push(
+                        container(text("Owner").size(10).font(bold()).color(gold))
+                            .padding([1, 5])
+                            .style(move |_| container::Style {
+                                border: Border {
+                                    color: gold,
+                                    width: 1.0,
+                                    radius: 4.0.into(),
+                                },
+                                ..Default::default()
+                            }),
+                    );
+                }
+            }
+            if self.on("platform_indicators") {
+                if let Some(pl) = self.platforms.get(&m.author.id) {
+                    head = head.push(
+                        container(text(pl.label()).size(10).color(p.muted))
+                            .padding([1, 5])
+                            .style(move |_| container::Style {
+                                border: Border {
+                                    color: p.selected,
+                                    width: 1.0,
+                                    radius: 4.0.into(),
+                                },
+                                ..Default::default()
+                            }),
+                    );
+                }
+            }
+            if m.deleted {
+                head = head.push(text("(deleted)").size(11).color(p.red));
+            }
+            body = body.push(head);
+        }
+
+        for block in markdown::parse(&content) {
+            match block {
+                Block::Text(spans) => {
+                    if !spans.is_empty() {
+                        body = body.push(self.rich(&spans, 15.0));
+                    }
+                }
+                Block::Quote(spans) => {
+                    body = body.push(
+                        row![
+                            container(Space::new())
+                                .width(Length::Fixed(4.0))
+                                .height(Length::Fill)
+                                .style(bg(p.selected)),
+                            self.rich(&spans, 15.0),
+                        ]
+                        .spacing(10),
+                    );
+                }
+                Block::Code(code) => {
+                    body = body.push(
+                        container(text(code).font(Font::MONOSPACE).size(13).color(p.text))
+                            .padding(8)
+                            .width(Length::Fill)
+                            .style(move |_| container::Style {
+                                background: Some(Background::Color(p.panel)),
+                                border: Border {
+                                    color: p.rail,
+                                    width: 1.0,
+                                    radius: 4.0.into(),
+                                },
+                                ..Default::default()
+                            }),
+                    );
+                }
+            }
+        }
+        if m.edited_timestamp.is_some() && !m.content.is_empty() {
+            body = body.push(text("(edited)").size(10).color(p.muted));
+        }
+
+        for a in &m.attachments {
+            if a.is_image() {
+                let (w, h) = a.display_size();
+                match self.media.get(&a.thumb_url()) {
+                    Some(handle) => {
+                        body = body.push(
+                            image(handle.clone())
+                                .width(Length::Fixed(w))
+                                .height(Length::Fixed(h))
+                                .border_radius(6.0),
+                        );
+                    }
+                    None => {
+                        let ph = h.min(120.0);
+                        body = body.push(
+                            container(
+                                text(format!("Loading {}...", a.filename))
+                                    .size(12)
+                                    .color(p.muted),
+                            )
+                            .width(Length::Fixed(w))
+                            .height(Length::Fixed(ph))
+                            .center_y(Length::Fixed(ph))
+                            .padding(8)
+                            .style(bg(p.panel)),
+                        );
+                    }
+                }
+            } else {
+                body = body.push(
+                    button(text(a.filename.clone()).size(14).color(p.link))
+                        .padding([8, 12])
+                        .on_press(Msg::OpenLink(a.url.clone()))
+                        .style(move |_, _| button::Style {
+                            background: Some(Background::Color(p.sidebar)),
+                            text_color: p.link,
+                            border: Border {
+                                color: p.rail,
+                                width: 1.0,
+                                radius: 6.0.into(),
+                            },
+                            ..Default::default()
+                        }),
+                );
+            }
+        }
+
+        if !m.reactions.is_empty() {
+            let mut chips = row![].spacing(6);
+            for r in &m.reactions {
+                let label = match (&r.emoji.id, &r.emoji.name) {
+                    (Some(_), Some(n)) => format!(":{n}:"),
+                    (_, Some(n)) => n.clone(),
+                    _ => "?".into(),
+                };
+                let mine = r.me;
+                chips = chips.push(
+                    container(
+                        row![
+                            text(label).size(14).color(p.text),
+                            text(r.count.to_string()).size(13).color(if mine {
+                                lighten(p.accent)
+                            } else {
+                                p.muted
+                            }),
+                        ]
+                        .spacing(6)
+                        .align_y(Alignment::Center),
+                    )
+                    .padding([2, 8])
+                    .style(move |_| container::Style {
+                        background: Some(Background::Color(if mine {
+                            Color { a: 0.25, ..p.accent }
+                        } else {
+                            p.input
+                        })),
+                        border: Border {
+                            color: if mine { p.accent } else { Color::TRANSPARENT },
+                            width: 1.0,
+                            radius: 8.0.into(),
+                        },
+                        ..Default::default()
+                    }),
+                );
+            }
+            body = body.push(container(chips).padding([4, 0]));
+        }
+
+        let gutter: Element<'a, Msg> = if group_start {
+            self.avatar(&m.author, 40.0)
+        } else {
+            Space::new().width(Length::Fixed(40.0)).into()
+        };
+
+        let mut outer = Column::new();
+        if group_start {
+            if let Some(r) = &m.referenced_message {
+                let who = r
+                    .author
+                    .as_ref()
+                    .map(|u| u.display().to_string())
+                    .unwrap_or_else(|| "Unknown".into());
+                let mut preview: String = r.content.replace('\n', " ").chars().take(90).collect();
+                if preview.is_empty() && !r.attachments.is_empty() {
+                    preview = "Click to see attachment".into();
+                }
+                let face: Element<'a, Msg> = match r.author.as_ref() {
+                    Some(u) => self.avatar(u, 16.0),
+                    None => Space::new().width(Length::Fixed(16.0)).into(),
+                };
+                outer = outer.push(
+                    row![
+                        Space::new().width(Length::Fixed(20.0)),
+                        container(Space::new())
+                            .width(Length::Fixed(28.0))
+                            .height(Length::Fixed(10.0))
+                            .style(move |_| container::Style {
+                                border: Border {
+                                    color: p.selected,
+                                    width: 2.0,
+                                    radius: border::top_left(6.0),
+                                },
+                                ..Default::default()
+                            }),
+                        face,
+                        text(format!("@{who}")).size(13).font(bold()).color(p.muted),
+                        text(preview).size(13).color(p.muted),
+                    ]
+                    .spacing(6)
+                    .align_y(Alignment::Center),
+                );
+            }
+        }
+        let top_pad = if group_start { 10.0 } else { 0.0 };
+        outer = outer.push(row![gutter, body].spacing(14));
+        let tint = m.deleted;
+        container(outer)
+            .padding(iced::Padding::ZERO.top(top_pad))
+            .style(move |_| container::Style {
+                background: tint.then(|| Background::Color(Color { a: 0.12, ..p.red })),
+                ..Default::default()
+            })
+            .into()
+    }
+
+    // ---- settings ------------------------------------------------------------------
+
+    fn settings_view(&self) -> Element<'_, Msg> {
+        let p = self.palette;
+        let tab_btn = |label: &'static str, tab: SettingsTab| {
+            let selected = self.settings_tab == tab;
+            button(text(label).size(14).color(if selected { p.header } else { p.muted }))
+                .padding([8, 14])
+                .on_press(Msg::SetTab(tab))
+                .style(move |_, status| {
+                    let bgc = if selected {
+                        Some(p.selected)
+                    } else if matches!(status, button::Status::Hovered) {
+                        Some(p.hover)
+                    } else {
+                        None
+                    };
+                    button::Style {
+                        background: bgc.map(Background::Color),
+                        text_color: p.text,
+                        border: border::rounded(4),
+                        ..Default::default()
+                    }
+                })
+        };
+
+        let header = container(
+            row![
+                text("Settings").size(18).font(bold()).color(p.header),
+                Space::new().width(Length::Fill),
+                button(text("Close").size(13).color(Color::WHITE))
+                    .padding([6, 14])
+                    .on_press(Msg::CloseSettings)
+                    .style(move |_, s| solid_button(p.accent, s)),
+            ]
+            .align_y(Alignment::Center),
+        )
+        .padding([12, 16])
+        .width(Length::Fill)
+        .style(move |_| container::Style {
+            border: Border {
+                color: p.rail,
+                width: 1.0,
+                ..Border::default()
+            },
+            ..Default::default()
+        });
+
+        let tabs = row![
+            tab_btn("Appearance", SettingsTab::Appearance),
+            tab_btn("Plugins", SettingsTab::Plugins),
+            tab_btn("Account", SettingsTab::Account),
+        ]
+        .spacing(6)
+        .padding([10, 16]);
+
+        let content: Element<'_, Msg> = match self.settings_tab {
+            SettingsTab::Appearance => self.appearance_tab(),
+            SettingsTab::Plugins => self.plugins_tab(),
+            SettingsTab::Account => self.account_tab(),
+        };
+
+        container(column![
+            header,
+            tabs,
+            scrollable(container(content).padding([6, 16])).height(Length::Fill)
+        ])
+        .width(Length::Fill)
+        .height(Length::Fill)
+        .style(bg(p.chat))
+        .into()
+    }
+
+    fn appearance_tab(&self) -> Element<'_, Msg> {
+        let p = self.palette;
+        let mut col = Column::new()
+            .spacing(6)
+            .push(text("Color theme").size(14).font(bold()).color(p.header));
+        for t in &self.themes {
+            let selected = t.name == self.theme_name;
+            let pal = t.palette;
+            let swatch = |c: Color| {
+                container(Space::new())
+                    .width(Length::Fixed(22.0))
+                    .height(Length::Fixed(22.0))
+                    .style(move |_| container::Style {
+                        background: Some(Background::Color(c)),
+                        border: Border {
+                            color: Color {
+                                a: 0.3,
+                                ..Color::WHITE
+                            },
+                            width: 1.0,
+                            radius: 11.0.into(),
+                        },
+                        ..Default::default()
+                    })
+            };
+            col = col.push(
+                button(
+                    row![
+                        swatch(pal.rail),
+                        swatch(pal.sidebar),
+                        swatch(pal.chat),
+                        swatch(pal.accent),
+                        text(t.name.clone()).size(14).color(p.text),
+                        Space::new().width(Length::Fill),
+                        text(if selected { "Selected" } else { "" })
+                            .size(12)
+                            .color(p.green),
+                    ]
+                    .spacing(8)
+                    .align_y(Alignment::Center),
+                )
+                .width(Length::Fill)
+                .padding([8, 12])
+                .on_press(Msg::SetTheme(t.name.clone()))
+                .style(move |_, status| {
+                    let bgc = if selected {
+                        p.selected
+                    } else if matches!(status, button::Status::Hovered) {
+                        p.hover
+                    } else {
+                        p.sidebar
+                    };
+                    button::Style {
+                        background: Some(Background::Color(bgc)),
+                        text_color: p.text,
+                        border: Border {
+                            color: if selected {
+                                p.accent
+                            } else {
+                                Color::TRANSPARENT
+                            },
+                            width: 1.0,
+                            radius: 6.0.into(),
+                        },
+                        ..Default::default()
+                    }
+                }),
+            );
+        }
+        col = col
+            .push(Space::new().height(Length::Fixed(10.0)))
+            .push(
+                row![
+                    button(text("Open themes folder").size(13).color(Color::WHITE))
+                        .padding([6, 12])
+                        .on_press(Msg::OpenThemesFolder)
+                        .style(move |_, s| solid_button(p.accent, s)),
+                    button(text("Reload themes").size(13).color(Color::WHITE))
+                        .padding([6, 12])
+                        .on_press(Msg::ReloadThemes)
+                        .style(move |_, s| solid_button(p.accent, s)),
+                ]
+                .spacing(8),
+            )
+            .push(
+                text(
+                    "Drop BetterDiscord / Vencord theme files (.theme.css) or JSON themes into the \
+                     themes folder, then press Reload. CSS themes are imported by reading their \
+                     color variables, so layout-changing CSS is ignored.",
+                )
+                .size(12)
+                .color(p.muted),
+            );
+        col.into()
+    }
+
+    fn plugins_tab(&self) -> Element<'_, Msg> {
+        let p = self.palette;
+        let filter = self.plugin_filter.to_lowercase();
+        let enabled_count = self.enabled.len();
+
+        let mut col = Column::new().spacing(8).push(
+            row![
+                text("Plugins").size(14).font(bold()).color(p.header),
+                text(format!("{enabled_count} enabled, all off by default"))
+                    .size(12)
+                    .color(p.muted),
+            ]
+            .spacing(10)
+            .align_y(Alignment::Center),
+        );
+        col = col.push(
+            text_input("Search plugins", &self.plugin_filter)
+                .on_input(Msg::PluginFilter)
+                .padding(8)
+                .style(input_style(p)),
+        );
+
+        for info in plugins::PLUGINS.iter().filter(|i| {
+            filter.is_empty()
+                || i.name.to_lowercase().contains(&filter)
+                || i.desc.to_lowercase().contains(&filter)
+        }) {
+            let on = self.on(info.id);
+            let id = info.id.to_string();
+            let mut card = Column::new().spacing(6).push(
+                checkbox(on)
+                    .label(info.name)
+                    .on_toggle(move |v| Msg::TogglePlugin(id.clone(), v))
+                    .text_size(15),
+            );
+            card = card.push(text(info.desc).size(12).color(p.muted));
+            if let (true, Some(hint)) = (on, info.setting) {
+                let sid = info.id.to_string();
+                let mut input = text_input(hint, self.setting(info.id))
+                    .on_input(move |v| Msg::PluginSetting(sid.clone(), v))
+                    .padding(8)
+                    .style(input_style(p));
+                if info.id == "custom_rpc" {
+                    input = input.on_submit(Msg::ApplyRpc);
+                }
+                card = card.push(input);
+            }
+            col = col.push(
+                container(card)
+                    .padding(10)
+                    .width(Length::Fill)
+                    .style(move |_| container::Style {
+                        background: Some(Background::Color(p.sidebar)),
+                        border: Border {
+                            color: if on { p.accent } else { Color::TRANSPARENT },
+                            width: 1.0,
+                            radius: 6.0.into(),
+                        },
+                        ..Default::default()
+                    }),
+            );
+        }
+        col = col.push(
+            text(
+                "Vencord and BetterDiscord plugins are JavaScript that patch Discord's web app, \
+                 so they can't run here. Useful ones are reimplemented in Rust instead. A disabled \
+                 plugin is skipped entirely.",
+            )
+            .size(12)
+            .color(p.muted),
+        );
+        col.into()
+    }
+
+    fn account_tab(&self) -> Element<'_, Msg> {
+        let p = self.palette;
+        let name = self
+            .me
+            .as_ref()
+            .map(|u| format!("Signed in as {} ({})", u.display(), u.username))
+            .unwrap_or_default();
+        column![
+            text(name).size(14).color(p.text),
+            checkbox(self.report_games)
+                .label("Share game activity (Playing ...)")
+                .on_toggle(Msg::ToggleGames)
+                .text_size(14),
+            button(text("Log out").size(13).color(Color::WHITE))
+                .padding([6, 14])
+                .on_press(Msg::Logout)
+                .style(move |_, s| solid_button(p.red, s)),
+        ]
+        .spacing(12)
+        .into()
+    }
+}
+
+async fn bootstrap(api: Api) -> Result<Bootstrap, String> {
+    let me = api.me().await.map_err(|e| e.to_string())?;
+    let guilds = api.guilds().await.map_err(|e| e.to_string())?;
+    let dms = api.dms().await.unwrap_or_default();
+    Ok(Bootstrap { me, guilds, dms })
+}
+
+// ---- view helpers ------------------------------------------------------------------
+
+fn bold() -> Font {
+    Font {
+        weight: Weight::Bold,
+        ..Font::DEFAULT
+    }
+}
+
+fn lighten(c: Color) -> Color {
+    Color::from_rgb(
+        c.r + (1.0 - c.r) * 0.45,
+        c.g + (1.0 - c.g) * 0.45,
+        c.b + (1.0 - c.b) * 0.45,
+    )
+}
+
+fn bg(color: Color) -> impl Fn(&Theme) -> container::Style {
+    move |_| container::Style {
+        background: Some(Background::Color(color)),
+        ..Default::default()
+    }
+}
+
+fn input_style(p: Palette) -> impl Fn(&Theme, text_input::Status) -> text_input::Style {
+    move |_, _| text_input::Style {
+        background: Background::Color(p.input),
+        border: border::rounded(8),
+        icon: p.muted,
+        placeholder: p.muted,
+        value: p.text,
+        selection: Color { a: 0.4, ..p.accent },
+    }
+}
+
+fn solid_button(color: Color, status: button::Status) -> button::Style {
+    let shade = match status {
+        button::Status::Hovered | button::Status::Pressed => 0.85,
+        _ => 1.0,
+    };
+    button::Style {
+        background: Some(Background::Color(Color::from_rgb(
+            color.r * shade,
+            color.g * shade,
+            color.b * shade,
+        ))),
+        text_color: Color::WHITE,
+        border: border::rounded(4),
+        ..Default::default()
+    }
+}
+
+fn initials(name: &str) -> String {
+    let s: String = name
+        .split_whitespace()
+        .filter_map(|w| w.chars().next())
+        .take(3)
+        .collect();
+    if s.is_empty() {
+        name.chars().take(1).collect()
+    } else {
+        s
+    }
+}
+
+fn avatar_color(id: &str) -> Color {
+    const COLORS: [Color; 6] = [
+        Color::from_rgb8(88, 101, 242),
+        Color::from_rgb8(35, 165, 90),
+        Color::from_rgb8(240, 178, 50),
+        Color::from_rgb8(235, 69, 158),
+        Color::from_rgb8(237, 66, 69),
+        Color::from_rgb8(26, 188, 156),
+    ];
+    let n: u64 = id
+        .bytes()
+        .fold(0u64, |a, b| a.wrapping_mul(31).wrapping_add(b as u64));
+    COLORS[(n % COLORS.len() as u64) as usize]
+}
+
+fn letter_avatar<'a>(id: &str, letter: &str, size: f32) -> Element<'a, Msg> {
+    let color = avatar_color(id);
+    container(
+        text(letter.to_string())
+            .size(size * 0.45)
+            .color(Color::WHITE),
+    )
+    .center(Length::Fixed(size))
+    .style(move |_| container::Style {
+        background: Some(Background::Color(color)),
+        border: border::rounded(size / 2.0),
+        ..Default::default()
+    })
+    .into()
+}
+
+enum RailIcon {
+    Text(String),
+    Image(Handle),
+}
+
+fn rail_button<'a>(
+    p: Palette,
+    icon: RailIcon,
+    selected: bool,
+    unread: bool,
+    msg: Msg,
+) -> Element<'a, Msg> {
+    let pill_h = if selected {
+        36.0
+    } else if unread {
+        8.0
+    } else {
+        0.0
+    };
+    let pill = container(Space::new())
+        .width(Length::Fixed(4.0))
+        .height(Length::Fixed(pill_h))
+        .style(move |_| container::Style {
+            background: Some(Background::Color(p.header)),
+            border: border::rounded(2),
+            ..Default::default()
+        });
+
+    let face: Element<'a, Msg> = match icon {
+        RailIcon::Text(label) => container(text(label).size(15).color(Color::WHITE))
+            .center(Length::Fixed(48.0))
+            .into(),
+        RailIcon::Image(h) => image(h)
+            .width(Length::Fixed(48.0))
+            .height(Length::Fixed(48.0))
+            .border_radius(if selected { 16.0 } else { 24.0 })
+            .into(),
+    };
+
+    let btn = button(face).padding(0).on_press(msg).style(move |_, status| {
+        let hovered = matches!(status, button::Status::Hovered);
+        let radius = if selected || hovered { 16.0 } else { 24.0 };
+        let color = if selected || hovered { p.accent } else { p.chat };
+        button::Style {
+            background: Some(Background::Color(color)),
+            text_color: Color::WHITE,
+            border: border::rounded(radius),
+            ..Default::default()
+        }
+    });
+
+    row![pill, Space::new().width(Length::Fixed(8.0)), btn]
+        .align_y(Alignment::Center)
+        .into()
+}
+
+fn day_divider<'a>(p: Palette, label: &str) -> Element<'a, Msg> {
+    let line = || {
+        container(Space::new())
+            .width(Length::Fill)
+            .height(Length::Fixed(1.0))
+            .style(bg(p.selected))
+    };
+    container(
+        row![
+            line(),
+            text(label.to_string()).size(12).font(bold()).color(p.muted),
+            line()
+        ]
+        .spacing(8)
+        .align_y(Alignment::Center),
+    )
+    .padding([14, 0])
+    .into()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn ch(id: &str, kind: u8, name: &str, parent: Option<&str>, pos: i32) -> Channel {
+        Channel {
+            id: id.into(),
+            kind,
+            name: Some(name.into()),
+            position: Some(pos),
+            parent_id: parent.map(String::from),
+            recipients: vec![],
+            last_message_id: None,
+        }
+    }
+
+    #[test]
+    fn channels_group_under_categories_and_hide_voice() {
+        let chs = vec![
+            ch("1", 4, "Text", None, 0),
+            ch("2", 0, "general", Some("1"), 1),
+            ch("3", 0, "memes", Some("1"), 0),
+            ch("4", 2, "voice-lobby", Some("1"), 2),
+            ch("5", 0, "welcome", None, 0),
+            ch("6", 4, "Empty voice-only", None, 1),
+            ch("7", 2, "talk", Some("6"), 0),
+        ];
+        let names: Vec<String> = channel_rows(&chs)
+            .into_iter()
+            .map(|r| match r {
+                Row::Category(n) => format!("[{n}]"),
+                Row::Channel(c) => c.label(),
+            })
+            .collect();
+        assert_eq!(names, ["welcome", "[Text]", "memes", "general"]);
+    }
+
+    #[test]
+    fn initials_work() {
+        assert_eq!(initials("My Cool Server"), "MCS");
+        assert_eq!(initials("Rust"), "R");
+    }
+
+    fn msg(id: u64, content: &str) -> Message {
+        serde_json::from_value(serde_json::json!({
+            "id": id.to_string(), "channel_id": "c1", "content": content,
+            "timestamp": "2026-11-27T03:00:00.000000+00:00",
+            "author": {"id": "1", "username": "alice"}
+        }))
+        .unwrap()
+    }
+
+    fn app_with_messages(ids: std::ops::RangeInclusive<u64>) -> App {
+        let (mut app, _) = App::new();
+        app.phase = Phase::Ready;
+        app.current = Some(ch("c1", 0, "general", None, 0));
+        app.messages
+            .insert("c1".into(), ids.map(|i| msg(i, &format!("m{i}"))).collect());
+        app
+    }
+
+    #[test]
+    fn older_pages_are_prepended_in_order_without_duplicates() {
+        let mut app = app_with_messages(100..=149);
+        app.loading_older.insert("c1".into());
+        let older: Vec<Message> = (49..=100).map(|i| msg(i, "old")).collect(); // 100 overlaps
+        let _ = app.update(Msg::OlderLoaded("c1".into(), Ok(older)));
+        let ids: Vec<u64> = app.messages["c1"]
+            .iter()
+            .map(|m| m.id.parse().unwrap())
+            .collect();
+        assert_eq!(ids.len(), 101);
+        assert_eq!(ids.first(), Some(&49));
+        assert!(ids.windows(2).all(|w| w[0] < w[1]), "ordering broke");
+        assert!(!app.loading_older.contains("c1"));
+        assert!(!app.exhausted.contains("c1")); // 52 returned >= page size
+    }
+
+    #[test]
+    fn short_page_marks_channel_exhausted() {
+        let mut app = app_with_messages(100..=149);
+        let _ = app.update(Msg::OlderLoaded(
+            "c1".into(),
+            Ok((90..=99).map(|i| msg(i, "x")).collect()),
+        ));
+        assert!(app.exhausted.contains("c1"));
+        assert_eq!(app.messages["c1"].len(), 60);
+    }
+
+    #[test]
+    fn message_logger_keeps_deleted_messages() {
+        let mut app = app_with_messages(1..=3);
+        app.enabled.insert("message_logger".into());
+        let _ = app.update(Msg::Gateway(GatewayEvent::MessageDelete {
+            channel_id: "c1".into(),
+            id: "2".into(),
+        }));
+        assert_eq!(app.messages["c1"].len(), 3);
+        assert!(app.messages["c1"][1].deleted);
+
+        app.enabled.remove("message_logger");
+        let _ = app.update(Msg::Gateway(GatewayEvent::MessageDelete {
+            channel_id: "c1".into(),
+            id: "3".into(),
+        }));
+        assert_eq!(app.messages["c1"].len(), 2);
+    }
+
+    #[test]
+    fn typing_indicator_text_and_clearing() {
+        let mut app = app_with_messages(1..=1);
+        let _ = app.update(Msg::Gateway(GatewayEvent::Typing {
+            channel_id: "c1".into(),
+            user_id: "7".into(),
+            name: Some("Bob".into()),
+        }));
+        assert_eq!(app.typing_text("c1"), "Bob is typing...");
+        // a message from the typist clears the indicator
+        let mut m = msg(5, "hi");
+        m.author.id = "7".into();
+        let _ = app.update(Msg::Gateway(GatewayEvent::MessageCreate(m)));
+        assert_eq!(app.typing_text("c1"), "");
+    }
+}

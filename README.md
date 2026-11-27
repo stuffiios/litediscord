@@ -1,0 +1,85 @@
+# Discord Lite
+
+A lightweight, native Rust client for Discord, built with [iced](https://iced.rs). Dark Discord-style layout, live messages, DMs and game activity detection, without Electron.
+
+> **Warning:** using a third-party client with a user account is against Discord's Terms of Service and can get the account disabled. Use it on an account you can afford to lose. Never share your token.
+
+## What works
+
+- Token login (optionally remembered), server rail with icons, channel categories, DMs with avatars
+- History loads 50 messages at a time; scroll up and older messages load automatically until the start of the channel
+- Sending, live updates, edits, deletes, typing indicators, unread markers
+- Discord-style messages: avatars, grouped messages, "Today at" stamps, date dividers, reply previews, reactions, inline images, file buttons, markdown (bold, italic, underline, strikethrough, code, code blocks, quotes, links, @mentions, #channels)
+- Themes: 8 built-in (Dark, Ash, Onyx, Light, Nord, Catppuccin Mocha, Dracula, Midnight Blue) plus your own
+- Plugins (Settings > Plugins, all off by default, searchable): MessageLogger, PlatformIndicators, FakeNitro, ForceOwnerCrown, 24HourClock, ShowMeYourName, ClearURLs, TextReplace, CustomRPC. A disabled plugin is skipped entirely. FakeNitro sends emoji as image links and unlocks no real Nitro feature.
+- Game / app detection: scans running processes every 15s and shows "Playing X" on your account
+
+## Not built yet
+
+- Voice, video, and screen sharing (see notes below)
+- Emoji images, uploads, replying/reacting from the client, member list, search, threads, forums
+
+## Themes
+
+Settings > Appearance lists every theme. To add more, click "Open themes folder" and drop files in:
+
+- **BetterDiscord / Vencord themes (.css):** the colors are imported by reading the theme's color variables (`--background-primary`, `--text-normal`, `--brand-experiment`, ...). Layout, fonts and effects in the CSS are ignored. Themes that don't define those variables won't import.
+- **JSON themes:** `{"name": "Mine", "chat": "#000000", "sidebar": "#111111", "accent": "#ff0055"}`. Keys: rail, sidebar, panel, chat, input, hover, selected, text, muted, header, accent, link, green, red. Missing keys use the Dark colors.
+
+Press "Reload themes" after adding files.
+
+## Plugins
+
+Vencord and BetterDiscord plugins are JavaScript that patch Discord's web app, so they cannot run in a native client. Useful ones are reimplemented in Rust instead.
+
+## Build and run (Windows)
+
+1. Install Rust from https://rustup.rs (accept the defaults; you also need the "Desktop development with C++" build tools if rustup asks).
+2. In this folder:
+
+   ```
+   cargo run --release
+   ```
+
+   The binary ends up at `target\release\discord-lite.exe`.
+
+## Getting your token
+
+Open Discord in a browser, press F12, go to the Network tab, send any message or reload, click a request to `discord.com/api`, and copy the `authorization` request header value. Treat it like a password. You can also set the `DISCORD_TOKEN` environment variable instead of typing it.
+
+## Lower RAM
+
+The default renderer uses the GPU, which adds a fixed memory overhead. If you want the lightest setup, try the software renderer:
+
+```
+set ICED_BACKEND=tiny-skia
+discord-lite.exe
+```
+
+## Custom games
+
+Add your own games by creating `games.json` next to the exe (or in `%APPDATA%\discord-lite\`):
+
+```json
+{
+  "mygame.exe": "My Game",
+  "anotherone.exe": "Another One"
+}
+```
+
+Process names are matched case-insensitively. The built-in list lives in `src/games.rs`.
+
+## Files
+
+- `src/gateway.rs` WebSocket gateway (heartbeat, identify, events, presence updates)
+- `src/api.rs` REST calls (guilds, channels, messages, send)
+- `src/games.rs` process scanning and the built-in game list
+- `src/main.rs` the iced UI and app state
+- Config is stored in `%APPDATA%\discord-lite\config.json` (the token is saved there in plain text only if "Remember me" is ticked)
+
+## No Visual Studio? Build on GitHub instead
+
+1. Create a free GitHub account and a new **private** repository.
+2. Upload the contents of this folder (including the hidden `.github` folder) to it.
+3. Open the repository's **Actions** tab. The "Build Windows exe" job starts by itself (about 10 minutes on the first run).
+4. When it finishes, open the run and download `discord-lite-windows` under **Artifacts**. Unzip it to get `discord-lite.exe`.

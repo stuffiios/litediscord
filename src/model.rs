@@ -1,0 +1,285 @@
+use chrono::{DateTime, Local, TimeZone};
+use serde::Deserialize;
+
+#[derive(Debug, Clone, Deserialize)]
+pub struct User {
+    pub id: String,
+    pub username: String,
+    #[serde(default)]
+    pub global_name: Option<String>,
+    #[serde(default)]
+    pub avatar: Option<String>,
+}
+
+impl User {
+    pub fn display(&self) -> &str {
+        self.global_name
+            .as_deref()
+            .filter(|s| !s.is_empty())
+            .unwrap_or(&self.username)
+    }
+
+    pub fn avatar_url(&self) -> String {
+        match &self.avatar {
+            Some(hash) => format!(
+                "https://cdn.discordapp.com/avatars/{}/{hash}.png?size=64",
+                self.id
+            ),
+            None => {
+                let idx = self.id.parse::<u64>().map(|n| (n >> 22) % 6).unwrap_or(0);
+                format!("https://cdn.discordapp.com/embed/avatars/{idx}.png")
+            }
+        }
+    }
+}
+
+#[derive(Debug, Clone, Deserialize)]
+pub struct Guild {
+    pub id: String,
+    pub name: String,
+    #[serde(default)]
+    pub icon: Option<String>,
+}
+
+impl Guild {
+    pub fn icon_url(&self) -> Option<String> {
+        self.icon
+            .as_ref()
+            .map(|h| format!("https://cdn.discordapp.com/icons/{}/{h}.png?size=96", self.id))
+    }
+}
+
+pub const CH_TEXT: u8 = 0;
+pub const CH_DM: u8 = 1;
+pub const CH_GROUP_DM: u8 = 3;
+pub const CH_CATEGORY: u8 = 4;
+pub const CH_ANNOUNCEMENT: u8 = 5;
+
+#[derive(Debug, Clone, Deserialize)]
+pub struct Channel {
+    pub id: String,
+    #[serde(rename = "type")]
+    pub kind: u8,
+    #[serde(default)]
+    pub name: Option<String>,
+    #[serde(default)]
+    pub position: Option<i32>,
+    #[serde(default)]
+    pub parent_id: Option<String>,
+    #[serde(default)]
+    pub recipients: Vec<User>,
+    #[serde(default)]
+    pub last_message_id: Option<String>,
+}
+
+impl Channel {
+    pub fn is_text(&self) -> bool {
+        matches!(self.kind, CH_TEXT | CH_ANNOUNCEMENT)
+    }
+
+    /// Name shown in the sidebar and chat header.
+    pub fn label(&self) -> String {
+        match self.kind {
+            CH_DM | CH_GROUP_DM => {
+                if let Some(n) = self.name.as_deref().filter(|n| !n.is_empty()) {
+                    n.to_string()
+                } else {
+                    self.recipients
+                        .iter()
+                        .map(|u| u.display().to_string())
+                        .collect::<Vec<_>>()
+                        .join(", ")
+                }
+            }
+            _ => self.name.clone().unwrap_or_else(|| "unknown".into()),
+        }
+    }
+
+    pub fn is_dm(&self) -> bool {
+        matches!(self.kind, CH_DM | CH_GROUP_DM)
+    }
+}
+
+#[derive(Debug, Clone, Deserialize)]
+pub struct Attachment {
+    pub filename: String,
+    pub url: String,
+    #[serde(default)]
+    pub proxy_url: Option<String>,
+    #[serde(default)]
+    pub content_type: Option<String>,
+    #[serde(default)]
+    pub width: Option<u32>,
+    #[serde(default)]
+    pub height: Option<u32>,
+}
+
+impl Attachment {
+    pub fn is_image(&self) -> bool {
+        self.content_type
+            .as_deref()
+            .is_some_and(|t| t.starts_with("image/") && !t.contains("svg"))
+            && self.width.is_some()
+    }
+
+    /// Display size, scaled down to fit a 400x300 box.
+    pub fn display_size(&self) -> (f32, f32) {
+        let (w, h) = (
+            self.width.unwrap_or(400) as f32,
+            self.height.unwrap_or(300) as f32,
+        );
+        let scale = (400.0 / w).min(300.0 / h).min(1.0);
+        ((w * scale).max(1.0), (h * scale).max(1.0))
+    }
+
+    /// URL of a resized PNG rendition, served by Discord's media proxy.
+    pub fn thumb_url(&self) -> String {
+        let (w, h) = self.display_size();
+        let base = self.proxy_url.as_deref().unwrap_or(&self.url);
+        let sep = if base.contains('?') { '&' } else { '?' };
+        format!("{base}{sep}format=png&width={}&height={}", w as u32, h as u32)
+    }
+}
+
+#[derive(Debug, Clone, Deserialize)]
+pub struct Emoji {
+    #[serde(default)]
+    pub id: Option<String>,
+    #[serde(default)]
+    pub name: Option<String>,
+}
+
+#[derive(Debug, Clone, Deserialize)]
+pub struct Reaction {
+    pub count: u32,
+    pub emoji: Emoji,
+    #[serde(default)]
+    pub me: bool,
+}
+
+/// A custom emoji owned by a server.
+#[derive(Debug, Clone, Deserialize)]
+pub struct GuildEmoji {
+    pub id: String,
+    pub name: String,
+    #[serde(default)]
+    pub animated: bool,
+}
+
+/// Which kinds of client a user is currently online on.
+#[derive(Debug, Clone, Copy, Default, PartialEq)]
+pub struct Platforms {
+    pub desktop: bool,
+    pub mobile: bool,
+    pub web: bool,
+}
+
+impl Platforms {
+    pub fn any(&self) -> bool {
+        self.desktop || self.mobile || self.web
+    }
+
+    pub fn label(&self) -> String {
+        let mut v = Vec::new();
+        if self.desktop {
+            v.push("Desktop");
+        }
+        if self.mobile {
+            v.push("Mobile");
+        }
+        if self.web {
+            v.push("Web");
+        }
+        v.join(" + ")
+    }
+}
+
+/// The message a reply points at (often partial or missing).
+#[derive(Debug, Clone, Deserialize)]
+pub struct RefMessage {
+    #[serde(default)]
+    pub author: Option<User>,
+    #[serde(default)]
+    pub content: String,
+    #[serde(default)]
+    pub attachments: Vec<Attachment>,
+}
+
+#[derive(Debug, Clone, Deserialize)]
+pub struct Message {
+    pub id: String,
+    pub channel_id: String,
+    #[serde(default)]
+    pub guild_id: Option<String>,
+    pub author: User,
+    #[serde(default)]
+    pub content: String,
+    pub timestamp: String,
+    #[serde(default)]
+    pub edited_timestamp: Option<String>,
+    #[serde(default)]
+    pub attachments: Vec<Attachment>,
+    #[serde(default)]
+    pub mentions: Vec<User>,
+    #[serde(default)]
+    pub reactions: Vec<Reaction>,
+    #[serde(default)]
+    pub referenced_message: Option<Box<RefMessage>>,
+    /// Set locally by the MessageLogger plugin when the message was deleted.
+    #[serde(skip)]
+    pub deleted: bool,
+}
+
+impl Message {
+    pub fn local_time(&self) -> Option<DateTime<Local>> {
+        DateTime::parse_from_rfc3339(&self.timestamp)
+            .ok()
+            .map(|d| d.with_timezone(&Local))
+    }
+}
+
+#[derive(Debug, Clone, Deserialize)]
+pub struct MessageUpdate {
+    pub id: String,
+    pub channel_id: String,
+    #[serde(default)]
+    pub content: Option<String>,
+    #[serde(default)]
+    pub edited_timestamp: Option<String>,
+    #[serde(default)]
+    pub reactions: Option<Vec<Reaction>>,
+}
+
+/// Parses a snowflake id for ordering; unknown ids sort last.
+pub fn snowflake(id: &Option<String>) -> u64 {
+    id.as_deref().and_then(|s| s.parse().ok()).unwrap_or(0)
+}
+
+/// "5:25 AM" or "05:25" depending on the 24h setting.
+pub fn clock(t: &DateTime<Local>, use_24h: bool) -> String {
+    if use_24h {
+        t.format("%H:%M").to_string()
+    } else {
+        t.format("%-I:%M %p").to_string()
+    }
+}
+
+/// Discord-style label used on the first message of a group.
+pub fn group_stamp(t: &DateTime<Local>, now: &DateTime<Local>, use_24h: bool) -> String {
+    let days = (now.date_naive() - t.date_naive()).num_days();
+    let when = clock(t, use_24h);
+    match days {
+        0 => format!("Today at {when}"),
+        1 => format!("Yesterday at {when}"),
+        _ => format!("{} {when}", t.format("%d/%m/%Y")),
+    }
+}
+
+pub fn day_label(t: &DateTime<Local>) -> String {
+    t.format("%B %-d, %Y").to_string()
+}
+
+#[allow(dead_code)]
+pub fn local_from_millis(ms: i64) -> Option<DateTime<Local>> {
+    Local.timestamp_millis_opt(ms).single()
+}

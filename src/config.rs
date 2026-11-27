@@ -1,0 +1,78 @@
+use serde::{Deserialize, Serialize};
+use std::path::PathBuf;
+
+#[derive(Debug, Serialize, Deserialize)]
+pub struct Config {
+    #[serde(default)]
+    pub token: Option<String>,
+    #[serde(default = "yes")]
+    pub report_games: bool,
+    #[serde(default = "default_theme")]
+    pub theme: String,
+    /// Ids of enabled plugins. Everything is off by default.
+    #[serde(default)]
+    pub plugins: Vec<String>,
+    #[serde(default)]
+    pub plugin_settings: std::collections::HashMap<String, String>,
+}
+
+impl Default for Config {
+    fn default() -> Self {
+        Config {
+            token: None,
+            report_games: true,
+            theme: default_theme(),
+            plugins: Vec::new(),
+            plugin_settings: Default::default(),
+        }
+    }
+}
+
+fn yes() -> bool {
+    true
+}
+
+fn default_theme() -> String {
+    "Dark".into()
+}
+
+pub fn dir() -> PathBuf {
+    let base = std::env::var_os("APPDATA")
+        .map(PathBuf::from)
+        .or_else(|| std::env::var_os("XDG_CONFIG_HOME").map(PathBuf::from))
+        .or_else(|| std::env::var_os("HOME").map(|h| PathBuf::from(h).join(".config")))
+        .unwrap_or_else(|| PathBuf::from("."));
+    base.join("discord-lite")
+}
+
+pub fn themes_dir() -> PathBuf {
+    dir().join("themes")
+}
+
+fn path() -> PathBuf {
+    dir().join("config.json")
+}
+
+pub fn load() -> Config {
+    std::fs::read_to_string(path())
+        .ok()
+        .and_then(|t| serde_json::from_str(&t).ok())
+        .unwrap_or_default()
+}
+
+pub fn save(cfg: &Config) {
+    let _ = std::fs::create_dir_all(dir());
+    if let Ok(text) = serde_json::to_string_pretty(cfg) {
+        let _ = std::fs::write(path(), text);
+    }
+}
+
+/// Opens a URL or folder with the system's default handler.
+pub fn open_external(target: &str) {
+    #[cfg(target_os = "windows")]
+    let _ = std::process::Command::new("explorer").arg(target).spawn();
+    #[cfg(target_os = "macos")]
+    let _ = std::process::Command::new("open").arg(target).spawn();
+    #[cfg(all(unix, not(target_os = "macos")))]
+    let _ = std::process::Command::new("xdg-open").arg(target).spawn();
+}

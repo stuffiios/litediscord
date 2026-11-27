@@ -1,0 +1,316 @@
+use crate::model::{Message, MessageUpdate, Platforms, User};
+use anyhow::{Result, anyhow, bail};
+use futures_util::{SinkExt, Stream, StreamExt};
+use serde_json::{Value, json};
+use std::time::Duration;
+use tokio::sync::mpsc;
+use tokio_tungstenite::{connect_async, tungstenite::Message as Ws};
+
+const GATEWAY_URL: &str = "wss://gateway.discord.gg/?v=10&encoding=json";
+
+#[derive(Debug, Clone)]
+pub enum GatewayCommand {
+    /// Set (or clear) the "Playing ..." activity.
+    SetActivity(Option<String>),
+}
+
+#[derive(Debug, Clone)]
+pub enum GatewayEvent {
+    Connected(mpsc::Sender<GatewayCommand>),
+    Ready(User),
+    MessageCreate(Message),
+    MessageUpdate(MessageUpdate),
+    MessageDelete { channel_id: String, id: String },
+    Presence {
+        user_id: String,
+        platforms: Platforms,
+    },
+    Typing {
+        channel_id: String,
+        user_id: String,
+        name: Option<String>,
+    },
+    Disconnected(String),
+}
+
+/// A self-reconnecting gateway connection exposed as a stream of events.
+pub fn connect(token: String) -> impl Stream<Item = GatewayEvent> {
+    iced::stream::channel(256, async move |mut out| {
+        loop {
+            let reason = match session(GATEWAY_URL, &token, &mut out).await {
+                Ok(()) => "connection closed".to_string(),
+                Err(e) => e.to_string(),
+            };
+            if out.send(GatewayEvent::Disconnected(reason)).await.is_err() {
+                return;
+            }
+            tokio::time::sleep(Duration::from_secs(5)).await;
+        }
+    })
+}
+
+fn presence(activity: &Option<String>) -> Value {
+    let activities: Vec<Value> = activity
+        .iter()
+        .map(|name| json!({ "name": name, "type": 0 }))
+        .collect();
+    json!({ "since": null, "activities": activities, "status": "online", "afk": false })
+}
+
+async fn session(
+    url: &str,
+    token: &str,
+    out: &mut futures::channel::mpsc::Sender<GatewayEvent>,
+) -> Result<()> {
+    let (ws, _) = connect_async(url).await?;
+    let (mut write, mut read) = ws.split();
+
+    // 1. Hello -> heartbeat interval
+    let hello = next_payload(&mut read).await?;
+    if hello["op"] != 10 {
+        bail!("expected Hello from gateway");
+    }
+    let interval = Duration::from_millis(
+        hello["d"]["heartbeat_interval"]
+            .as_u64()
+            .ok_or_else(|| anyhow!("missing heartbeat interval"))?,
+    );
+
+    // 2. Identify
+    let identify = json!({
+        "op": 2,
+        "d": {
+            "token": token,
+            "properties": { "os": "windows", "browser": "discord-lite", "device": "discord-lite" },
+            "presence": presence(&None),
+        }
+    });
+    write.send(Ws::text(identify.to_string())).await?;
+
+    let (tx, mut rx) = mpsc::channel::<GatewayCommand>(16);
+    let _ = out.send(GatewayEvent::Connected(tx)).await;
+
+    let mut heartbeat = tokio::time::interval_at(tokio::time::Instant::now() + interval, interval);
+    let mut seq: Option<u64> = None;
+
+    loop {
+        tokio::select! {
+            _ = heartbeat.tick() => {
+                write.send(Ws::text(json!({ "op": 1, "d": seq }).to_string())).await?;
+            }
+            cmd = rx.recv() => {
+                let Some(GatewayCommand::SetActivity(activity)) = cmd else { continue };
+                let payload = json!({ "op": 3, "d": presence(&activity) });
+                write.send(Ws::text(payload.to_string())).await?;
+            }
+            frame = read.next() => {
+                let frame = frame.ok_or_else(|| anyhow!("gateway closed"))??;
+                let text = match frame {
+                    Ws::Text(t) => t,
+                    Ws::Close(c) => bail!("gateway closed: {:?}", c.map(|c| c.reason.to_string())),
+                    _ => continue,
+                };
+                let payload: Value = serde_json::from_str(text.as_str())?;
+                if let Some(s) = payload["s"].as_u64() {
+                    seq = Some(s);
+                }
+                match payload["op"].as_u64() {
+                    Some(0) => dispatch(&payload, out).await,
+                    Some(1) => write.send(Ws::text(json!({ "op": 1, "d": seq }).to_string())).await?,
+                    Some(7) => bail!("gateway asked us to reconnect"),
+                    Some(9) => bail!("session invalidated (check your token)"),
+                    _ => {}
+                }
+            }
+        }
+    }
+}
+
+async fn next_payload<S>(read: &mut S) -> Result<Value>
+where
+    S: Stream<Item = Result<Ws, tokio_tungstenite::tungstenite::Error>> + Unpin,
+{
+    loop {
+        match read.next().await.ok_or_else(|| anyhow!("gateway closed"))?? {
+            Ws::Text(t) => return Ok(serde_json::from_str(t.as_str())?),
+            Ws::Close(_) => bail!("gateway closed"),
+            _ => {}
+        }
+    }
+}
+
+/// Reads `client_status` ({"desktop": "online", "mobile": "idle", ...}).
+pub fn parse_platforms(client_status: &Value) -> Platforms {
+    let on = |k: &str| {
+        client_status[k]
+            .as_str()
+            .is_some_and(|s| s != "offline" && s != "invisible")
+    };
+    Platforms {
+        desktop: on("desktop"),
+        mobile: on("mobile"),
+        web: on("web"),
+    }
+}
+
+/// Presences included in READY (friends / merged presences), best effort since
+/// the layout differs between account types.
+pub fn parse_ready_presences(d: &Value) -> Vec<(String, Platforms)> {
+    let mut out = Vec::new();
+    let mut take = |list: &Value| {
+        for p in list.as_array().into_iter().flatten() {
+            let id = p["user_id"]
+                .as_str()
+                .or_else(|| p["user"]["id"].as_str());
+            if let Some(id) = id {
+                out.push((id.to_string(), parse_platforms(&p["client_status"])));
+            }
+        }
+    };
+    take(&d["presences"]);
+    take(&d["merged_presences"]["friends"]);
+    out
+}
+
+async fn dispatch(payload: &Value, out: &mut futures::channel::mpsc::Sender<GatewayEvent>) {
+    let d = payload["d"].clone();
+    if payload["t"].as_str() == Some("READY") {
+        for (user_id, platforms) in parse_ready_presences(&d) {
+            let _ = out
+                .send(GatewayEvent::Presence { user_id, platforms })
+                .await;
+        }
+    }
+    let event = match payload["t"].as_str() {
+        Some("READY") => serde_json::from_value(d["user"].clone())
+            .ok()
+            .map(GatewayEvent::Ready),
+        Some("MESSAGE_CREATE") => serde_json::from_value(d).ok().map(GatewayEvent::MessageCreate),
+        Some("MESSAGE_UPDATE") => serde_json::from_value(d).ok().map(GatewayEvent::MessageUpdate),
+        Some("MESSAGE_DELETE") => Some(GatewayEvent::MessageDelete {
+            channel_id: d["channel_id"].as_str().unwrap_or_default().to_string(),
+            id: d["id"].as_str().unwrap_or_default().to_string(),
+        }),
+        Some("PRESENCE_UPDATE") => d["user"]["id"].as_str().map(|id| GatewayEvent::Presence {
+            user_id: id.to_string(),
+            platforms: parse_platforms(&d["client_status"]),
+        }),
+        Some("TYPING_START") => {
+            let member = &d["member"];
+            let name = member["nick"]
+                .as_str()
+                .or_else(|| member["user"]["global_name"].as_str())
+                .or_else(|| member["user"]["username"].as_str())
+                .map(String::from);
+            Some(GatewayEvent::Typing {
+                channel_id: d["channel_id"].as_str().unwrap_or_default().to_string(),
+                user_id: d["user_id"].as_str().unwrap_or_default().to_string(),
+                name,
+            })
+        }
+        _ => None,
+    };
+    if let Some(event) = event {
+        let _ = out.send(event).await;
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn parses_platforms_and_ready_presences() {
+        let p = parse_platforms(&json!({"desktop":"online","mobile":"idle","web":"offline"}));
+        assert_eq!(p, Platforms { desktop: true, mobile: true, web: false });
+        assert!(!parse_platforms(&json!({})).any());
+        let ready = json!({
+            "presences": [{"user": {"id": "5"}, "client_status": {"web": "online"}}],
+            "merged_presences": {"friends": [{"user_id": "6", "client_status": {"mobile": "dnd"}}]}
+        });
+        let got = parse_ready_presences(&ready);
+        assert_eq!(got.len(), 2);
+        assert!(got[0].1.web && got[1].1.mobile);
+    }
+    use tokio::net::TcpListener;
+
+    /// Spins up a fake gateway and checks Hello -> Identify -> dispatch handling,
+    /// heartbeats, and presence updates sent through the command channel.
+    #[tokio::test]
+    async fn talks_to_a_fake_gateway() {
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let url = format!("ws://{}", listener.local_addr().unwrap());
+
+        let server = tokio::spawn(async move {
+            let (stream, _) = listener.accept().await.unwrap();
+            let mut ws = tokio_tungstenite::accept_async(stream).await.unwrap();
+            ws.send(Ws::text(json!({"op":10,"d":{"heartbeat_interval":100}}).to_string()))
+                .await
+                .unwrap();
+
+            let mut seen_identify = false;
+            let mut seen_heartbeat = false;
+            let mut seen_presence = false;
+            while let Some(Ok(Ws::Text(t))) = ws.next().await {
+                let v: Value = serde_json::from_str(t.as_str()).unwrap();
+                match v["op"].as_u64() {
+                    Some(2) => {
+                        assert_eq!(v["d"]["token"], "secret-token");
+                        seen_identify = true;
+                        ws.send(Ws::text(json!({"op":0,"s":1,"t":"MESSAGE_CREATE","d":{
+                            "id":"10","channel_id":"20","guild_id":"30","content":"hello",
+                            "timestamp":"2026-11-27T03:00:00.000000+00:00",
+                            "author":{"id":"1","username":"alice","global_name":"Alice"}
+                        }}).to_string())).await.unwrap();
+                    }
+                    Some(1) => {
+                        seen_heartbeat = true;
+                        assert_eq!(v["d"], 1); // last sequence number
+                    }
+                    Some(3) => {
+                        assert_eq!(v["d"]["activities"][0]["name"], "VALORANT");
+                        seen_presence = true;
+                    }
+                    _ => {}
+                }
+                if seen_identify && seen_heartbeat && seen_presence {
+                    return true;
+                }
+            }
+            false
+        });
+
+        let (tx, mut rx) = futures::channel::mpsc::channel(16);
+        let client = tokio::spawn(async move {
+            let mut tx = tx;
+            let _ = session(&url, "secret-token", &mut tx).await;
+        });
+
+        let mut got_message = false;
+        while let Some(event) = rx.next().await {
+            match event {
+                GatewayEvent::Connected(cmd) => {
+                    cmd.send(GatewayCommand::SetActivity(Some("VALORANT".into())))
+                        .await
+                        .unwrap();
+                }
+                GatewayEvent::MessageCreate(m) => {
+                    assert_eq!(m.content, "hello");
+                    assert_eq!(m.author.display(), "Alice");
+                    got_message = true;
+                }
+                _ => {}
+            }
+            if got_message {
+                break;
+            }
+        }
+        assert!(got_message, "client never surfaced the dispatched message");
+        let ok = tokio::time::timeout(Duration::from_secs(3), server)
+            .await
+            .expect("server timed out")
+            .unwrap();
+        assert!(ok, "server did not see identify + heartbeat + presence");
+        client.abort();
+    }
+}
