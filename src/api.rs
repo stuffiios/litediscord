@@ -57,10 +57,10 @@ impl Api {
         self.get(&format!("/guilds/{guild_id}/channels")).await
     }
 
-    /// The owner's user id (only the full guild object carries it).
-    pub async fn guild_owner(&self, guild_id: &str) -> Result<Option<String>> {
+    /// Owner and roles (only the full guild object carries them).
+    pub async fn guild_info(&self, guild_id: &str) -> Result<crate::model::GuildInfo> {
         let v: serde_json::Value = self.get(&format!("/guilds/{guild_id}")).await?;
-        Ok(v["owner_id"].as_str().map(String::from))
+        Ok(crate::model::GuildInfo::from_json(&v))
     }
 
     pub async fn guild_emojis(&self, guild_id: &str) -> Result<Vec<crate::model::GuildEmoji>> {
@@ -197,6 +197,56 @@ impl Api {
             .context("network error")?;
         Self::decode(resp).await
     }
+
+    /// Sends a message with file attachments (multipart: payload_json + files[N]).
+    pub async fn send_files(
+        &self,
+        channel_id: &str,
+        content: &str,
+        reply_to: Option<(&str, Option<&str>)>,
+        files: Vec<(String, Vec<u8>)>,
+    ) -> Result<Message> {
+        let mut payload = serde_json::json!({ "content": content });
+        if let Some((id, guild)) = reply_to {
+            payload["message_reference"] = serde_json::json!({
+                "message_id": id, "channel_id": channel_id, "guild_id": guild
+            });
+        }
+        let mut atts = Vec::new();
+        let mut form = reqwest::multipart::Form::new();
+        for (i, (name, bytes)) in files.into_iter().enumerate() {
+            atts.push(serde_json::json!({ "id": i, "filename": name }));
+            form = form.part(
+                format!("files[{i}]"),
+                reqwest::multipart::Part::bytes(bytes).file_name(name),
+            );
+        }
+        payload["attachments"] = serde_json::Value::Array(atts);
+        form = form.text("payload_json", payload.to_string());
+        let resp = self
+            .client
+            .post(format!("{BASE}/channels/{channel_id}/messages"))
+            .header("Authorization", &self.token)
+            .multipart(form)
+            .send()
+            .await
+            .context("network error")?;
+        Self::decode(resp).await
+    }
+}
+
+/// Reads picked files off disk (done off the UI thread).
+pub async fn read_files(paths: Vec<std::path::PathBuf>) -> Result<Vec<(String, Vec<u8>)>> {
+    let mut out = Vec::new();
+    for p in paths {
+        let name = p
+            .file_name()
+            .map(|n| n.to_string_lossy().to_string())
+            .unwrap_or_else(|| "file".into());
+        let bytes = tokio::fs::read(&p).await.with_context(|| format!("can't read {name}"))?;
+        out.push((name, bytes));
+    }
+    Ok(out)
 }
 
 /// Downloads an image from Discord's CDN (no authentication needed).

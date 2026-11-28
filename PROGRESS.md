@@ -1,0 +1,75 @@
+# Progress
+
+Discord Lite is a native Rust client (iced) that logs in with your account token and talks to Discord's normal client API and gateway. Using it breaks Discord's Terms of Service. Use an account you can afford to lose.
+
+Status key: **Done** = built and checked in screenshots/tests here. **Untested live** = built, but never run against real Discord by me. **Todo** = not built yet.
+
+## Messaging
+| Feature | Status |
+|---|---|
+| Servers, channels, categories, DMs, group DMs | Done (live use confirmed by you early on) |
+| Message history, loads older when you scroll up | Done |
+| Send, live updates, edits, deletes, typing indicator | Done |
+| Reply, edit, delete, pin, copy text/link/ID | Untested live |
+| Reactions: add/remove, live counts, picker | Untested live |
+| Mentions, channel links, markdown, code blocks, quotes | Done |
+| Inline images, file buttons | Done |
+| Upload attachments, paste images | Todo |
+| Embeds (link previews, rich embeds) | Todo |
+| Custom server emoji images | Todo |
+| Threads and forums | Todo |
+| Search | Todo |
+
+## People
+| Feature | Status |
+|---|---|
+| Friends page (Online / All / Pending / Blocked), Active Now | Untested live |
+| Presence and status dots, platform icons | Untested live |
+| Set your status (Online / Idle / DND / Invisible) | Untested live |
+| Profiles (bio, member since, mutual servers/friends) | Untested live |
+| Member list: role groups, colors, activity, crown | Untested live |
+| Right-click menus (messages, DMs, people) | Untested live |
+| Roles and permissions shown (role colors) | Partly: colors and groups only |
+| Hide channels you can't access / permission checks | Todo |
+
+## Desktop
+| Feature | Status |
+|---|---|
+| Themes (11 built-in, BetterDiscord/Vencord CSS colors, JSON) | Done |
+| Text size, UI scale, draggable panels | Done |
+| Game and app detection with icons | Untested live |
+| Notifications: badges, window title count, Windows toasts, DND mutes | Untested live |
+| Plugins (off by default): MessageLogger, PlatformIndicators, FakeNitro, ForceOwnerCrown, 24HourClock, ShowMeYourName, ClearURLs, TextReplace, CustomRPC, AppleEmoji | Done / untested live |
+| Ctrl+K quick switcher, keyboard shortcuts | Todo |
+| Image viewer, video player | Todo |
+| Round app icon | Untested on Windows |
+
+## Voice and video
+| Feature | Status |
+|---|---|
+| Join voice channels / calls | Todo (next big step) |
+| Mic and speaker selection, mute/deafen, push-to-talk, voice activity | Todo |
+| Camera, screen share, watching streams | Todo |
+
+Voice needs Discord's voice gateway, UDP audio, Opus, and Discord's end-to-end encryption (DAVE). It will be built in stages and tested by you, since it can't be tested without a real call.
+
+## Notes
+- Windows builds come from GitHub Actions (see README).
+- Big files and fonts (AppleEmoji) are never bundled; they download or are supplied by you.
+
+## Uploads and image viewer
+- Composer has a + button (Windows file picker via rfd), staged file chips with X, drag-and-drop onto the window (up to 10 files), multipart upload with optional reply.
+- Clicking an image attachment opens a full-size viewer (Esc or click outside to close, "Open original" link).
+- Untested on real Windows: the rfd picker and live upload.
+
+## Voice, stage 1 (signaling only, no audio yet)
+- Voice/stage channels appear in the sidebar with speaker icon; click to join, hang-up button in the "Voice Connected" panel.
+- Live participant list under each voice channel (from READY/GUILD_CREATE/VOICE_STATE_UPDATE) with muted/deafened icons.
+- Mute / deafen / settings buttons in the user panel (sent to Discord as op 4).
+- Next: voice gateway + UDP + Opus audio, then DAVE end-to-end encryption (Discord now requires it), then screen share.
+
+## Voice, stage 2 (transport + audio)
+- `voice.rs`: voice gateway v8 handshake, UDP IP discovery, RTP + xchacha20-poly1305 (rtpsize) encryption, Opus encode/decode, speaking events. Tested end to end against a fake local voice server (both audio directions).
+- `audio.rs`: resampler, mixer, voice-activity gate; real mic/speaker streams via cpal on Windows only (not compile-checked here).
+- UI: "Connecting..." / "Voice Connected" panel, green ring on whoever is speaking, errors shown in the sidebar.
+- Expected on a live test: Discord closes with 4017 (DAVE end-to-end encryption required). Stage 3 adds DAVE (MLS).

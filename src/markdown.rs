@@ -18,6 +18,8 @@ pub struct Span {
     pub style: Style,
     pub code: bool,
     pub link: bool,
+    /// Where a masked link points (`[text](url)`); plain links use their own text.
+    pub url: Option<String>,
     pub mention: bool,
 }
 
@@ -26,43 +28,108 @@ pub enum Block {
     Text(Vec<Span>),
     Quote(Vec<Span>),
     Code(String),
+    /// `#`, `##`, `###` headers (level 1-3).
+    Heading(u8, Vec<Span>),
+    /// `-# small text`
+    Subtext(Vec<Span>),
+    /// `- item` / `* item`, with the nesting level.
+    Bullet(usize, Vec<Span>),
+    /// An empty line: Discord keeps the gap.
+    Blank,
 }
 
 pub fn parse(src: &str) -> Vec<Block> {
     let mut blocks = Vec::new();
     let mut in_code = false;
+    let mut quote_rest = false;
     let mut code = String::new();
 
+    let spans_of = |text: &str| {
+        let mut spans = Vec::new();
+        inline(text, Style::default(), &mut spans);
+        spans
+    };
+
     for line in src.lines() {
-        if line.trim_start().starts_with("```") {
-            if in_code {
+        if in_code {
+            if line.trim_end().ends_with("```") {
+                let before = line.trim_end().trim_end_matches("```");
+                if !before.is_empty() {
+                    if !code.is_empty() {
+                        code.push('\n');
+                    }
+                    code.push_str(before);
+                }
                 blocks.push(Block::Code(std::mem::take(&mut code)));
                 in_code = false;
             } else {
-                in_code = true;
+                if !code.is_empty() {
+                    code.push('\n');
+                }
+                code.push_str(line);
             }
             continue;
         }
-        if in_code {
-            if !code.is_empty() {
-                code.push('\n');
+        let t = line.trim_start();
+        if let Some(after) = t.strip_prefix("```") {
+            // ```code``` on one line
+            if let Some(end) = after.find("```") {
+                blocks.push(Block::Code(after[..end].trim().to_string()));
+                continue;
             }
-            code.push_str(line);
+            // the rest of the opening line is the language tag, which we don't use
+            in_code = true;
             continue;
         }
-        let mut spans = Vec::new();
+        if quote_rest {
+            blocks.push(Block::Quote(spans_of(line)));
+            continue;
+        }
+        if let Some(q) = line.strip_prefix(">>> ") {
+            quote_rest = true;
+            blocks.push(Block::Quote(spans_of(q)));
+            continue;
+        }
         if let Some(q) = line.strip_prefix("> ") {
-            inline(q, Style::default(), &mut spans);
-            blocks.push(Block::Quote(spans));
+            blocks.push(Block::Quote(spans_of(q)));
+            continue;
+        }
+        if line.trim().is_empty() {
+            blocks.push(Block::Blank);
+            continue;
+        }
+        if let Some(h) = line.strip_prefix("### ") {
+            blocks.push(Block::Heading(3, spans_of(h)));
+        } else if let Some(h) = line.strip_prefix("## ") {
+            blocks.push(Block::Heading(2, spans_of(h)));
+        } else if let Some(h) = line.strip_prefix("# ") {
+            blocks.push(Block::Heading(1, spans_of(h)));
+        } else if let Some(h) = line.strip_prefix("-# ") {
+            blocks.push(Block::Subtext(spans_of(h)));
+        } else if let Some(item) = bullet(line) {
+            blocks.push(Block::Bullet(item.0, spans_of(item.1)));
         } else {
-            inline(line, Style::default(), &mut spans);
-            blocks.push(Block::Text(spans));
+            blocks.push(Block::Text(spans_of(line)));
         }
     }
     if in_code && !code.is_empty() {
         blocks.push(Block::Code(code));
     }
+    // Blank lines at the very start or end add nothing.
+    while matches!(blocks.last(), Some(Block::Blank)) {
+        blocks.pop();
+    }
+    let lead = blocks.iter().take_while(|b| matches!(b, Block::Blank)).count();
+    blocks.drain(..lead);
     blocks
+}
+
+/// `- item` / `* item` with optional leading spaces; returns (level, item text).
+fn bullet(line: &str) -> Option<(usize, &str)> {
+    let t = line.trim_start_matches(' ');
+    let indent = line.len() - t.len();
+    let rest = t.strip_prefix("- ").or_else(|| t.strip_prefix("* "))?;
+    Some(((indent / 2).min(4), rest))
 }
 
 fn push(buf: &mut String, st: Style, out: &mut Vec<Span>) {
@@ -72,6 +139,7 @@ fn push(buf: &mut String, st: Style, out: &mut Vec<Span>) {
             style: st,
             code: false,
             link: false,
+            url: None,
             mention: false,
         });
     }
@@ -85,6 +153,60 @@ fn inline(s: &str, st: Style, out: &mut Vec<Span>) {
     'outer: while i < s.len() {
         let rest = &s[i..];
 
+        // Backslash escapes: \* \_ \~ \` \| \> \# \[ ...
+        if let Some(after) = rest.strip_prefix('\\') {
+            if let Some(c) = after.chars().next().filter(|c| c.is_ascii_punctuation()) {
+                buf.push(c);
+                i += 1 + c.len_utf8();
+                prev = Some(c);
+                continue;
+            }
+        }
+
+        // Masked link: [text](https://...)
+        if rest.starts_with('[') {
+            if let Some(mid) = rest.find("](") {
+                if let Some(close) = rest[mid + 2..].find(')') {
+                    let url = &rest[mid + 2..mid + 2 + close];
+                    if url.starts_with("http://") || url.starts_with("https://") {
+                        push(&mut buf, st, out);
+                        out.push(Span {
+                            text: rest[1..mid].to_string(),
+                            style: st,
+                            code: false,
+                            link: true,
+                            url: Some(url.to_string()),
+                            mention: false,
+                        });
+                        i += mid + 2 + close + 1;
+                        prev = Some(')');
+                        continue;
+                    }
+                }
+            }
+        }
+
+        // <https://...> shows as a plain link without the brackets.
+        if rest.starts_with("<http") {
+            if let Some(end) = rest.find('>') {
+                let url = &rest[1..end];
+                if !url.contains(char::is_whitespace) {
+                    push(&mut buf, st, out);
+                    out.push(Span {
+                        text: url.to_string(),
+                        style: st,
+                        code: false,
+                        link: true,
+                        url: None,
+                        mention: false,
+                    });
+                    i += end + 1;
+                    prev = Some('>');
+                    continue;
+                }
+            }
+        }
+
         if rest.starts_with(MENTION_START) {
             if let Some(end) = rest.find(MENTION_END) {
                 push(&mut buf, st, out);
@@ -93,6 +215,7 @@ fn inline(s: &str, st: Style, out: &mut Vec<Span>) {
                     style: st,
                     code: false,
                     link: false,
+                    url: None,
                     mention: true,
                 });
                 i += end + MENTION_END.len_utf8();
@@ -110,6 +233,7 @@ fn inline(s: &str, st: Style, out: &mut Vec<Span>) {
                         style: st,
                         code: true,
                         link: false,
+                        url: None,
                         mention: false,
                     });
                     i += end + 2;
@@ -171,6 +295,7 @@ fn inline(s: &str, st: Style, out: &mut Vec<Span>) {
                 style: st,
                 code: false,
                 link: true,
+                url: None,
                 mention: false,
             });
             i += end;
@@ -305,5 +430,53 @@ mod tests {
         let blocks = parse(&out);
         let Block::Text(spans) = &blocks[0] else { panic!() };
         assert!(spans.iter().any(|s| s.mention && s.text == "@Alice"));
+    }
+
+    #[test]
+    fn headers_subtext_and_blank_lines() {
+        let b = parse("# Big Header\n\n## Smaller Header\n\n### Even Smaller\n-# tiny");
+        assert!(matches!(&b[0], Block::Heading(1, _)));
+        assert_eq!(b[1], Block::Blank);
+        assert!(matches!(&b[2], Block::Heading(2, _)));
+        assert!(matches!(&b[4], Block::Heading(3, _)));
+        assert!(matches!(&b[5], Block::Subtext(_)));
+        // a "#" without a space is just text
+        assert!(matches!(&parse("#hashtag")[0], Block::Text(_)));
+        // leading/trailing blank lines are dropped
+        assert_eq!(parse("\n\nhi\n\n").len(), 1);
+    }
+
+    #[test]
+    fn lists_and_nesting() {
+        let b = parse("- one\n  - nested\n* star\n*italic* not a list");
+        assert!(matches!(&b[0], Block::Bullet(0, _)));
+        assert!(matches!(&b[1], Block::Bullet(1, _)));
+        assert!(matches!(&b[2], Block::Bullet(0, _)));
+        assert!(matches!(&b[3], Block::Text(_)));
+    }
+
+    #[test]
+    fn masked_links_escapes_and_angle_links() {
+        let b = parse("see [the docs](https://example.com/x) and \\*not italic\\* and <https://a.b>");
+        let Block::Text(spans) = &b[0] else { panic!() };
+        let masked = spans.iter().find(|s| s.link && s.text == "the docs").unwrap();
+        assert_eq!(masked.url.as_deref(), Some("https://example.com/x"));
+        let joined: String = spans.iter().map(|s| s.text.as_str()).collect();
+        assert!(joined.contains("*not italic*"));
+        assert!(spans.iter().any(|s| s.link && s.text == "https://a.b" && s.url.is_none()));
+        // not a link: no http target
+        let b = parse("[x](nothing)");
+        let Block::Text(spans) = &b[0] else { panic!() };
+        assert!(!spans.iter().any(|s| s.link));
+    }
+
+    #[test]
+    fn multiline_quote_and_code_forms() {
+        let b = parse(">>> line one\nline two\nline three");
+        assert_eq!(b.len(), 3);
+        assert!(b.iter().all(|x| matches!(x, Block::Quote(_))));
+        assert_eq!(parse("```rust\nlet a = 1;\n```")[0], Block::Code("let a = 1;".into()));
+        assert_eq!(parse("```inline code```")[0], Block::Code("inline code".into()));
+        assert_eq!(parse("```\nclosing on text```")[0], Block::Code("closing on text".into()));
     }
 }

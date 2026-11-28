@@ -112,55 +112,102 @@ pub fn has_emoji(s: &str) -> bool {
     split(s).iter().any(|g| matches!(g, Seg::Emoji(_)))
 }
 
-fn stem(cps: &[char]) -> String {
-    cps.iter()
-        .map(|c| format!("{:x}", *c as u32))
-        .collect::<Vec<_>>()
-        .join("-")
+// ---- emoji font -------------------------------------------------------------------
+
+fn be16(d: &[u8], o: usize) -> Option<usize> {
+    Some(u16::from_be_bytes(d.get(o..o + 2)?.try_into().ok()?) as usize)
 }
 
-/// File names to try for an emoji (the set is inconsistent about U+FE0F).
-pub fn candidates(e: &str) -> Vec<String> {
-    let all: Vec<char> = e.chars().collect();
-    let bare: Vec<char> = all.iter().copied().filter(|c| *c != VS16).collect();
-    let mut with_first = bare.clone();
-    with_first.insert(1.min(with_first.len()), VS16);
-    let mut with_last = bare.clone();
-    with_last.push(VS16);
-    let mut out: Vec<String> = Vec::new();
-    for v in [all, bare, with_first, with_last] {
-        let s = stem(&v);
-        if !out.contains(&s) {
-            out.push(s);
-        }
-    }
-    out
+fn be32(d: &[u8], o: usize) -> Option<usize> {
+    Some(u32::from_be_bytes(d.get(o..o + 4)?.try_into().ok()?) as usize)
 }
 
-fn cache_dir() -> std::path::PathBuf {
-    crate::config::dir().join("emoji")
-}
-
-/// PNG bytes for an emoji: from the disk cache, else downloaded and cached.
-pub async fn load(e: String) -> Option<Vec<u8>> {
-    let dir = cache_dir();
-    let names = candidates(&e);
-    for n in &names {
-        if let Ok(b) = tokio::fs::read(dir.join(format!("{n}.png"))).await {
-            return Some(b);
-        }
-    }
-    for n in &names {
-        let url = format!(
-            "https://raw.githubusercontent.com/iamcal/emoji-data/master/img-apple-64/{n}.png"
-        );
-        if let Some(b) = crate::api::fetch_bytes(&url).await {
-            let _ = tokio::fs::create_dir_all(&dir).await;
-            let _ = tokio::fs::write(dir.join(format!("{n}.png")), &b).await;
-            return Some(b);
+/// Family name from a TrueType/OpenType font (or the first font of a .ttc).
+pub fn family_name(d: &[u8]) -> Option<String> {
+    let base = if d.get(0..4)? == b"ttcf" { be32(d, 12)? } else { 0 };
+    let tables = be16(d, base + 4)?;
+    for i in 0..tables {
+        let rec = base + 12 + i * 16;
+        if d.get(rec..rec + 4)? == b"name" {
+            return name_from_table(d, be32(d, rec + 8)?);
         }
     }
     None
+}
+
+fn name_from_table(d: &[u8], off: usize) -> Option<String> {
+    let count = be16(d, off + 2)?;
+    let strings = off + be16(d, off + 4)?;
+    let mut best: Option<(u8, String)> = None;
+    for i in 0..count {
+        let r = off + 6 + i * 12;
+        let (platform, name_id, len, o) = (be16(d, r)?, be16(d, r + 6)?, be16(d, r + 8)?, be16(d, r + 10)?);
+        if name_id != 1 {
+            continue;
+        }
+        let Some(raw) = d.get(strings + o..strings + o + len) else { continue };
+        let (rank, text) = match platform {
+            0 | 3 => {
+                let units: Vec<u16> = raw.chunks_exact(2).map(|c| u16::from_be_bytes([c[0], c[1]])).collect();
+                (2, String::from_utf16_lossy(&units))
+            }
+            1 => (1, raw.iter().map(|b| *b as char).collect()),
+            _ => continue,
+        };
+        if !text.is_empty() && best.as_ref().is_none_or(|(r0, _)| rank > *r0) {
+            best = Some((rank, text));
+        }
+    }
+    best.map(|(_, t)| t)
+}
+
+fn font_dir() -> std::path::PathBuf {
+    crate::config::dir()
+}
+
+/// Where a downloaded font is stored.
+pub fn download_path() -> std::path::PathBuf {
+    font_dir().join("AppleColorEmoji.ttf")
+}
+
+const FONT_URL: &str =
+    "https://github.com/samuelngs/apple-emoji-ttf/releases/latest/download/AppleColorEmoji.ttf";
+
+/// Looks for an Apple emoji font file in the app folder: anything named like
+/// `*emoji*.ttf/.ttc/.otf`. Returns its family name and bytes.
+pub async fn find_font() -> Result<(String, Vec<u8>), String> {
+    let dir = font_dir();
+    let mut rd = tokio::fs::read_dir(&dir)
+        .await
+        .map_err(|_| "No emoji font found yet.".to_string())?;
+    while let Ok(Some(entry)) = rd.next_entry().await {
+        let name = entry.file_name().to_string_lossy().to_lowercase();
+        let is_font = name.ends_with(".ttf") || name.ends_with(".ttc") || name.ends_with(".otf");
+        if is_font && name.contains("emoji") {
+            let bytes = tokio::fs::read(entry.path()).await.map_err(|e| e.to_string())?;
+            let family = family_name(&bytes).ok_or("That file isn't a readable font.")?;
+            return Ok((family, bytes));
+        }
+    }
+    Err("No emoji font found yet.".into())
+}
+
+/// Downloads the font to disk in chunks (it is large, so it never sits fully in memory).
+pub async fn download_font() -> Result<(), String> {
+    use tokio::io::AsyncWriteExt;
+    let mut resp = reqwest::get(FONT_URL).await.map_err(|e| e.to_string())?;
+    if !resp.status().is_success() {
+        return Err(format!("download failed ({})", resp.status()));
+    }
+    let _ = tokio::fs::create_dir_all(font_dir()).await;
+    let part = font_dir().join("AppleColorEmoji.part");
+    let mut f = tokio::fs::File::create(&part).await.map_err(|e| e.to_string())?;
+    while let Some(chunk) = resp.chunk().await.map_err(|e| e.to_string())? {
+        f.write_all(&chunk).await.map_err(|e| e.to_string())?;
+    }
+    f.flush().await.map_err(|e| e.to_string())?;
+    drop(f);
+    tokio::fs::rename(&part, download_path()).await.map_err(|e| e.to_string())
 }
 
 #[cfg(test)]
@@ -200,10 +247,38 @@ mod tests {
         assert!(emojis("🇪").is_empty()); // lone regional indicator
     }
 
+    /// Builds a minimal font file holding only a name table.
+    fn fake_font(family: &str, ttc: bool) -> Vec<u8> {
+        let units: Vec<u8> = family.encode_utf16().flat_map(|u| u.to_be_bytes()).collect();
+        let mut name = vec![0, 0, 0, 1, 0, 18, 0, 3, 0, 1, 0, 0, 0, 1, 0, units.len() as u8, 0, 0];
+        name.extend(&units);
+        let header = if ttc { 16 } else { 0 };
+        let name_off = header + 12 + 16;
+        let mut out = Vec::new();
+        if ttc {
+            out.extend(b"ttcf\0\x01\0\0\0\0\0\x01");
+            out.extend(&16u32.to_be_bytes());
+        }
+        out.extend(&[0, 1, 0, 0, 0, 1, 0, 0, 0, 0, 0, 0]);
+        out.extend(b"name");
+        out.extend(&[0, 0, 0, 0]);
+        out.extend(&(name_off as u32).to_be_bytes());
+        out.extend(&(name.len() as u32).to_be_bytes());
+        out.extend(name);
+        out
+    }
+
     #[test]
-    fn file_name_candidates() {
-        assert_eq!(candidates("👍"), vec!["1f44d", "1f44d-fe0f"]);
-        assert_eq!(candidates("❤️"), vec!["2764-fe0f", "2764"]);
-        assert!(candidates("😶‍🌫").contains(&"1f636-200d-1f32b-fe0f".to_string()));
+    fn reads_family_name_from_font_files() {
+        assert_eq!(family_name(&fake_font("Apple Color Emoji", false)).as_deref(), Some("Apple Color Emoji"));
+        assert_eq!(family_name(&fake_font("Apple Color Emoji", true)).as_deref(), Some("Apple Color Emoji"));
+        assert_eq!(family_name(b"not a font"), None);
+    }
+
+    #[test]
+    fn reads_a_real_font_if_present() {
+        if let Ok(b) = std::fs::read("/usr/share/fonts/truetype/noto/NotoColorEmoji.ttf") {
+            assert_eq!(family_name(&b).as_deref(), Some("Noto Color Emoji"));
+        }
     }
 }

@@ -52,7 +52,9 @@ impl Guild {
 pub const CH_TEXT: u8 = 0;
 pub const CH_DM: u8 = 1;
 pub const CH_GROUP_DM: u8 = 3;
+pub const CH_VOICE: u8 = 2;
 pub const CH_CATEGORY: u8 = 4;
+pub const CH_STAGE: u8 = 13;
 pub const CH_ANNOUNCEMENT: u8 = 5;
 
 #[derive(Debug, Clone, Deserialize)]
@@ -70,9 +72,15 @@ pub struct Channel {
     pub recipients: Vec<User>,
     #[serde(default)]
     pub last_message_id: Option<String>,
+    #[serde(default)]
+    pub topic: Option<String>,
 }
 
 impl Channel {
+    pub fn is_voice(&self) -> bool {
+        matches!(self.kind, CH_VOICE | CH_STAGE)
+    }
+
     pub fn is_text(&self) -> bool {
         matches!(self.kind, CH_TEXT | CH_ANNOUNCEMENT)
     }
@@ -364,4 +372,55 @@ impl Profile {
 pub fn created_at(id: &str) -> Option<DateTime<Local>> {
     let n: u64 = id.parse().ok()?;
     Local.timestamp_millis_opt(((n >> 22) + 1_420_070_400_000) as i64).single()
+}
+
+/// A server role (only what the member list needs).
+#[derive(Debug, Clone, Default, PartialEq)]
+pub struct Role {
+    pub id: String,
+    pub name: String,
+    pub color: u32,
+    pub position: i64,
+}
+
+#[derive(Debug, Clone, Default)]
+pub struct GuildInfo {
+    pub owner: Option<String>,
+    pub roles: Vec<Role>,
+}
+
+impl GuildInfo {
+    pub fn from_json(v: &serde_json::Value) -> GuildInfo {
+        GuildInfo {
+            owner: v["owner_id"].as_str().map(String::from),
+            roles: v["roles"]
+                .as_array()
+                .map(|a| {
+                    a.iter()
+                        .filter_map(|r| {
+                            Some(Role {
+                                id: r["id"].as_str()?.to_string(),
+                                name: r["name"].as_str().unwrap_or_default().to_string(),
+                                color: r["color"].as_u64().unwrap_or(0) as u32,
+                                position: r["position"].as_i64().unwrap_or(0),
+                            })
+                        })
+                        .collect()
+                })
+                .unwrap_or_default(),
+        }
+    }
+
+    /// Color of the highest role that has one.
+    pub fn name_color(&self, roles: &[String]) -> Option<u32> {
+        self.roles
+            .iter()
+            .filter(|r| r.color != 0 && roles.contains(&r.id))
+            .max_by_key(|r| r.position)
+            .map(|r| r.color)
+    }
+
+    pub fn role_name(&self, id: &str) -> Option<&str> {
+        self.roles.iter().find(|r| r.id == id).map(|r| r.name.as_str())
+    }
 }

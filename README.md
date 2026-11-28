@@ -16,13 +16,15 @@ A lightweight, native Rust client for Discord, built with [iced](https://iced.rs
 - Message actions: hover a message for the toolbar (quick reactions, add reaction, reply, edit and delete on your own messages, more), or right click for Reply, Edit, Copy Text, Pin, Copy Link, Copy ID, Profile, Delete. Click a reaction to add or remove yours
 - DM list: hover a DM for the X to close it, right click for Mark As Read, Profile, Copy ID, Remove Friend, Block, Close DM. Friends rows have the same right click menu
 - Profiles: click any avatar or name to see About Me, member since, mutual servers and friends, connections
-- AppleEmoji plugin (off by default): shows iPhone-style emoji pictures in messages, reactions and pickers. Images download from the public iamcal/emoji-data set the first time they are seen and are cached in `%APPDATA%\discord-lite\emoji`. The emoji artwork belongs to Apple
+- AppleEmoji plugin (off by default): draws every emoji with an Apple emoji font so they look like iPhone emoji, in messages, reactions and pickers. It needs a font file: use the Download font button under Settings > Plugins > AppleEmoji, or put an Apple emoji `.ttf` with `emoji` in its name into `%APPDATA%\discord-lite`. The font is large and stays in memory while the app runs; the emoji artwork belongs to Apple
+- Member list: right panel in servers with role groups, role colors, activity text, status dots, optional platform icons and owner crown. Toggle with the person icon in the channel header, drag its edge to resize. Shows the first 100 members (online first)
+- Ctrl+K quick switcher (DMs, servers, channels of servers you've opened), Esc closes popups, tooltips on the server rail, right-click menus for servers and channels, channel topic in the header
 - Default theme "Discord" uses colors sampled from Discord's current dark theme
 
 - Token login (optionally remembered), server rail with icons, channel categories, DMs with avatars
 - History loads 50 messages at a time; scroll up and older messages load automatically until the start of the channel
 - Sending, live updates, edits, deletes, typing indicators, unread markers
-- Discord-style messages: avatars, grouped messages, "Today at" stamps, date dividers, reply previews, reactions, inline images, file buttons, markdown (bold, italic, underline, strikethrough, code, code blocks, quotes, links, @mentions, #channels)
+- Discord-style messages: avatars, grouped messages, "Today at" stamps, date dividers, reply previews, reactions, inline images, file buttons, markdown (bold, italic, underline, strikethrough, `#`/`##`/`###` headers, `-#` small text, bullet and nested lists, `[masked](links)`, `\\escapes`, code, code blocks, `>` and `>>>` quotes, links, @mentions, #channels). Blank lines keep their gap like Discord
 - Themes: 8 built-in (Dark, Ash, Onyx, Light, Nord, Catppuccin Mocha, Dracula, Midnight Blue, Discord Light) plus your own
 - Plugins (Settings > Plugins, all off by default, searchable): MessageLogger, PlatformIndicators, FakeNitro, ForceOwnerCrown (gold crown icon), 24HourClock, ShowMeYourName, ClearURLs, TextReplace, CustomRPC. A disabled plugin is skipped entirely. FakeNitro sends emoji as image links and unlocks no real Nitro feature.
 - Game / app detection: scans running processes every 15s and shows "Playing X" on your account
@@ -30,7 +32,7 @@ A lightweight, native Rust client for Discord, built with [iced](https://iced.rs
 ## Not built yet
 
 - Voice, video, and screen sharing (see notes below)
-- Custom emoji images, uploads, member list, search, threads, forums
+- Custom emoji images, uploads, search, threads, forums
 
 ## Themes
 

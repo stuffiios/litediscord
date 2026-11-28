@@ -21,6 +21,70 @@ pub enum GatewayCommand {
     SetActivity(Option<Activity>),
     /// "online", "idle", "dnd" or "invisible".
     SetStatus(String),
+    /// Ask for the member list of a server, as seen from one channel.
+    SubscribeMembers { guild_id: String, channel_id: String },
+    /// Join (Some) or leave (None) a voice channel, with self mute/deafen flags.
+    VoiceState {
+        guild_id: Option<String>,
+        channel_id: Option<String>,
+        mute: bool,
+        deaf: bool,
+    },
+}
+
+/// Someone's voice state; `channel_id: None` means they left voice.
+#[derive(Debug, Clone, PartialEq)]
+pub struct VoiceUserState {
+    pub user_id: String,
+    pub guild_id: Option<String>,
+    pub channel_id: Option<String>,
+    pub name: String,
+    pub session_id: Option<String>,
+    pub muted: bool,
+    pub deafened: bool,
+}
+
+pub fn parse_voice_state(d: &Value, guild: Option<&str>) -> Option<VoiceUserState> {
+    let user_id = d["user_id"].as_str()?.to_string();
+    let m = &d["member"];
+    let name = m["nick"]
+        .as_str()
+        .or_else(|| m["user"]["global_name"].as_str())
+        .or_else(|| m["user"]["username"].as_str())
+        .unwrap_or("")
+        .to_string();
+    let flag = |a: &str, b: &str| d[a].as_bool().unwrap_or(false) || d[b].as_bool().unwrap_or(false);
+    Some(VoiceUserState {
+        user_id,
+        guild_id: d["guild_id"].as_str().or(guild).map(String::from),
+        channel_id: d["channel_id"].as_str().map(String::from),
+        name,
+        session_id: d["session_id"].as_str().map(String::from),
+        muted: flag("self_mute", "mute"),
+        deafened: flag("self_deaf", "deaf"),
+    })
+}
+
+#[derive(Debug, Clone)]
+pub struct ListMember {
+    pub user: User,
+    pub nick: Option<String>,
+    pub roles: Vec<String>,
+    pub info: PresenceInfo,
+}
+
+#[derive(Debug, Clone)]
+pub enum ListItem {
+    Group { id: String, count: u32 },
+    Member(ListMember),
+}
+
+#[derive(Debug, Clone)]
+pub enum ListOp {
+    Sync { start: usize, items: Vec<ListItem> },
+    Insert(usize, ListItem),
+    Update(usize, ListItem),
+    Delete(usize),
 }
 
 #[derive(Debug, Clone)]
@@ -37,6 +101,10 @@ pub enum GatewayEvent {
         emoji: crate::model::Emoji,
         add: bool,
     },
+    MemberList { guild_id: String, ops: Vec<ListOp> },
+    Voice(VoiceUserState),
+    /// VOICE_SERVER_UPDATE: where to connect for audio. `id` is the guild (or DM channel) id.
+    VoiceServer { id: String, token: String, endpoint: Option<String> },
     Presence {
         user_id: String,
         info: PresenceInfo,
@@ -126,6 +194,24 @@ async fn session(
                 match cmd {
                     Some(GatewayCommand::SetActivity(a)) => cur_activity = a,
                     Some(GatewayCommand::SetStatus(st)) => cur_status = st,
+                    Some(GatewayCommand::VoiceState { guild_id, channel_id, mute, deaf }) => {
+                        let payload = json!({ "op": 4, "d": {
+                            "guild_id": guild_id, "channel_id": channel_id,
+                            "self_mute": mute, "self_deaf": deaf, "self_video": false,
+                        }});
+                        write.send(Ws::text(payload.to_string())).await?;
+                        continue;
+                    }
+                    Some(GatewayCommand::SubscribeMembers { guild_id, channel_id }) => {
+                        let payload = json!({ "op": 14, "d": {
+                            "guild_id": guild_id,
+                            "typing": true, "threads": true, "activities": true,
+                            "members": [], "thread_member_lists": [],
+                            "channels": { channel_id: [[0, 99]] },
+                        }});
+                        write.send(Ws::text(payload.to_string())).await?;
+                        continue;
+                    }
                     None => continue,
                 }
                 let payload = json!({ "op": 3, "d": presence(&cur_activity, &cur_status) });
@@ -181,6 +267,56 @@ pub fn parse_platforms(client_status: &Value) -> Platforms {
     }
 }
 
+fn parse_list_item(v: &Value) -> Option<ListItem> {
+    if let Some(g) = v.get("group") {
+        return Some(ListItem::Group {
+            id: g["id"].as_str()?.to_string(),
+            count: g["count"].as_u64().unwrap_or(0) as u32,
+        });
+    }
+    let m = v.get("member")?;
+    let user: User = serde_json::from_value(m["user"].clone()).ok()?;
+    Some(ListItem::Member(ListMember {
+        user,
+        nick: m["nick"].as_str().map(String::from),
+        roles: m["roles"]
+            .as_array()
+            .map(|a| a.iter().filter_map(|r| r.as_str().map(String::from)).collect())
+            .unwrap_or_default(),
+        info: parse_presence(&m["presence"]),
+    }))
+}
+
+/// Operations of a GUILD_MEMBER_LIST_UPDATE.
+pub fn parse_list_ops(v: &Value) -> Vec<ListOp> {
+    let mut out = Vec::new();
+    for op in v.as_array().into_iter().flatten() {
+        let index = op["index"].as_u64().unwrap_or(0) as usize;
+        match op["op"].as_str() {
+            Some("SYNC") => out.push(ListOp::Sync {
+                start: op["range"][0].as_u64().unwrap_or(0) as usize,
+                items: op["items"]
+                    .as_array()
+                    .map(|a| a.iter().filter_map(parse_list_item).collect())
+                    .unwrap_or_default(),
+            }),
+            Some("INSERT") => {
+                if let Some(i) = parse_list_item(&op["item"]) {
+                    out.push(ListOp::Insert(index, i));
+                }
+            }
+            Some("UPDATE") => {
+                if let Some(i) = parse_list_item(&op["item"]) {
+                    out.push(ListOp::Update(index, i));
+                }
+            }
+            Some("DELETE") => out.push(ListOp::Delete(index)),
+            _ => {}
+        }
+    }
+    out
+}
+
 /// Status, platforms and the main activity from a presence object.
 pub fn parse_presence(d: &Value) -> PresenceInfo {
     let platforms = parse_platforms(&d["client_status"]);
@@ -230,6 +366,13 @@ pub fn parse_ready_presences(d: &Value) -> Vec<(String, PresenceInfo)> {
 async fn dispatch(payload: &Value, out: &mut futures::channel::mpsc::Sender<GatewayEvent>) {
     let d = payload["d"].clone();
     if payload["t"].as_str() == Some("READY") {
+        for guild in d["guilds"].as_array().into_iter().flatten() {
+            for vs in guild["voice_states"].as_array().into_iter().flatten() {
+                if let Some(v) = parse_voice_state(vs, guild["id"].as_str()) {
+                    let _ = out.send(GatewayEvent::Voice(v)).await;
+                }
+            }
+        }
         for (user_id, info) in parse_ready_presences(&d) {
             let _ = out.send(GatewayEvent::Presence { user_id, info }).await;
         }
@@ -253,6 +396,24 @@ async fn dispatch(payload: &Value, out: &mut futures::channel::mpsc::Sender<Gate
                 add: t == "MESSAGE_REACTION_ADD",
             })
         }
+        Some("GUILD_CREATE") => {
+            for vs in d["voice_states"].as_array().into_iter().flatten() {
+                if let Some(v) = parse_voice_state(vs, d["id"].as_str()) {
+                    let _ = out.send(GatewayEvent::Voice(v)).await;
+                }
+            }
+            None
+        }
+        Some("VOICE_SERVER_UPDATE") => Some(GatewayEvent::VoiceServer {
+            id: d["guild_id"].as_str().or_else(|| d["channel_id"].as_str()).unwrap_or_default().to_string(),
+            token: d["token"].as_str().unwrap_or_default().to_string(),
+            endpoint: d["endpoint"].as_str().map(String::from),
+        }),
+        Some("VOICE_STATE_UPDATE") => parse_voice_state(&d, None).map(GatewayEvent::Voice),
+        Some("GUILD_MEMBER_LIST_UPDATE") => d["guild_id"].as_str().map(|g| GatewayEvent::MemberList {
+            guild_id: g.to_string(),
+            ops: parse_list_ops(&d["ops"]),
+        }),
         Some("PRESENCE_UPDATE") => d["user"]["id"].as_str().map(|id| GatewayEvent::Presence {
             user_id: id.to_string(),
             info: parse_presence(&d),
@@ -280,6 +441,18 @@ async fn dispatch(payload: &Value, out: &mut futures::channel::mpsc::Sender<Gate
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn parses_voice_states() {
+        let d = json!({"user_id":"5","guild_id":"9","channel_id":"7","self_mute":true,
+            "member":{"nick":"Zed","user":{"username":"z"}}});
+        let v = parse_voice_state(&d, None).unwrap();
+        assert_eq!((v.user_id.as_str(), v.channel_id.as_deref(), v.muted, v.deafened), ("5", Some("7"), true, false));
+        assert_eq!(v.name, "Zed");
+        let left = parse_voice_state(&json!({"user_id":"5","channel_id":null}), Some("9")).unwrap();
+        assert!(left.channel_id.is_none());
+        assert_eq!(left.guild_id.as_deref(), Some("9"));
+    }
 
     #[test]
     fn parses_platforms_and_ready_presences() {
@@ -401,5 +574,29 @@ mod tests {
             .unwrap();
         assert!(ok, "server did not see identify + heartbeat + presence");
         client.abort();
+    }
+
+    #[test]
+    fn member_list_ops_parse() {
+        let ops = parse_list_ops(&json!([
+            {"op": "SYNC", "range": [0, 99], "items": [
+                {"group": {"id": "online", "count": 2}},
+                {"member": {"user": {"id": "1", "username": "a"}, "roles": ["9"], "nick": "Al",
+                            "presence": {"status": "dnd", "client_status": {"desktop": "dnd"}}}},
+                {"member": {"user": {"id": "2", "username": "b"}, "roles": [],
+                            "presence": {"status": "online", "activities": [{"type": 0, "name": "Game"}]}}}
+            ]},
+            {"op": "DELETE", "index": 1},
+            {"op": "INSERT", "index": 0, "item": {"group": {"id": "offline", "count": 1}}}
+        ]));
+        assert_eq!(ops.len(), 3);
+        let ListOp::Sync { start, items } = &ops[0] else { panic!() };
+        assert_eq!((*start, items.len()), (0, 3));
+        let ListItem::Member(m) = &items[1] else { panic!() };
+        assert_eq!((m.user.id.as_str(), m.nick.as_deref(), m.info.status.as_str()), ("1", Some("Al"), "dnd"));
+        assert_eq!(m.roles, vec!["9".to_string()]);
+        let ListItem::Member(m2) = &items[2] else { panic!() };
+        assert_eq!(m2.info.activity.as_deref(), Some("Game"));
+        assert!(matches!(ops[1], ListOp::Delete(1)));
     }
 }

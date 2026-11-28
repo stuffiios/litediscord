@@ -5,7 +5,9 @@ mod appicon;
 mod config;
 mod emoji;
 mod games;
+mod audio;
 mod gateway;
+mod voice;
 mod icons;
 mod markdown;
 mod model;
@@ -28,6 +30,7 @@ use iced::{
     font::{self, Weight},
 };
 use markdown::Block;
+use gateway::{ListItem, ListMember, ListOp};
 use model::{CH_CATEGORY, Channel, Guild, GuildEmoji, Message, PresenceInfo, User, snowflake};
 use std::collections::{HashMap, HashSet};
 use std::path::PathBuf;
@@ -56,10 +59,19 @@ fn load_f(a: &AtomicU32) -> f32 {
 
 fn track_events(
     event: iced::Event,
-    _status: iced::event::Status,
+    status: iced::event::Status,
     _window: iced::window::Id,
 ) -> Option<Msg> {
+    use iced::keyboard::{Event as Key, Key as K, key::Named};
     match event {
+        iced::Event::Keyboard(Key::KeyPressed { key, modifiers, .. }) => {
+            if modifiers.command() && matches!(&key, K::Character(c) if c.as_str().eq_ignore_ascii_case("k")) {
+                return Some(Msg::OpenSwitcher);
+            }
+            if matches!(key, K::Named(Named::Escape)) && status == iced::event::Status::Ignored {
+                return Some(Msg::Escape);
+            }
+        }
         iced::Event::Mouse(iced::mouse::Event::CursorMoved { position }) => {
             CURSOR_X.store(position.x.to_bits(), Ordering::Relaxed);
             CURSOR_Y.store(position.y.to_bits(), Ordering::Relaxed);
@@ -67,6 +79,9 @@ fn track_events(
         iced::Event::Window(iced::window::Event::Resized(size)) => {
             WIN_W.store(size.width.to_bits(), Ordering::Relaxed);
             WIN_H.store(size.height.to_bits(), Ordering::Relaxed);
+        }
+        iced::Event::Window(iced::window::Event::FileDropped(path)) => {
+            return Some(Msg::FileDropped(path));
         }
         iced::Event::Window(iced::window::Event::Focused) => FOCUSED.store(true, Ordering::Relaxed),
         iced::Event::Window(iced::window::Event::Unfocused) => {
@@ -102,6 +117,12 @@ fn main() -> iced::Result {
         });
     #[cfg(windows)]
     let app = app.default_font(Font::with_name("Segoe UI"));
+    // Debug only: preload a font file for screenshots.
+    #[cfg(debug_assertions)]
+    let app = match std::env::var("DEMO_EMOJI_FONT_FILE").ok().and_then(|f| std::fs::read(f).ok()) {
+        Some(bytes) => app.font(bytes),
+        None => app,
+    };
     app.run()
 }
 
@@ -164,6 +185,14 @@ enum Menu {
     Emoji(String, String),
     Dm(Channel),
     User(User),
+    Guild(String),
+    Channel(Channel),
+}
+
+#[derive(Debug, Clone)]
+enum Target {
+    Channel(Option<String>, Channel),
+    Guild(String),
 }
 
 #[derive(Debug, Clone)]
@@ -237,7 +266,11 @@ enum Msg {
 
     ImageLoaded(String, Option<Handle>),
     MediaLoaded(String, Option<Handle>),
-    EmojiLoaded(String, Option<Vec<u8>>),
+    EmojiFontFound(Result<(String, Vec<u8>), String>),
+    EmojiFontLoaded(String, bool),
+    DownloadEmojiFont,
+    EmojiFontDownloaded(Result<(), String>),
+    OpenAppFolder,
     OpenLink(String),
 
     OpenSettings,
@@ -250,10 +283,30 @@ enum Msg {
     PluginSetting(String, String),
     PluginFilter(String),
     ApplyRpc,
-    OwnerLoaded(String, Option<String>),
+    GuildInfoLoaded(String, Option<model::GuildInfo>),
+    ToggleMembers,
+    OpenSwitcher,
+    SwitcherInput(String),
+    SwitcherGo(Target),
+    Escape,
+    MarkGuildRead(String),
     EmojisLoaded(String, Result<Vec<GuildEmoji>, String>),
 
     Noop,
+    VoiceEvent(voice::VoiceEvent),
+    DismissVoiceError,
+    JoinVoice(Channel),
+    LeaveVoice,
+    ToggleMute,
+    ToggleDeafen,
+    PickFiles,
+    #[cfg_attr(not(windows), allow(dead_code))]
+    FilesPicked(Vec<std::path::PathBuf>),
+    FileDropped(std::path::PathBuf),
+    RemoveStaged(usize),
+    ViewImage(String, String),
+    CloseViewer,
+    UploadRead(Result<Vec<(String, Vec<u8>)>, String>),
     Context(Menu),
     ClosePopup,
     SetStatus(String),
@@ -329,6 +382,25 @@ struct App {
     plugin_settings: HashMap<String, String>,
     plugin_filter: String,
     owners: HashMap<String, String>,
+    guild_info: HashMap<String, model::GuildInfo>,
+    member_lists: HashMap<String, Vec<Option<ListItem>>>,
+    show_members: bool,
+    switcher: Option<String>,
+    staged: Vec<std::path::PathBuf>,
+    voice_users: HashMap<String, gateway::VoiceUserState>,
+    voice: Option<VoiceSession>,
+    voice_conn: Option<voice::VoiceHandle>,
+    voice_server: Option<(String, String, String)>,
+    voice_session_id: Option<String>,
+    voice_status: String,
+    voice_ready: bool,
+    voice_error: Option<String>,
+    speaking: HashSet<String>,
+    mic_muted: bool,
+    deafened: bool,
+    pending_upload: Option<(String, Option<String>, Option<String>)>,
+    uploading: bool,
+    viewer: Option<(String, String)>,
     presence: HashMap<String, PresenceInfo>,
     ui_scale: f32,
     ui_scale_pending: f32,
@@ -347,8 +419,9 @@ struct App {
     collapsed: HashSet<String>,
     emojis: HashMap<String, GuildEmoji>,
     emoji_guilds: HashSet<String>,
-    emoji_imgs: HashMap<String, Option<Handle>>,
-    emoji_pending: HashSet<String>,
+    emoji_font: Option<Font>,
+    emoji_font_busy: bool,
+    emoji_font_status: String,
     my_status: String,
     notifications: bool,
     popup: Option<Popup>,
@@ -366,14 +439,26 @@ enum Row {
     Channel(Channel),
 }
 
+#[derive(Clone)]
+struct VoiceSession {
+    guild_id: Option<String>,
+    channel: Channel,
+}
+
 /// Text channels grouped under their categories, in Discord's order.
 fn channel_rows(chs: &[Channel]) -> Vec<Row> {
+    channel_rows_with(chs, false)
+}
+
+/// Like `channel_rows`, optionally including voice/stage channels (for the sidebar).
+fn channel_rows_with(chs: &[Channel], voice: bool) -> Vec<Row> {
+    let shown = |c: &Channel| c.is_text() || (voice && c.is_voice());
     let pos = |c: &&Channel| c.position.unwrap_or(0);
     let mut rows = Vec::new();
 
     let mut top: Vec<&Channel> = chs
         .iter()
-        .filter(|c| c.is_text() && c.parent_id.is_none())
+        .filter(|c| shown(c) && c.parent_id.is_none())
         .collect();
     top.sort_by_key(pos);
     rows.extend(top.into_iter().map(|c| Row::Channel(c.clone())));
@@ -383,7 +468,7 @@ fn channel_rows(chs: &[Channel]) -> Vec<Row> {
     for cat in cats {
         let mut kids: Vec<&Channel> = chs
             .iter()
-            .filter(|c| c.is_text() && c.parent_id.as_deref() == Some(cat.id.as_str()))
+            .filter(|c| shown(c) && c.parent_id.as_deref() == Some(cat.id.as_str()))
             .collect();
         if kids.is_empty() {
             continue;
@@ -454,6 +539,25 @@ impl App {
             plugin_settings: cfg.plugin_settings.clone(),
             plugin_filter: String::new(),
             owners: HashMap::new(),
+            guild_info: HashMap::new(),
+            member_lists: HashMap::new(),
+            show_members: true,
+            switcher: None,
+            staged: Vec::new(),
+            voice_users: HashMap::new(),
+            voice: None,
+            voice_conn: None,
+            voice_server: None,
+            voice_session_id: None,
+            voice_status: String::new(),
+            voice_ready: false,
+            voice_error: None,
+            speaking: HashSet::new(),
+            mic_muted: false,
+            deafened: false,
+            pending_upload: None,
+            uploading: false,
+            viewer: None,
             presence: HashMap::new(),
             ui_scale: cfg.ui_scale.clamp(0.6, 2.0),
             ui_scale_pending: cfg.ui_scale.clamp(0.6, 2.0),
@@ -472,8 +576,9 @@ impl App {
             collapsed: HashSet::new(),
             emojis: HashMap::new(),
             emoji_guilds: HashSet::new(),
-            emoji_imgs: HashMap::new(),
-            emoji_pending: HashSet::new(),
+            emoji_font: None,
+            emoji_font_busy: false,
+            emoji_font_status: String::new(),
             my_status: match cfg.status.as_str() {
                 "idle" | "dnd" | "invisible" => cfg.status.clone(),
                 _ => "online".into(),
@@ -526,7 +631,7 @@ impl App {
                 {"id": "c1", "type": 4, "name": "001", "position": 0},
                 {"id": "c1a", "type": 0, "name": "annc", "position": 1, "parent_id": "c1"},
                 {"id": "c3", "type": 4, "name": "003", "position": 1},
-                {"id": "chat", "type": 0, "name": "chat", "position": 0, "parent_id": "c3"},
+                {"id": "chat", "type": 0, "name": "chat", "topic": "General chat for everyone. Be nice, keep it on topic, and have fun!", "position": 0, "parent_id": "c3"},
                 {"id": "c5", "type": 4, "name": "005", "position": 2},
                 {"id": "us", "type": 0, "name": "us", "position": 0, "parent_id": "c5"},
                 {"id": "them", "type": 0, "name": "them", "position": 1, "parent_id": "c5"},
@@ -611,8 +716,8 @@ impl App {
                 "timestamp": "2026-11-27T01:30:00+00:00", "author": au("2"),
                 "edited_timestamp": "2026-11-27T01:31:00+00:00",
                 "mentions": [user("1", "dyingsoon", ")")],
-                "reactions": [{"count": 3, "emoji": {"name": "fire"}, "me": true},
-                              {"count": 1, "emoji": {"name": "eyes"}}]})),
+                "reactions": [{"count": 3, "emoji": {"id": "11", "name": "fire"}, "me": true},
+                              {"count": 1, "emoji": {"id": "12", "name": "eyes"}}]})),
             msg(json!({"id": "108", "channel_id": "chat",
                 "content": "```\nfn main() {\n    println!(\"hi\");\n}\n```",
                 "timestamp": "2026-11-27T01:32:00+00:00", "author": au("2")})),
@@ -624,6 +729,9 @@ impl App {
                 "timestamp": "2026-11-27T01:41:00+00:00", "author": au("2")})),
             msg(json!({"id": "111", "channel_id": "chat", "content": "😭😭🔥",
                 "timestamp": "2026-11-27T01:42:00+00:00", "author": au("2")})),
+            msg(json!({"id": "112", "channel_id": "chat",
+                "content": "# Upcoming Match\nHello! We have an upcoming match of Team Lemon vs Team Apple. Please coordinate with your team captains.\n\n## Smaller Header\n### Even Smaller Header\n- first item\n  - nested item\n* star item\nRead [the docs](https://example.com) or \\*escape\\* this.\n\n-# All members of the team must be present in their voice channel by 6:55PM PST.\n> single quote",
+                "timestamp": "2026-11-27T01:50:00+00:00", "author": au("2")})),
         ];
         self.messages.insert("chat".into(), list.clone());
         self.exhausted.insert("chat".into());
@@ -651,6 +759,88 @@ impl App {
                 self.text_scale = 1.15;
                 TEXT_SCALE.store(1.15f32.to_bits(), Ordering::Relaxed);
             }
+            "members" => {
+                self.owners.insert("g1".into(), "7".into());
+                self.enabled.insert("force_owner_crown".into());
+                self.enabled.insert("platform_indicators".into());
+                let mk = |id: &str, name: &str, status: &str, roles: &[&str], act: Option<&str>, desk: bool| {
+                    ListItem::Member(ListMember {
+                        user: serde_json::from_value(json!({"id": id, "username": name})).unwrap(),
+                        nick: None,
+                        roles: roles.iter().map(|r| r.to_string()).collect(),
+                        info: PresenceInfo {
+                            status: status.into(),
+                            platforms: model::Platforms { desktop: desk, mobile: !desk, web: false },
+                            activity: act.map(String::from),
+                            playing: act.is_some(),
+                        },
+                    })
+                };
+                self.guild_info.insert(
+                    "g1".into(),
+                    model::GuildInfo {
+                        owner: Some("7".into()),
+                        roles: vec![
+                            model::Role { id: "r1".into(), name: "Admin".into(), color: 0xE91E63, position: 5 },
+                            model::Role { id: "r2".into(), name: "Mod".into(), color: 0x3498DB, position: 3 },
+                        ],
+                    },
+                );
+                let list = vec![
+                    Some(ListItem::Group { id: "r1".into(), count: 2 }),
+                    Some(mk("7", "Seven", "online", &["r1"], Some("Spotify"), true)),
+                    Some(mk("8", "luna", "dnd", &["r1"], None, false)),
+                    Some(ListItem::Group { id: "r2".into(), count: 1 }),
+                    Some(mk("9", "moody", "idle", &["r2"], Some("Roblox"), true)),
+                    Some(ListItem::Group { id: "online".into(), count: 1 }),
+                    Some(mk("10", "Tav", "online", &[], None, true)),
+                    Some(ListItem::Group { id: "offline".into(), count: 2 }),
+                    Some(mk("11", "david", "offline", &[], None, true)),
+                    Some(mk("12", "youssef", "offline", &["r2"], None, true)),
+                ];
+                self.member_lists.insert("g1".into(), list);
+            }
+            "md" => {
+                if let Some(l) = self.messages.get_mut("chat") {
+                    l.retain(|m| m.id == "112");
+                }
+                self.show_members = false;
+            }
+            "switcher" => {
+                self.switcher = Some("ch".into());
+            }
+            "voice" => {
+                let ch = Channel {
+                    id: "vc1".into(), kind: 2, name: Some("Lounge".into()), position: Some(9),
+                    parent_id: None, recipients: vec![], last_message_id: None, topic: None,
+                };
+                self.channels.entry("g1".into()).or_default().push(ch.clone());
+                self.voice = Some(VoiceSession { guild_id: Some("g1".into()), channel: ch });
+                for (i, (n, m, d)) in [("luna", false, false), ("kai", true, false), ("mo", true, true)].iter().enumerate() {
+                    self.voice_users.insert(format!("u{i}"), gateway::VoiceUserState {
+                        user_id: format!("u{i}"), guild_id: Some("g1".into()), channel_id: Some("vc1".into()),
+                        name: n.to_string(), session_id: None, muted: *m, deafened: *d,
+                    });
+                }
+                self.mic_muted = true;
+                self.voice_ready = true;
+                self.speaking.insert("u0".into());
+            }
+            "upload" => {
+                self.staged = vec!["C:/pics/cat.png".into(), "C:/docs/report-final.pdf".into()];
+                self.input = "check these out".into();
+            }
+            "viewer" => {
+                let (w, h) = (640u32, 400u32);
+                let mut px = Vec::with_capacity((w * h * 4) as usize);
+                for y in 0..h {
+                    for x in 0..w {
+                        px.extend([(x * 255 / w) as u8, (y * 255 / h) as u8, 180, 255]);
+                    }
+                }
+                self.media.insert("demo://img".into(), Handle::from_rgba(w, h, px));
+                self.viewer = Some(("demo://img".into(), "sunset.png".into()));
+            }
             "hover" => {
                 self.hover_msg = Some("109".into());
                 self.mentions.insert("dm1".into(), 3);
@@ -662,20 +852,12 @@ impl App {
             }
             "apple" => {
                 self.enabled.insert("apple_emoji".into());
-                let mut all: Vec<String> = QUICK_EMOJI.iter().chain(EMOJI_GRID.iter()).map(|s| s.to_string()).collect();
-                for list in self.messages.values() {
-                    for m in list {
-                        all.extend(message_emoji(m));
-                    }
-                }
-                for e in all {
-                    for c in emoji::candidates(&e) {
-                        let f = config::dir().join("emoji").join(format!("{c}.png"));
-                        if let Ok(b) = std::fs::read(f) {
-                            self.emoji_imgs.insert(e.clone(), Some(Handle::from_bytes(b)));
-                            break;
-                        }
-                    }
+                if let Some(name) = std::env::var("DEMO_EMOJI_FONT_FILE")
+                    .ok()
+                    .and_then(|f| std::fs::read(f).ok())
+                    .and_then(|b| emoji::family_name(&b))
+                {
+                    self.emoji_font = Some(Font::with_name(Box::leak(name.into_boxed_str())));
                 }
                 self.popup = Some(Popup { menu: Menu::Emoji("chat".into(), "109".into()), x: 760.0, y: 330.0 });
             }
@@ -843,6 +1025,12 @@ impl App {
         Task::batch(tasks)
     }
 
+    fn stage(&mut self, p: std::path::PathBuf) {
+        if p.is_file() && self.staged.len() < 10 && !self.staged.contains(&p) {
+            self.staged.push(p);
+        }
+    }
+
     /// Downloads inline attachment images (capped so memory stays small).
     fn want_media(&mut self, urls: Vec<String>) -> Task<Msg> {
         let tasks: Vec<Task<Msg>> = urls
@@ -876,87 +1064,149 @@ impl App {
                 media.push(a.thumb_url());
             }
         }
-        let mut emojis = Vec::new();
-        if self.on("apple_emoji") {
-            for m in list {
-                emojis.extend(message_emoji(m));
-            }
-        }
-        Task::batch([
-            self.want_images(avatars),
-            self.want_media(media),
-            self.want_emoji(emojis),
-        ])
+        Task::batch([self.want_images(avatars), self.want_media(media)])
     }
 
-    /// Start loading the pictures for these emoji (skips ones already known).
-    fn want_emoji(&mut self, list: Vec<String>) -> Task<Msg> {
-        if !self.on("apple_emoji") {
+    /// The emoji font, when the AppleEmoji plugin is on and the font is loaded.
+    fn emoji_font(&self) -> Option<Font> {
+        if self.on("apple_emoji") { self.emoji_font } else { None }
+    }
+
+    /// One emoji as text, drawn with the emoji font when there is one.
+    fn emoji_el<'a>(&self, e: &str, px: f32) -> Element<'a, Msg> {
+        let mut t = text(e.to_string()).size(px * 0.8).color(self.palette.text);
+        if let Some(f) = self.emoji_font().filter(|_| emoji::has_emoji(e)) {
+            t = t.font(f);
+        }
+        t.into()
+    }
+
+    /// Find the emoji font file and load it (does nothing unless the plugin is on).
+    fn load_emoji_font(&mut self) -> Task<Msg> {
+        if !self.on("apple_emoji") || self.emoji_font.is_some() || self.emoji_font_busy {
             return Task::none();
         }
-        let mut tasks = Vec::new();
-        for e in list {
-            if self.emoji_imgs.contains_key(&e) || !self.emoji_pending.insert(e.clone()) {
-                continue;
-            }
-            let key = e.clone();
-            tasks.push(Task::perform(emoji::load(e), move |b| Msg::EmojiLoaded(key, b)));
-        }
-        Task::batch(tasks)
+        self.emoji_font_busy = true;
+        self.emoji_font_status = "Looking for the emoji font...".into();
+        Task::perform(emoji::find_font(), Msg::EmojiFontFound)
     }
 
-    /// Everything the UI might show as an emoji picture right now.
-    fn preload_emoji(&mut self) -> Task<Msg> {
-        let mut all: Vec<String> = QUICK_EMOJI.iter().chain(EMOJI_GRID.iter()).map(|s| s.to_string()).collect();
-        for list in self.messages.values() {
-            for m in list {
-                all.extend(message_emoji(m));
+    /// Ask Discord for the member list of the server this channel belongs to.
+    fn subscribe_members(&self, ch: &Channel) {
+        if let (Section::Guild(g), Some(gw)) = (&self.section, &self.gw) {
+            if ch.is_text() {
+                let _ = gw.try_send(GatewayCommand::SubscribeMembers {
+                    guild_id: g.clone(),
+                    channel_id: ch.id.clone(),
+                });
             }
         }
-        self.want_emoji(all)
     }
 
-    /// An emoji as a picture when AppleEmoji is on and loaded, else as text.
-    fn emoji_el<'a>(&self, e: &str, px: f32) -> Element<'a, Msg> {
-        if self.on("apple_emoji") {
-            if let Some(Some(h)) = self.emoji_imgs.get(e) {
-                return image(h.clone())
-                    .width(Length::Fixed(px))
-                    .height(Length::Fixed(px))
-                    .into();
-            }
-        }
-        text(e.to_string())
-            .size(px * 0.8)
-            .color(self.palette.text)
-            .into()
+    fn reset_voice(&mut self) {
+        self.voice = None;
+        self.voice_conn = None;
+        self.voice_server = None;
+        self.voice_session_id = None;
+        self.voice_ready = false;
+        self.speaking.clear();
     }
 
-    /// Rich text where emoji are drawn as pictures (falls back to plain `rich`).
-    fn rich_emoji(&self, spans: &[markdown::Span], size: f32) -> Element<'static, Msg> {
-        let anything = self.on("apple_emoji") && spans.iter().any(|s| !s.code && emoji::has_emoji(&s.text));
-        if !anything {
-            return self.rich(spans, size);
+    fn sync_voice_flags(&self) {
+        if let Some(c) = &self.voice_conn {
+            use std::sync::atomic::Ordering::Relaxed;
+            c.control.muted.store(self.mic_muted, Relaxed);
+            c.control.deafened.store(self.deafened, Relaxed);
         }
-        let px = size * 1.25;
-        let mut parts: Vec<Element<'static, Msg>> = Vec::new();
-        for sp in spans {
-            if sp.code {
-                parts.push(self.rich(std::slice::from_ref(sp), size));
-                continue;
+    }
+
+    /// Starts the audio connection once Discord has given us both the server and our session.
+    fn maybe_start_voice(&mut self) -> Task<Msg> {
+        if self.voice.is_none() || self.voice_conn.is_some() {
+            return Task::none();
+        }
+        let (Some((id, token, endpoint)), Some(session), Some(me)) =
+            (self.voice_server.clone(), self.voice_session_id.clone(), self.me.clone())
+        else {
+            return Task::none();
+        };
+        let (handle, rx) = voice::start(voice::VoiceParams {
+            url: voice::voice_url(&endpoint),
+            token,
+            server_id: id,
+            user_id: me.id,
+            session_id: session,
+        });
+        self.voice_conn = Some(handle);
+        self.sync_voice_flags();
+        Task::run(rx, Msg::VoiceEvent)
+    }
+
+    fn send_voice_state(&self) {
+        if let (Some(v), Some(gw)) = (&self.voice, &self.gw) {
+            let _ = gw.try_send(GatewayCommand::VoiceState {
+                guild_id: v.guild_id.clone(),
+                channel_id: Some(v.channel.id.clone()),
+                mute: self.mic_muted,
+                deaf: self.deafened,
+            });
+        }
+    }
+
+    fn send_voice_state_leave(&self) {
+        if let (Some(v), Some(gw)) = (&self.voice, &self.gw) {
+            let _ = gw.try_send(GatewayCommand::VoiceState {
+                guild_id: v.guild_id.clone(),
+                channel_id: None,
+                mute: self.mic_muted,
+                deaf: self.deafened,
+            });
+        }
+    }
+
+    fn apply_list_ops(&mut self, guild: &str, ops: Vec<ListOp>) {
+        for op in &ops {
+            let touch = |item: &ListItem, presence: &mut HashMap<String, PresenceInfo>| {
+                if let ListItem::Member(m) = item {
+                    presence.insert(m.user.id.clone(), m.info.clone());
+                }
+            };
+            match op {
+                ListOp::Sync { items, .. } => items.iter().for_each(|i| touch(i, &mut self.presence)),
+                ListOp::Insert(_, i) | ListOp::Update(_, i) => touch(i, &mut self.presence),
+                ListOp::Delete(_) => {}
             }
-            for seg in emoji::split(&sp.text) {
-                match seg {
-                    emoji::Seg::Text(t) => {
-                        let mut one = sp.clone();
-                        one.text = t;
-                        parts.push(self.rich(std::slice::from_ref(&one), size));
+        }
+        let list = self.member_lists.entry(guild.to_string()).or_default();
+        for op in ops {
+            match op {
+                ListOp::Sync { start, items } => {
+                    if list.len() < start + items.len() {
+                        list.resize(start + items.len(), None);
                     }
-                    emoji::Seg::Emoji(e) => parts.push(self.emoji_el(&e, px)),
+                    for (k, item) in items.into_iter().enumerate() {
+                        list[start + k] = Some(item);
+                    }
+                }
+                ListOp::Insert(i, item) => {
+                    if list.len() < i {
+                        list.resize(i, None);
+                    }
+                    list.insert(i, Some(item));
+                }
+                ListOp::Update(i, item) => {
+                    if list.len() <= i {
+                        list.resize(i + 1, None);
+                    }
+                    list[i] = Some(item);
+                }
+                ListOp::Delete(i) => {
+                    if i < list.len() {
+                        list.remove(i);
+                    }
                 }
             }
         }
-        row(parts).spacing(1).align_y(Alignment::Center).wrap().into()
     }
 
     fn on(&self, id: &str) -> bool {
@@ -1139,8 +1389,8 @@ impl App {
                     ),
                     None => Task::none(),
                 };
-                let emojis = self.preload_emoji();
-                return Task::batch([self.want_images(urls), friends, emojis]);
+                let font = self.load_emoji_font();
+                return Task::batch([self.want_images(urls), friends, font]);
             }
             Msg::Loaded(Err(e)) => {
                 self.phase = Phase::Login;
@@ -1192,15 +1442,15 @@ impl App {
                         ));
                     }
                 }
-                if self.on("force_owner_crown") && !self.owners.contains_key(&id) {
+                if !self.guild_info.contains_key(&id) {
                     if let Some(api) = self.api.clone() {
                         let gid = id.clone();
                         tasks.push(Task::perform(
                             async move {
-                                let owner = api.guild_owner(&gid).await.ok().flatten();
-                                (gid, owner)
+                                let info = api.guild_info(&gid).await.ok();
+                                (gid, info)
                             },
-                            |(gid, owner)| Msg::OwnerLoaded(gid, owner),
+                            |(gid, info)| Msg::GuildInfoLoaded(gid, info),
                         ));
                     }
                 }
@@ -1238,6 +1488,7 @@ impl App {
                 self.popup = None;
                 let cached = self.messages.contains_key(&ch.id);
                 let id = ch.id.clone();
+                self.subscribe_members(&ch);
                 self.current = Some(ch);
                 self.chat_error = None;
                 let guild_ids: Vec<String> = self.unread_guilds.iter().cloned().collect();
@@ -1318,7 +1569,8 @@ impl App {
             Msg::InputChanged(v) => self.input = v,
             Msg::Send => {
                 let content = self.input.trim().to_string();
-                if content.is_empty() {
+                let has_files = !self.staged.is_empty() && self.editing.is_none();
+                if (content.is_empty() && !has_files) || self.uploading {
                     return Task::none();
                 }
                 let (Some(api), Some(ch)) = (self.api.clone(), self.current.clone()) else {
@@ -1350,6 +1602,15 @@ impl App {
                     Section::Guild(g) => Some(g.clone()),
                     Section::Home => None,
                 };
+                if has_files {
+                    self.uploading = true;
+                    self.pending_upload = Some((content, reply, guild));
+                    let paths = std::mem::take(&mut self.staged);
+                    return Task::perform(
+                        async move { api::read_files(paths).await.map_err(|e| e.to_string()) },
+                        Msg::UploadRead,
+                    );
+                }
                 return Task::perform(
                     async move {
                         api.send_reply(&ch.id, &content, reply.as_deref().map(|r| (r, guild.as_deref())))
@@ -1359,11 +1620,137 @@ impl App {
                     Msg::Sent,
                 );
             }
+            Msg::UploadRead(res) => {
+                let pending = self.pending_upload.take();
+                let (Some((content, reply, guild)), Some(api), Some(ch)) =
+                    (pending, self.api.clone(), self.current.clone())
+                else {
+                    self.uploading = false;
+                    return Task::none();
+                };
+                match res {
+                    Ok(files) => {
+                        return Task::perform(
+                            async move {
+                                api.send_files(
+                                    &ch.id,
+                                    &content,
+                                    reply.as_deref().map(|r| (r, guild.as_deref())),
+                                    files,
+                                )
+                                .await
+                                .map_err(|e| e.to_string())
+                            },
+                            Msg::Sent,
+                        );
+                    }
+                    Err(e) => {
+                        self.uploading = false;
+                        self.chat_error = Some(format!("Upload failed: {e}"));
+                    }
+                }
+            }
+            Msg::PickFiles => {
+                #[cfg(windows)]
+                return Task::perform(
+                    async {
+                        rfd::AsyncFileDialog::new()
+                            .set_title("Upload a file")
+                            .pick_files()
+                            .await
+                            .map(|v| v.into_iter().map(|f| f.path().to_path_buf()).collect())
+                            .unwrap_or_default()
+                    },
+                    Msg::FilesPicked,
+                );
+                #[cfg(not(windows))]
+                {
+                    self.chat_error = Some("File picker is Windows-only here: drag files onto the window instead.".into());
+                }
+            }
+            Msg::FilesPicked(paths) => {
+                for p in paths {
+                    self.stage(p);
+                }
+            }
+            Msg::FileDropped(p) => {
+                if self.phase == Phase::Ready && self.current.is_some() {
+                    self.stage(p);
+                }
+            }
+            Msg::RemoveStaged(i) => {
+                if i < self.staged.len() {
+                    self.staged.remove(i);
+                }
+            }
+            Msg::ViewImage(url, name) => {
+                let task = self.want_media(vec![url.clone()]);
+                self.viewer = Some((url, name));
+                return task;
+            }
+            Msg::CloseViewer => self.viewer = None,
+            Msg::JoinVoice(c) => {
+                let guild = match &self.section {
+                    Section::Guild(g) => Some(g.clone()),
+                    Section::Home => None,
+                };
+                self.voice_conn = None;
+                self.voice_server = None;
+                self.voice_session_id = None;
+                self.voice_ready = false;
+                self.voice_error = None;
+                self.voice_status = "Connecting...".into();
+                self.voice = Some(VoiceSession { guild_id: guild, channel: c });
+                self.send_voice_state();
+            }
+            Msg::LeaveVoice => {
+                self.send_voice_state_leave();
+                self.reset_voice();
+            }
+            Msg::DismissVoiceError => self.voice_error = None,
+            Msg::VoiceEvent(e) => match e {
+                voice::VoiceEvent::Status(s) => self.voice_status = s,
+                voice::VoiceEvent::Ready => self.voice_ready = true,
+                voice::VoiceEvent::Speaking { user_id, speaking } => {
+                    if speaking {
+                        self.speaking.insert(user_id);
+                    } else {
+                        self.speaking.remove(&user_id);
+                    }
+                }
+                voice::VoiceEvent::Failed(e) => {
+                    self.send_voice_state_leave();
+                    self.reset_voice();
+                    self.voice_error = Some(e);
+                }
+            },
+            Msg::ToggleMute => {
+                if self.deafened {
+                    self.deafened = false;
+                    self.mic_muted = false;
+                } else {
+                    self.mic_muted = !self.mic_muted;
+                }
+                self.sync_voice_flags();
+                self.send_voice_state();
+            }
+            Msg::ToggleDeafen => {
+                self.deafened = !self.deafened;
+                if self.deafened {
+                    self.mic_muted = true;
+                }
+                self.sync_voice_flags();
+                self.send_voice_state();
+            }
             Msg::Sent(Ok(m)) => {
+                self.uploading = false;
                 self.chat_error = None;
                 return self.push_message(m);
             }
-            Msg::Sent(Err(e)) => self.chat_error = Some(format!("Message not sent: {e}")),
+            Msg::Sent(Err(e)) => {
+                self.uploading = false;
+                self.chat_error = Some(format!("Message not sent: {e}"));
+            }
 
             Msg::Gateway(event) => match event {
                 GatewayEvent::Connected(tx) => {
@@ -1372,6 +1759,9 @@ impl App {
                     self.send_activity();
                     if let Some(gw) = &self.gw {
                         let _ = gw.try_send(GatewayCommand::SetStatus(self.my_status.clone()));
+                    }
+                    if let Some(ch) = self.current.clone() {
+                        self.subscribe_members(&ch);
                     }
                     // Catch up on anything missed while disconnected.
                     if let Some(c) = self.current.clone() {
@@ -1442,6 +1832,31 @@ impl App {
                         m.reactions.retain(|r| r.count > 0);
                     }
                 }
+                GatewayEvent::Voice(v) => {
+                    let mine = self.me.as_ref().is_some_and(|m| m.id == v.user_id);
+                    if v.channel_id.is_none() {
+                        self.voice_users.remove(&v.user_id);
+                        self.speaking.remove(&v.user_id);
+                        if mine && self.voice.is_some() {
+                            self.reset_voice();
+                        }
+                    } else {
+                        if mine && self.voice.is_some() {
+                            self.voice_session_id = v.session_id.clone();
+                        }
+                        self.voice_users.insert(v.user_id.clone(), v);
+                        return self.maybe_start_voice();
+                    }
+                }
+                GatewayEvent::VoiceServer { id, token, endpoint } => {
+                    if let (Some(endpoint), true) = (endpoint, self.voice.is_some()) {
+                        self.voice_conn = None;
+                        self.voice_ready = false;
+                        self.voice_server = Some((id, token, endpoint));
+                        return self.maybe_start_voice();
+                    }
+                }
+                GatewayEvent::MemberList { guild_id, ops } => self.apply_list_ops(&guild_id, ops),
                 GatewayEvent::Presence { user_id, info } => {
                     if info.online() {
                         self.presence.insert(user_id, info);
@@ -1616,9 +2031,46 @@ impl App {
             }
             Msg::DmOpened(Err(e)) => self.chat_error = Some(format!("Couldn't open DM: {e}")),
             Msg::Noop => {}
-            Msg::EmojiLoaded(e, bytes) => {
-                self.emoji_pending.remove(&e);
-                self.emoji_imgs.insert(e, bytes.map(Handle::from_bytes));
+            Msg::EmojiFontFound(r) => match r {
+                Ok((name, bytes)) => {
+                    self.emoji_font_status = format!("Loading {name}...");
+                    return iced::font::load(bytes)
+                        .map(move |r| Msg::EmojiFontLoaded(name.clone(), r.is_ok()));
+                }
+                Err(e) => {
+                    self.emoji_font_busy = false;
+                    self.emoji_font_status = e;
+                }
+            },
+            Msg::EmojiFontLoaded(name, ok) => {
+                self.emoji_font_busy = false;
+                if ok {
+                    self.emoji_font = Some(Font::with_name(Box::leak(name.clone().into_boxed_str())));
+                    self.emoji_font_status = format!("Using the \"{name}\" font.");
+                } else {
+                    self.emoji_font_status = "That font file couldn't be loaded.".into();
+                }
+            }
+            Msg::DownloadEmojiFont => {
+                self.emoji_font_status = "Downloading the emoji font (large file, please wait)...".into();
+                self.emoji_font_busy = true;
+                return Task::perform(emoji::download_font(), Msg::EmojiFontDownloaded);
+            }
+            Msg::EmojiFontDownloaded(r) => {
+                self.emoji_font_busy = false;
+                match r {
+                    Ok(()) => return self.load_emoji_font(),
+                    Err(e) => {
+                        self.emoji_font_status = format!(
+                            "Couldn't download it ({e}). Put an Apple emoji font file (.ttf) in the app folder instead."
+                        )
+                    }
+                }
+            }
+            Msg::OpenAppFolder => {
+                let dir = config::dir();
+                let _ = std::fs::create_dir_all(&dir);
+                config::open_external(&dir.to_string_lossy());
             }
             Msg::Context(menu) => {
                 let (cx, cy) = (load_f(&CURSOR_X), load_f(&CURSOR_Y));
@@ -1869,23 +2321,10 @@ impl App {
                 }
                 self.save_config();
                 if id == "apple_emoji" && v {
-                    return self.preload_emoji();
+                    return self.load_emoji_font();
                 }
                 if id == "custom_rpc" {
                     self.send_activity();
-                }
-                if id == "force_owner_crown" && v {
-                    if let (Section::Guild(g), Some(api)) = (self.section.clone(), self.api.clone()) {
-                        if !self.owners.contains_key(&g) {
-                            return Task::perform(
-                                async move {
-                                    let owner = api.guild_owner(&g).await.ok().flatten();
-                                    (g, owner)
-                                },
-                                |(g, owner)| Msg::OwnerLoaded(g, owner),
-                            );
-                        }
-                    }
                 }
             }
             Msg::PluginSetting(id, v) => {
@@ -1894,10 +2333,58 @@ impl App {
             }
             Msg::PluginFilter(v) => self.plugin_filter = v,
             Msg::ApplyRpc => self.send_activity(),
-            Msg::OwnerLoaded(gid, owner) => {
-                if let Some(o) = owner {
-                    self.owners.insert(gid, o);
+            Msg::GuildInfoLoaded(gid, info) => {
+                if let Some(info) = info {
+                    if let Some(o) = &info.owner {
+                        self.owners.insert(gid.clone(), o.clone());
+                    }
+                    self.guild_info.insert(gid, info);
                 }
+            }
+            Msg::ToggleMembers => self.show_members = !self.show_members,
+            Msg::OpenSwitcher => {
+                if self.phase == Phase::Ready {
+                    self.popup = None;
+                    self.profile = None;
+                    self.switcher = Some(String::new());
+                    return iced::widget::operation::focus(iced::widget::Id::new("switcher"));
+                }
+            }
+            Msg::SwitcherInput(v) => self.switcher = Some(v),
+            Msg::Escape => {
+                if self.viewer.take().is_none()
+                    && self.switcher.take().is_none()
+                    && self.popup.take().is_none()
+                {
+                    self.profile = None;
+                }
+            }
+            Msg::SwitcherGo(target) => {
+                self.switcher = None;
+                match target {
+                    Target::Guild(g) => return self.update(Msg::SelectGuild(g)),
+                    Target::Channel(Some(g), c) => {
+                        self.section = Section::Guild(g);
+                        return self.update(Msg::SelectChannel(c));
+                    }
+                    Target::Channel(None, c) => {
+                        self.section = Section::Home;
+                        return self.update(Msg::SelectChannel(c));
+                    }
+                }
+            }
+            Msg::MarkGuildRead(g) => {
+                self.popup = None;
+                let ids: Vec<String> = self
+                    .channels
+                    .get(&g)
+                    .map(|l| l.iter().map(|c| c.id.clone()).collect())
+                    .unwrap_or_default();
+                for id in ids {
+                    self.mark_read(&id);
+                }
+                self.unread_guilds.remove(&g);
+                self.guild_mentions.remove(&g);
             }
             Msg::EmojisLoaded(gid, result) => match result {
                 Ok(list) => {
@@ -1968,6 +2455,12 @@ impl App {
                 }
                 if let Some(pop) = &self.popup {
                     layers.push(self.popup_layer(pop));
+                }
+                if let Some(q) = &self.switcher {
+                    layers.push(self.switcher_layer(q));
+                }
+                if let Some((url, name)) = &self.viewer {
+                    layers.push(self.viewer_layer(url, name));
                 }
                 stack(layers).into()
             }
@@ -2075,6 +2568,8 @@ impl App {
             home_unread,
             home_badge,
             Msg::SelectHome,
+            "Direct Messages".into(),
+            None,
         ));
         list = list.push(
             container(Space::new())
@@ -2094,6 +2589,8 @@ impl App {
                 self.unread_guilds.contains(&g.id),
                 self.guild_mentions.get(&g.id).copied().unwrap_or(0),
                 Msg::SelectGuild(g.id.clone()),
+                g.name.clone(),
+                Some(Msg::Context(Menu::Guild(g.id.clone()))),
             ));
         }
 
@@ -2110,7 +2607,7 @@ impl App {
             Section::Home => self.home_sidebar(),
             Section::Guild(id) => self.guild_sidebar(id),
         };
-        container(column![body, self.user_panel()])
+        container(column![body, self.voice_panel(), self.user_panel()])
             .width(Length::Fixed(self.sidebar_w))
             .height(Length::Fill)
             .style(bg(p.sidebar))
@@ -2167,7 +2664,7 @@ impl App {
         match self.channels.get(id) {
             Some(chs) => {
                 let mut hidden = false;
-                for r in channel_rows(chs) {
+                for r in channel_rows_with(chs, true) {
                     match r {
                         Row::Category { id: cid, name } => {
                             hidden = self.collapsed.contains(&cid);
@@ -2243,7 +2740,59 @@ impl App {
         }
     }
 
+    fn voice_item(&self, c: &Channel) -> Element<'_, Msg> {
+        let p = self.palette;
+        let joined = self.voice.as_ref().is_some_and(|v| v.channel.id == c.id);
+        let color = if joined { p.header } else { p.muted };
+        let head = button(
+            row![
+                icons::icon(icons::Icon::Speaker, 16.0, color),
+                text(c.label()).size(ts(16.0)).color(color),
+            ]
+            .spacing(8)
+            .align_y(Alignment::Center),
+        )
+        .width(Length::Fill)
+        .padding([6, 10])
+        .on_press(Msg::JoinVoice(c.clone()))
+        .style(self.sidebar_button_style(false, color));
+        let mut col = Column::new().push(head).spacing(1);
+        let mut users: Vec<&gateway::VoiceUserState> = self
+            .voice_users
+            .values()
+            .filter(|u| u.channel_id.as_deref() == Some(c.id.as_str()))
+            .collect();
+        users.sort_by(|a, b| a.name.to_lowercase().cmp(&b.name.to_lowercase()));
+        for u in users {
+            let name = if u.name.is_empty() { "User".to_string() } else { u.name.clone() };
+            let ring = self.speaking.contains(&u.user_id);
+            let green = p.green;
+            let face = container(letter_avatar(&u.user_id, &name.chars().take(1).collect::<String>().to_uppercase(), 22.0))
+                .padding(1)
+                .style(move |_| container::Style {
+                    border: Border { color: if ring { green } else { Color::TRANSPARENT }, width: 2.0, radius: 13.0.into() },
+                    ..Default::default()
+                });
+            let mut r = row![
+                face,
+                text(name).size(ts(14.0)).color(p.muted).width(Length::Fill),
+            ]
+            .spacing(8)
+            .align_y(Alignment::Center);
+            if u.deafened {
+                r = r.push(icons::icon(icons::Icon::HeadsetOff, 14.0, p.muted));
+            } else if u.muted {
+                r = r.push(icons::icon(icons::Icon::MicOff, 14.0, p.muted));
+            }
+            col = col.push(container(r).padding([2, 10]).padding(iced::Padding { left: 30.0, ..iced::Padding::new(2.0) }));
+        }
+        col.into()
+    }
+
     fn channel_item(&self, c: &Channel) -> Element<'_, Msg> {
+        if c.is_voice() {
+            return self.voice_item(c);
+        }
         let p = self.palette;
         let selected = self.current.as_ref().is_some_and(|cur| cur.id == c.id);
         let unread = self.unread_channels.contains(&c.id);
@@ -2252,12 +2801,15 @@ impl App {
         if unread && !selected {
             t = t.font(bold());
         }
-        button(t)
-            .width(Length::Fill)
-            .padding([6, 10])
-            .on_press(Msg::SelectChannel(c.clone()))
-            .style(self.sidebar_button_style(selected, color))
-            .into()
+        mouse_area(
+            button(t)
+                .width(Length::Fill)
+                .padding([6, 10])
+                .on_press(Msg::SelectChannel(c.clone()))
+                .style(self.sidebar_button_style(selected, color)),
+        )
+        .on_right_press(Msg::Context(Menu::Channel(c.clone())))
+        .into()
     }
 
     fn dm_item(&self, c: &Channel) -> Element<'_, Msg> {
@@ -2392,6 +2944,78 @@ impl App {
         }
     }
 
+    fn voice_panel(&self) -> Element<'_, Msg> {
+        let p = self.palette;
+        let Some(v) = &self.voice else {
+            return match &self.voice_error {
+                Some(e) => container(
+                    container(
+                        row![
+                            text(e.clone()).size(ts(12.0)).color(p.red).width(Length::Fill),
+                            button(icons::icon(icons::Icon::Close, 12.0, p.muted))
+                                .padding(4)
+                                .on_press(Msg::DismissVoiceError)
+                                .style(|_, _| button::Style::default()),
+                        ]
+                        .align_y(Alignment::Center),
+                    )
+                    .padding(10)
+                    .width(Length::Fill)
+                    .style(move |_| container::Style {
+                        background: Some(Background::Color(p.panel)),
+                        border: border::rounded(8),
+                        ..Default::default()
+                    }),
+                )
+                .padding(iced::Padding { top: 8.0, right: 8.0, bottom: 0.0, left: 8.0 })
+                .into(),
+                None => Column::new().into(),
+            };
+        };
+        let guild = v
+            .guild_id
+            .as_ref()
+            .and_then(|g| self.guilds.iter().find(|x| &x.id == g))
+            .map(|g| g.name.clone())
+            .unwrap_or_else(|| "Direct call".into());
+        let info = column![
+            text(if self.voice_ready { "Voice Connected" } else { "Connecting..." })
+                .size(ts(13.0))
+                .font(bold())
+                .color(if self.voice_ready { p.green } else { p.muted }),
+            text(if self.voice_ready || self.voice_status.is_empty() {
+                format!("{} / {}", v.channel.label(), guild)
+            } else {
+                self.voice_status.clone()
+            })
+            .size(ts(12.0))
+            .color(p.muted),
+        ]
+        .spacing(2)
+        .width(Length::Fill);
+        let hang = button(icons::icon(icons::Icon::Hangup, 18.0, p.text))
+            .padding(7)
+            .on_press(Msg::LeaveVoice)
+            .style(move |_, st| button::Style {
+                background: Some(Background::Color(if matches!(st, button::Status::Hovered) { p.hover } else { p.selected })),
+                border: border::rounded(6),
+                ..Default::default()
+            });
+        container(
+            container(row![info, hang].spacing(8).align_y(Alignment::Center))
+                .padding(10)
+                .width(Length::Fill)
+                .style(move |_| container::Style {
+                    background: Some(Background::Color(p.panel)),
+                    border: border::rounded(8),
+                    ..Default::default()
+                }),
+        )
+        .padding(iced::Padding { top: 8.0, right: 8.0, bottom: 0.0, left: 8.0 })
+        .width(Length::Fill)
+        .into()
+    }
+
     fn user_panel(&self) -> Element<'_, Msg> {
         let p = self.palette;
         let name = self
@@ -2469,24 +3093,21 @@ impl App {
                 border: border::rounded(6),
                 ..Default::default()
             });
+        let tog = |ic: icons::Icon, off: bool, msg: Msg| {
+            button(icons::icon(ic, 18.0, if off { p.red } else { p.text }))
+                .padding(6)
+                .on_press(msg)
+                .style(move |_, st| button::Style {
+                    background: matches!(st, button::Status::Hovered).then(|| Background::Color(p.hover)),
+                    border: border::rounded(6),
+                    ..Default::default()
+                })
+        };
         let top = row![
             who,
-            button(text("Settings").size(ts(12.0)).color(p.text))
-                .padding([5, 9])
-                .on_press(Msg::OpenSettings)
-                .style(move |_, status| {
-                    let base = if matches!(status, button::Status::Hovered) {
-                        p.hover
-                    } else {
-                        p.selected
-                    };
-                    button::Style {
-                        background: Some(Background::Color(base)),
-                        text_color: p.text,
-                        border: border::rounded(6),
-                        ..Default::default()
-                    }
-                }),
+            tog(if self.mic_muted { icons::Icon::MicOff } else { icons::Icon::Mic }, self.mic_muted, Msg::ToggleMute),
+            tog(if self.deafened { icons::Icon::HeadsetOff } else { icons::Icon::Headset }, self.deafened, Msg::ToggleDeafen),
+            tog(icons::Icon::Gear, false, Msg::OpenSettings),
         ]
         .spacing(10)
         .align_y(Alignment::Center);
@@ -2806,6 +3427,22 @@ impl App {
     }
 
     fn chat(&self) -> Element<'_, Msg> {
+        let guild = match &self.section {
+            Section::Guild(g) if self.current.as_ref().is_some_and(|c| !c.is_dm()) => Some(g.clone()),
+            _ => None,
+        };
+        match guild {
+            Some(g) if self.show_members => row![
+                self.chat_column(),
+                self.divider(Panel::Right),
+                self.members_panel(&g)
+            ]
+            .into(),
+            _ => self.chat_column(),
+        }
+    }
+
+    fn chat_column(&self) -> Element<'_, Msg> {
         let p = self.palette;
         let Some(ch) = &self.current else {
             return container(
@@ -2823,7 +3460,46 @@ impl App {
         } else {
             format!("# {}", ch.label())
         };
-        let header = container(text(title.clone()).size(ts(16.0)).font(bold()).color(p.header))
+        let in_guild = matches!(self.section, Section::Guild(_)) && !ch.is_dm();
+        let mut head_row = row![text(title.clone()).size(ts(16.0)).font(bold()).color(p.header)]
+            .width(Length::Fill)
+            .align_y(Alignment::Center);
+        if let Some(topic) = ch.topic.as_deref().filter(|t| !t.trim().is_empty() && in_guild) {
+            head_row = head_row.push(
+                container(Space::new())
+                    .width(Length::Fixed(1.0))
+                    .height(Length::Fixed(22.0))
+                    .style(bg(p.selected)),
+            );
+            head_row = head_row.push(
+                container(
+                    text(topic.replace('\n', " "))
+                        .size(ts(14.0))
+                        .color(p.muted)
+                        .wrapping(iced::widget::text::Wrapping::None),
+                )
+                .width(Length::Fill)
+                .clip(true),
+            );
+            head_row = head_row.spacing(12);
+        } else {
+            head_row = head_row.push(Space::new().width(Length::Fill));
+        }
+        if in_guild {
+            let on = self.show_members;
+            head_row = head_row.push(
+                button(icons::icon(icons::Icon::Person, 20.0, if on { p.header } else { p.muted }))
+                    .padding(4)
+                    .on_press(Msg::ToggleMembers)
+                    .style(move |_, st| button::Style {
+                        background: matches!(st, button::Status::Hovered)
+                            .then(|| Background::Color(p.hover)),
+                        border: border::rounded(4),
+                        ..Default::default()
+                    }),
+            );
+        }
+        let header = container(head_row)
             .padding([14, 16])
             .width(Length::Fill)
             .style(move |_| container::Style {
@@ -2906,15 +3582,74 @@ impl App {
         };
 
         let placeholder = format!("Message {title}");
-        let input = container(
-            text_input(&placeholder, &self.input)
-                .on_input(Msg::InputChanged)
-                .on_submit(Msg::Send)
-                .padding(14)
-                .size(ts(16.0))
-                .style(input_style(p)),
-        )
-        .padding([0, 16]);
+        let plus = button(icons::icon(icons::Icon::Plus, 24.0, p.muted))
+            .padding([0, 10])
+            .on_press(Msg::PickFiles)
+            .style(|_, _| button::Style::default());
+        let field = text_input(&placeholder, &self.input)
+            .on_input(Msg::InputChanged)
+            .on_submit(Msg::Send)
+            .padding(14)
+            .size(ts(16.0))
+            .style(input_style(p));
+        let mut composer = Column::new();
+        if !self.staged.is_empty() {
+            let mut chips = iced::widget::Row::new().spacing(8);
+            for (i, path) in self.staged.iter().enumerate() {
+                let name = path
+                    .file_name()
+                    .map(|n| n.to_string_lossy().to_string())
+                    .unwrap_or_default();
+                chips = chips.push(
+                    container(
+                        row![
+                            text(name.chars().take(28).collect::<String>())
+                                .size(ts(13.0))
+                                .color(p.text),
+                            button(icons::icon(icons::Icon::Close, 12.0, p.muted))
+                                .padding(2)
+                                .on_press(Msg::RemoveStaged(i))
+                                .style(|_, _| button::Style::default()),
+                        ]
+                        .spacing(6)
+                        .align_y(Alignment::Center),
+                    )
+                    .padding([6, 10])
+                    .style(move |_| container::Style {
+                        background: Some(Background::Color(p.rail)),
+                        border: border::rounded(6),
+                        ..Default::default()
+                    }),
+                );
+            }
+            let label = if self.uploading { "Uploading..." } else { "" };
+            composer = composer.push(
+                container(
+                    row![chips.wrap(), text(label).size(ts(12.0)).color(p.muted)]
+                        .spacing(10)
+                        .align_y(Alignment::Center),
+                )
+                .padding([8, 12])
+                .width(Length::Fill)
+                .style(move |_| container::Style {
+                    background: Some(Background::Color(p.panel)),
+                    border: border::rounded(iced::border::Radius::default().top(8)),
+                    ..Default::default()
+                }),
+            );
+        }
+        composer = composer.push(
+            container(row![plus, field].align_y(Alignment::Center)).style(move |_| container::Style {
+                background: Some(Background::Color(p.panel)),
+                border: if self.staged.is_empty() {
+                    border::rounded(8)
+                } else {
+                    border::rounded(iced::border::Radius::default().bottom(8))
+                },
+                ..Default::default()
+            }),
+        );
+        let input = container(composer).padding([0, 16]);
 
         let typing_line = self.typing_text(&ch.id);
 
@@ -2956,10 +3691,29 @@ impl App {
     }
 
     fn rich(&self, spans: &[markdown::Span], size: f32) -> Element<'static, Msg> {
+        self.rich_colored(spans, size, None)
+    }
+
+    fn rich_colored(&self, spans: &[markdown::Span], size: f32, color: Option<Color>) -> Element<'static, Msg> {
         let p = self.palette;
+        let emoji_font = self.emoji_font();
         let items: Vec<iced::widget::text::Span<'static, String, Font>> = spans
             .iter()
-            .map(|s| {
+            .flat_map(|s| {
+                // Split out emoji so they can use the emoji font.
+                let pieces: Vec<(String, bool)> = match emoji_font {
+                    Some(_) if !s.code && emoji::has_emoji(&s.text) => emoji::split(&s.text)
+                        .into_iter()
+                        .map(|g| match g {
+                            emoji::Seg::Text(t) => (t, false),
+                            emoji::Seg::Emoji(e) => (e, true),
+                        })
+                        .collect(),
+                    _ => vec![(s.text.clone(), false)],
+                };
+                pieces.into_iter().map(move |(piece, is_emoji)| (s, piece, is_emoji))
+            })
+            .map(|(s, piece, is_emoji)| {
                 let mut f = Font::DEFAULT;
                 if s.style.bold {
                     f.weight = Weight::Bold;
@@ -2967,9 +3721,12 @@ impl App {
                 if s.style.italic {
                     f.style = font::Style::Italic;
                 }
-                let mut sp = span::<String, Font>(s.text.clone())
+                if let (true, Some(ef)) = (is_emoji, emoji_font) {
+                    f = ef;
+                }
+                let mut sp = span::<String, Font>(piece)
                     .font(f)
-                    .color(p.text)
+                    .color(color.unwrap_or(p.text))
                     .underline(s.style.underline)
                     .strikethrough(s.style.strike);
                 if s.code {
@@ -2979,7 +3736,7 @@ impl App {
                         .padding([0, 4]);
                 }
                 if s.link {
-                    sp = sp.color(p.link).link(s.text.clone());
+                    sp = sp.color(p.link).link(s.url.clone().unwrap_or_else(|| s.text.clone()));
                 }
                 if s.mention {
                     sp = sp
@@ -2993,6 +3750,7 @@ impl App {
         rich_text(items)
             .on_link_click(Msg::OpenLink)
             .size(size)
+            .line_height(1.375)
             .into()
     }
 
@@ -3085,20 +3843,55 @@ impl App {
             match block {
                 Block::Text(spans) => {
                     if !spans.is_empty() {
-                        body = body.push(self.rich_emoji(&spans, ts(16.0)));
+                        body = body.push(self.rich(&spans, ts(16.0)));
                     }
                 }
-                Block::Quote(spans) => {
+                Block::Blank => {
+                    body = body.push(Space::new().height(Length::Fixed(ts(16.0) * 1.375)));
+                }
+                Block::Heading(level, mut spans) => {
+                    for sp in &mut spans {
+                        sp.style.bold = true;
+                    }
+                    let size = match level {
+                        1 => 28.0,
+                        2 => 22.0,
+                        _ => 18.0,
+                    };
+                    body = body.push(
+                        container(self.rich_colored(&spans, ts(size), Some(p.header)))
+                            .padding(iced::Padding::ZERO.top(6.0).bottom(2.0)),
+                    );
+                }
+                Block::Subtext(spans) => {
+                    body = body.push(self.rich_colored(&spans, ts(12.0), Some(p.muted)));
+                }
+                Block::Bullet(level, spans) => {
                     body = body.push(
                         row![
-                            container(Space::new())
-                                .width(Length::Fixed(4.0))
-                                .height(Length::Fill)
-                                .style(bg(p.selected)),
-                            self.rich_emoji(&spans, ts(16.0)),
+                            Space::new().width(Length::Fixed(8.0 + 18.0 * level as f32)),
+                            text(if level % 2 == 0 { "\u{2022}" } else { "\u{25E6}" })
+                                .size(ts(16.0))
+                                .color(p.text),
+                            self.rich(&spans, ts(16.0)),
                         ]
-                        .spacing(10),
+                        .spacing(8),
                     );
+                }
+                Block::Quote(spans) => {
+                    // The bar is an overlay so it takes the quote's height.
+                    body = body.push(stack![
+                        container(self.rich(&spans, ts(16.0)))
+                            .padding(iced::Padding::ZERO.left(14.0)),
+                        container(Space::new())
+                            .width(Length::Fixed(4.0))
+                            .height(Length::Fill)
+                            .style(move |_| container::Style {
+                                background: Some(Background::Color(Color { a: 0.6, ..p.muted })),
+                                border: border::rounded(2),
+                                ..Default::default()
+                            }),
+                    ]);
                 }
                 Block::Code(code) => {
                     body = body.push(
@@ -3128,10 +3921,14 @@ impl App {
                 match self.media.get(&a.thumb_url()) {
                     Some(handle) => {
                         body = body.push(
-                            image(handle.clone())
-                                .width(Length::Fixed(w))
-                                .height(Length::Fixed(h))
-                                .border_radius(6.0),
+                            iced::widget::mouse_area(
+                                image(handle.clone())
+                                    .width(Length::Fixed(w))
+                                    .height(Length::Fixed(h))
+                                    .border_radius(6.0),
+                            )
+                            .interaction(iced::mouse::Interaction::Pointer)
+                            .on_press(Msg::ViewImage(a.url.clone(), a.filename.clone())),
                         );
                     }
                     None => {
@@ -3535,6 +4332,42 @@ impl App {
                     .text_size(15),
             );
             card = card.push(text(info.desc).size(ts(12.0)).color(p.muted));
+            if info.id == "apple_emoji" && on {
+                let small = move |label: &'static str, msg: Option<Msg>| {
+                    button(text(label).size(ts(13.0)).color(p.text))
+                        .padding([6, 12])
+                        .on_press_maybe(msg)
+                        .style(move |_, st| button::Style {
+                            background: Some(Background::Color(if matches!(st, button::Status::Hovered) {
+                                p.hover
+                            } else {
+                                p.selected
+                            })),
+                            text_color: p.text,
+                            border: border::rounded(6),
+                            ..Default::default()
+                        })
+                };
+                let status = if self.emoji_font_status.is_empty() {
+                    "Needs an Apple emoji font file.".to_string()
+                } else {
+                    self.emoji_font_status.clone()
+                };
+                card = card.push(text(status).size(ts(12.0)).color(p.text));
+                card = card.push(
+                    row![
+                        small("Download font", (!self.emoji_font_busy).then_some(Msg::DownloadEmojiFont)),
+                        small("Open app folder", Some(Msg::OpenAppFolder)),
+                        small("Search again", (!self.emoji_font_busy).then_some(Msg::TogglePlugin("apple_emoji".into(), true))),
+                    ]
+                    .spacing(8),
+                );
+                card = card.push(
+                    text("The font is large and is kept in memory while the app runs. Turn the plugin off and restart to free it.")
+                        .size(ts(11.0))
+                        .color(p.muted),
+                );
+            }
             if let (true, Some(hint)) = (on, info.setting) {
                 let sid = info.id.to_string();
                 let mut input = text_input(hint, self.setting(info.id))
@@ -3609,6 +4442,259 @@ impl App {
                 .style(move |_, s| solid_button(p.red, s)),
         ]
         .spacing(12)
+        .into()
+    }
+}
+
+// ---- member list --------------------------------------------------------------------
+
+impl App {
+    fn members_panel(&self, guild: &str) -> Element<'_, Msg> {
+        let p = self.palette;
+        let info = self.guild_info.get(guild);
+        let mut col = Column::new().padding([12, 8]).spacing(1);
+        match self.member_lists.get(guild).filter(|l| !l.is_empty()) {
+            None => {
+                col = col.push(
+                    container(text("Loading members...").size(ts(13.0)).color(p.muted)).padding(12),
+                );
+            }
+            Some(list) => {
+                for item in list.iter().flatten() {
+                    match item {
+                        ListItem::Group { id, count } => {
+                            let name = match id.as_str() {
+                                "online" => "Online".to_string(),
+                                "offline" => "Offline".to_string(),
+                                rid => info
+                                    .and_then(|i| i.role_name(rid))
+                                    .unwrap_or("Role")
+                                    .to_string(),
+                            };
+                            col = col.push(
+                                container(
+                                    text(format!("{} - {count}", name.to_uppercase()))
+                                        .size(ts(11.0))
+                                        .font(bold())
+                                        .color(p.muted),
+                                )
+                                .padding(iced::Padding {
+                                    top: 14.0,
+                                    right: 8.0,
+                                    bottom: 4.0,
+                                    left: 8.0,
+                                }),
+                            );
+                        }
+                        ListItem::Member(m) => col = col.push(self.member_row(guild, m, info)),
+                    }
+                }
+            }
+        }
+        container(scrollable(col).height(Length::Fill))
+            .width(Length::Fixed(self.right_w))
+            .height(Length::Fill)
+            .style(bg(p.sidebar))
+            .into()
+    }
+
+    fn member_row<'a>(
+        &'a self,
+        guild: &str,
+        m: &'a ListMember,
+        info: Option<&model::GuildInfo>,
+    ) -> Element<'a, Msg> {
+        let p = self.palette;
+        let offline = !m.info.online();
+        let name = m.nick.clone().unwrap_or_else(|| m.user.display().to_string());
+        let role_color = info
+            .and_then(|i| i.name_color(&m.roles))
+            .map(|c| Color::from_rgb8((c >> 16) as u8, (c >> 8) as u8, c as u8));
+        let mut name_color = role_color.unwrap_or(p.text);
+        if offline {
+            name_color = Color { a: 0.45, ..name_color };
+        }
+        let mut line = row![text(name).size(ts(15.0)).color(name_color)]
+            .spacing(6)
+            .align_y(Alignment::Center);
+        if self.on("force_owner_crown") && self.owners.get(guild).is_some_and(|o| *o == m.user.id) {
+            line = line.push(icons::icon(icons::Icon::Crown, 15.0, Color::from_rgb8(0xF0, 0xB1, 0x32)));
+        }
+        if self.on("platform_indicators") {
+            if let Some(icons) = self.platform_icons(&m.user.id) {
+                line = line.push(icons);
+            }
+        }
+        let mut names = Column::new().push(line);
+        if let Some(a) = &m.info.activity {
+            names = names.push(text(a.clone()).size(ts(12.0)).color(p.muted));
+        }
+        let face = self.status_avatar(&m.user, 32.0, &m.info.status, p.sidebar);
+        let face: Element<'a, Msg> = if offline {
+            container(face).style(|_| container::Style::default()).into()
+        } else {
+            face
+        };
+        mouse_area(
+            button(row![face, names].spacing(10).align_y(Alignment::Center))
+                .width(Length::Fill)
+                .padding([5, 8])
+                .on_press(Msg::OpenProfile(m.user.clone()))
+                .style(move |_, st| button::Style {
+                    background: matches!(st, button::Status::Hovered)
+                        .then(|| Background::Color(p.hover)),
+                    text_color: p.text,
+                    border: border::rounded(6),
+                    ..Default::default()
+                }),
+        )
+        .on_right_press(Msg::Context(Menu::User(m.user.clone())))
+        .into()
+    }
+}
+
+// ---- quick switcher -------------------------------------------------------------------
+
+impl App {
+    fn switcher_results(&self, q: &str) -> Vec<(String, String, Target)> {
+        let q = q.trim().to_lowercase();
+        let mut all: Vec<(String, String, Target)> = Vec::new();
+        for c in &self.dms {
+            all.push((c.label(), "Direct Message".into(), Target::Channel(None, c.clone())));
+        }
+        for g in &self.guilds {
+            all.push((g.name.clone(), "Server".into(), Target::Guild(g.id.clone())));
+            for c in self.channels.get(&g.id).into_iter().flatten().filter(|c| c.is_text()) {
+                all.push((format!("# {}", c.label()), g.name.clone(), Target::Channel(Some(g.id.clone()), c.clone())));
+            }
+        }
+        if q.is_empty() {
+            return all.into_iter().take(8).collect();
+        }
+        let mut scored: Vec<(u8, (String, String, Target))> = all
+            .into_iter()
+            .filter_map(|e| {
+                let name = e.0.trim_start_matches("# ").to_lowercase();
+                if name.starts_with(&q) {
+                    Some((0, e))
+                } else if name.contains(&q) {
+                    Some((1, e))
+                } else if e.1.to_lowercase().contains(&q) {
+                    Some((2, e))
+                } else {
+                    None
+                }
+            })
+            .collect();
+        scored.sort_by_key(|(s, _)| *s);
+        scored.into_iter().take(8).map(|(_, e)| e).collect()
+    }
+
+    fn viewer_layer(&self, url: &str, name: &str) -> Element<'_, Msg> {
+        let p = self.palette;
+        let scrim = iced::widget::mouse_area(
+            container(text(""))
+                .width(Length::Fill)
+                .height(Length::Fill)
+                .style(|_| container::Style {
+                    background: Some(Background::Color(Color::from_rgba(0.0, 0.0, 0.0, 0.85))),
+                    ..Default::default()
+                }),
+        )
+        .on_press(Msg::CloseViewer);
+        let pic: Element<'_, Msg> = match self.media.get(url) {
+            Some(h) => iced::widget::mouse_area(
+                image(h.clone()).content_fit(iced::ContentFit::Contain).width(Length::Shrink),
+            )
+            .on_press(Msg::Noop)
+            .into(),
+            None => text("Loading...").color(p.muted).into(),
+        };
+        let bar = row![
+            text(name.to_string()).size(ts(14.0)).color(Color::WHITE),
+            button(text("Open original").size(ts(13.0)).color(p.link))
+                .padding([4, 8])
+                .on_press(Msg::OpenLink(url.to_string()))
+                .style(|_, _| button::Style::default()),
+            button(icons::icon(icons::Icon::Close, 18.0, Color::WHITE))
+                .padding(6)
+                .on_press(Msg::CloseViewer)
+                .style(|_, _| button::Style::default()),
+        ]
+        .spacing(10)
+        .align_y(Alignment::Center);
+        stack![
+            scrim,
+            container(column![container(pic).center(Length::Fill), bar].spacing(10).align_x(Alignment::Center))
+                .padding(30)
+                .center(Length::Fill)
+        ]
+        .into()
+    }
+
+    fn switcher_layer(&self, q: &str) -> Element<'_, Msg> {
+        let p = self.palette;
+        let results = self.switcher_results(q);
+        let first = results.first().map(|r| Msg::SwitcherGo(r.2.clone()));
+        let mut input = text_input("Where would you like to go?", q)
+            .id(iced::widget::Id::new("switcher"))
+            .on_input(Msg::SwitcherInput)
+            .padding(14)
+            .size(ts(18.0))
+            .style(input_style(p));
+        if let Some(m) = first {
+            input = input.on_submit(m);
+        }
+        let mut list = Column::new().spacing(2);
+        for (label, hint, target) in results {
+            list = list.push(
+                button(
+                    row![
+                        text(label).size(ts(15.0)).color(p.header).width(Length::Fill),
+                        text(hint).size(ts(12.0)).color(p.muted),
+                    ]
+                    .align_y(Alignment::Center),
+                )
+                .width(Length::Fill)
+                .padding([8, 12])
+                .on_press(Msg::SwitcherGo(target))
+                .style(move |_, st| button::Style {
+                    background: matches!(st, button::Status::Hovered)
+                        .then(|| Background::Color(p.hover)),
+                    text_color: p.text,
+                    border: border::rounded(6),
+                    ..Default::default()
+                }),
+            );
+        }
+        let card = mouse_area(
+            container(column![input, list].spacing(10).padding(14))
+                .width(Length::Fixed(540.0))
+                .style(move |_| container::Style {
+                    background: Some(Background::Color(p.panel)),
+                    border: Border {
+                        color: p.selected,
+                        width: 1.0,
+                        radius: 10.0.into(),
+                    },
+                    ..Default::default()
+                }),
+        )
+        .on_press(Msg::Noop);
+        let scrim = mouse_area(
+            container(Space::new())
+                .width(Length::Fill)
+                .height(Length::Fill)
+                .style(bg(Color { a: 0.55, ..Color::BLACK })),
+        )
+        .on_press(Msg::Escape);
+        stack![
+            scrim,
+            container(card)
+                .width(Length::Fill)
+                .align_x(iced::alignment::Horizontal::Center)
+                .padding(iced::Padding::ZERO.top(110.0))
+        ]
         .into()
     }
 }
@@ -3696,6 +4782,26 @@ impl App {
                 }
                 v.push(Entry::Item(None, "Block".into(), Msg::BlockUser(u.id.clone()), true));
                 v
+            }
+            Menu::Guild(id) => vec![
+                item(I::Check, "Mark As Read", Msg::MarkGuildRead(id.clone())),
+                item(I::Copy, "Copy Server ID", Msg::CopyText(id.clone())),
+            ],
+            Menu::Channel(c) => {
+                let guild = match &self.section {
+                    Section::Guild(g) => g.clone(),
+                    Section::Home => "@me".into(),
+                };
+                vec![
+                    item(I::Check, "Mark As Read", Msg::MarkRead(c.id.clone())),
+                    Entry::Sep,
+                    item(
+                        I::Link,
+                        "Copy Channel Link",
+                        Msg::CopyText(format!("https://discord.com/channels/{guild}/{}", c.id)),
+                    ),
+                    item(I::Copy, "Copy Channel ID", Msg::CopyText(c.id.clone())),
+                ]
             }
             Menu::Status | Menu::Emoji(..) => vec![],
         }
@@ -4223,21 +5329,6 @@ fn app_tile<'a>(name: &str, size: f32) -> Element<'a, Msg> {
         .into()
 }
 
-/// Unicode emoji used by a message's text and reactions.
-fn message_emoji(m: &Message) -> Vec<String> {
-    let mut v: Vec<String> = emoji::split(&m.content)
-        .into_iter()
-        .filter_map(|g| if let emoji::Seg::Emoji(e) = g { Some(e) } else { None })
-        .collect();
-    v.extend(
-        m.reactions
-            .iter()
-            .filter(|r| r.emoji.id.is_none())
-            .filter_map(|r| r.emoji.name.clone()),
-    );
-    v
-}
-
 fn status_label(status: &str) -> &'static str {
     match status {
         "idle" => "Idle",
@@ -4355,6 +5446,8 @@ fn rail_button<'a>(
     unread: bool,
     badge: u32,
     msg: Msg,
+    tip: String,
+    ctx: Option<Msg>,
 ) -> Element<'a, Msg> {
     let pill_h = if selected {
         36.0
@@ -4413,6 +5506,29 @@ fn rail_button<'a>(
         btn.into()
     };
 
+    let face: Element<'a, Msg> = iced::widget::tooltip(
+        face,
+        container(text(tip).size(ts(14.0)).font(bold()).color(p.header))
+            .padding([6, 10])
+            .style(move |_| container::Style {
+                background: Some(Background::Color(p.rail)),
+                border: Border {
+                    color: p.selected,
+                    width: 1.0,
+                    radius: 6.0.into(),
+                },
+                ..Default::default()
+            }),
+        iced::widget::tooltip::Position::Right,
+    )
+    .delay(std::time::Duration::from_millis(400))
+    .gap(8)
+    .into();
+    let face: Element<'a, Msg> = match ctx {
+        Some(m) => mouse_area(face).on_right_press(m).into(),
+        None => face,
+    };
+
     row![pill, Space::new().width(Length::Fixed(8.0)), face]
         .align_y(Alignment::Center)
         .into()
@@ -4468,7 +5584,20 @@ mod tests {
             parent_id: parent.map(String::from),
             recipients: vec![],
             last_message_id: None,
+            topic: None,
         }
+    }
+
+    #[test]
+    fn stage_limits_and_dedupes() {
+        let mut app = App::new().0;
+        let f = std::env::temp_dir().join("dl_stage_test.txt");
+        std::fs::write(&f, b"x").unwrap();
+        app.stage(f.clone());
+        app.stage(f.clone());
+        app.stage("/nonexistent/file".into());
+        assert_eq!(app.staged.len(), 1);
+        let _ = std::fs::remove_file(f);
     }
 
     #[test]
@@ -4664,5 +5793,20 @@ mod tests {
         assert_eq!(model::Emoji::unicode("👍").url_part(), "%F0%9F%91%8D");
         let custom = model::Emoji { id: Some("12".into()), name: Some("pog".into()) };
         assert_eq!(custom.url_part(), "pog:12");
+    }
+
+    #[test]
+    fn quick_switcher_finds_dms_channels_and_servers() {
+        let (mut app, _) = App::new();
+        app.load_demo("guild");
+        let all = app.switcher_results("");
+        assert!(!all.is_empty() && all.len() <= 8);
+        let hits = app.switcher_results("chat");
+        assert!(hits.iter().any(|(l, _, t)| l == "# chat" && matches!(t, Target::Channel(Some(_), _))));
+        assert!(app.switcher_results("zzzzzz-nothing").is_empty());
+        // prefix matches come before substring matches
+        let hits = app.switcher_results("c");
+        let first = hits[0].0.trim_start_matches("# ").to_lowercase();
+        assert!(first.starts_with('c'));
     }
 }

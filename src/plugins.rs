@@ -37,7 +37,7 @@ pub const PLUGINS: &[PluginInfo] = &[
     PluginInfo {
         id: "apple_emoji",
         name: "AppleEmoji",
-        desc: "Shows iPhone-style emoji pictures in messages, reactions and pickers. Downloads the images when first seen and caches them.",
+        desc: "Draws emoji with an Apple emoji font so they look like iPhone emoji everywhere. Needs the font file (see below).",
         setting: None,
     },
     PluginInfo {

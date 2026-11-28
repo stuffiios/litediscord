@@ -1,0 +1,546 @@
+//! Discord voice connection: voice gateway (v8) handshake, UDP IP discovery,
+//! RTP + AEAD encryption, Opus encode/decode, speaking state.
+//!
+//! NOTE: Discord now requires DAVE end-to-end encryption on top of this. Without
+//! it the voice server closes the connection with code 4017; that is reported to
+//! the user clearly instead of failing silently.
+
+use crate::audio::{self, FRAME, SharedMixer, Vad};
+use anyhow::{Context, Result, anyhow, bail};
+use chacha20poly1305::aead::{Aead, Payload};
+use chacha20poly1305::{KeyInit, XChaCha20Poly1305};
+use futures::channel::mpsc::UnboundedSender;
+use futures_util::{SinkExt, StreamExt};
+use serde_json::{Value, json};
+use std::collections::HashMap;
+use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::time::Duration;
+use tokio::net::UdpSocket;
+use tokio::sync::mpsc::UnboundedReceiver;
+use tokio_tungstenite::tungstenite::Message as Ws;
+
+pub const MODE: &str = "aead_xchacha20_poly1305_rtpsize";
+
+#[derive(Debug, Clone)]
+pub struct VoiceParams {
+    /// Full websocket URL, e.g. `wss://host:443/?v=8`.
+    pub url: String,
+    pub token: String,
+    /// Guild id (or the channel id for DM calls).
+    pub server_id: String,
+    pub user_id: String,
+    pub session_id: String,
+}
+
+pub fn voice_url(endpoint: &str) -> String {
+    let host = endpoint.trim_end_matches('/');
+    format!("wss://{host}/?v=8")
+}
+
+#[derive(Debug, Clone)]
+pub enum VoiceEvent {
+    Status(String),
+    Ready,
+    Speaking { user_id: String, speaking: bool },
+    Failed(String),
+}
+
+#[derive(Clone)]
+pub struct VoiceControl {
+    pub muted: Arc<AtomicBool>,
+    pub deafened: Arc<AtomicBool>,
+}
+
+impl VoiceControl {
+    pub fn new() -> Self {
+        Self { muted: Arc::new(AtomicBool::new(false)), deafened: Arc::new(AtomicBool::new(false)) }
+    }
+}
+
+// ---- RTP + encryption ------------------------------------------------------------
+
+fn nonce24(counter: u32) -> [u8; 24] {
+    let mut n = [0u8; 24];
+    n[..4].copy_from_slice(&counter.to_be_bytes());
+    n
+}
+
+/// Builds a full RTP packet: 12-byte header | ciphertext+tag | 4-byte nonce counter.
+pub fn encrypt_packet(key: &[u8; 32], header: [u8; 12], counter: u32, opus: &[u8]) -> Result<Vec<u8>> {
+    let cipher = XChaCha20Poly1305::new(key.into());
+    let nonce = nonce24(counter);
+    let ct = cipher
+        .encrypt((&nonce).into(), Payload { msg: opus, aad: &header })
+        .map_err(|_| anyhow!("encrypt failed"))?;
+    let mut pkt = Vec::with_capacity(12 + ct.len() + 4);
+    pkt.extend_from_slice(&header);
+    pkt.extend_from_slice(&ct);
+    pkt.extend_from_slice(&counter.to_be_bytes());
+    Ok(pkt)
+}
+
+/// Returns (ssrc, opus payload).
+pub fn decrypt_packet(key: &[u8; 32], pkt: &[u8]) -> Option<(u32, Vec<u8>)> {
+    if pkt.len() < 12 + 16 + 4 || pkt[0] >> 6 != 2 {
+        return None;
+    }
+    let ssrc = u32::from_be_bytes(pkt[8..12].try_into().ok()?);
+    let csrc = (pkt[0] & 0x0F) as usize;
+    let ext = pkt[0] & 0x10 != 0;
+    // In the *_rtpsize modes the extension header (4 bytes) stays in the AAD.
+    let aad_len = 12 + csrc * 4 + if ext { 4 } else { 0 };
+    if pkt.len() < aad_len + 16 + 4 {
+        return None;
+    }
+    let counter = u32::from_be_bytes(pkt[pkt.len() - 4..].try_into().ok()?);
+    let cipher = XChaCha20Poly1305::new(key.into());
+    let nonce = nonce24(counter);
+    let mut plain = cipher
+        .decrypt((&nonce).into(), Payload { msg: &pkt[aad_len..pkt.len() - 4], aad: &pkt[..aad_len] })
+        .ok()?;
+    if ext && pkt.len() >= 12 + csrc * 4 + 4 {
+        let o = 12 + csrc * 4 + 2;
+        let words = u16::from_be_bytes([pkt[o], pkt[o + 1]]) as usize;
+        let skip = (words * 4).min(plain.len());
+        plain.drain(..skip);
+    }
+    Some((ssrc, plain))
+}
+
+fn rtp_header(seq: u16, ts: u32, ssrc: u32) -> [u8; 12] {
+    let mut h = [0u8; 12];
+    h[0] = 0x80;
+    h[1] = 0x78;
+    h[2..4].copy_from_slice(&seq.to_be_bytes());
+    h[4..8].copy_from_slice(&ts.to_be_bytes());
+    h[8..12].copy_from_slice(&ssrc.to_be_bytes());
+    h
+}
+
+fn discovery_packet(ssrc: u32) -> [u8; 74] {
+    let mut p = [0u8; 74];
+    p[0..2].copy_from_slice(&1u16.to_be_bytes());
+    p[2..4].copy_from_slice(&70u16.to_be_bytes());
+    p[4..8].copy_from_slice(&ssrc.to_be_bytes());
+    p
+}
+
+fn parse_discovery(p: &[u8]) -> Option<(String, u16)> {
+    if p.len() < 74 {
+        return None;
+    }
+    let ip_bytes = &p[8..72];
+    let end = ip_bytes.iter().position(|&b| b == 0).unwrap_or(ip_bytes.len());
+    let ip = std::str::from_utf8(&ip_bytes[..end]).ok()?.to_string();
+    let port = u16::from_be_bytes([p[72], p[73]]);
+    Some((ip, port))
+}
+
+pub fn close_reason(code: u16) -> String {
+    match code {
+        4017 => "Discord requires end-to-end encryption (DAVE) for this call, which this build doesn't support yet".into(),
+        4004 => "Voice authentication failed".into(),
+        4006 => "Voice session is no longer valid".into(),
+        4009 => "Voice session timed out".into(),
+        4011 => "Voice server not found".into(),
+        4012 => "Unknown voice protocol".into(),
+        4014 => "Disconnected from the voice channel".into(),
+        4015 => "Voice server crashed".into(),
+        4016 => "Unknown encryption mode".into(),
+        c => format!("Voice connection closed (code {c})"),
+    }
+}
+
+// ---- the connection ----------------------------------------------------------------
+
+/// Runs until the connection ends. Errors are returned (and reported by the caller).
+pub async fn run(
+    p: VoiceParams,
+    ev: UnboundedSender<VoiceEvent>,
+    mixer: SharedMixer,
+    mut mic: UnboundedReceiver<Vec<i16>>,
+    ctl: VoiceControl,
+) -> Result<()> {
+    let say = |s: &str| {
+        let _ = ev.unbounded_send(VoiceEvent::Status(s.to_string()));
+    };
+    say("Connecting to voice server...");
+    let (ws, _) = tokio_tungstenite::connect_async(p.url.as_str()).await.context("voice server unreachable")?;
+    let (mut write, mut read) = ws.split();
+
+    let mut last_seq: i64 = -1;
+    let mut heartbeat: Option<tokio::time::Interval> = None;
+    let identify = json!({ "op": 0, "d": {
+        "server_id": p.server_id, "user_id": p.user_id, "session_id": p.session_id,
+        "token": p.token, "max_dave_protocol_version": 0,
+    }});
+    write.send(Ws::text(identify.to_string())).await?;
+
+    let mut ssrc: u32 = 0;
+    let mut udp: Option<Arc<UdpSocket>> = None;
+    let mut key: Option<[u8; 32]> = None;
+    let mut dest = String::new();
+
+    let mut encoder = opus::Encoder::new(48_000, opus::Channels::Mono, opus::Application::Voip)
+        .map_err(|e| anyhow!("opus encoder: {e}"))?;
+    let _ = encoder.set_bitrate(opus::Bitrate::Bits(64_000));
+    let mut decoders: HashMap<u32, opus::Decoder> = HashMap::new();
+    let mut ssrc_users: HashMap<u32, String> = HashMap::new();
+    let mut vad = Vad::new(350.0);
+    let mut speaking = false;
+    let (mut seq, mut ts, mut counter) = (0u16, 0u32, 0u32);
+    let mut buf = vec![0u8; 2048];
+    let mut out = vec![0u8; 1500];
+
+    loop {
+        tokio::select! {
+            _ = async {
+                match heartbeat.as_mut() { Some(h) => { h.tick().await; } None => std::future::pending::<()>().await }
+            } => {
+                let t = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map(|d| d.as_millis() as u64).unwrap_or(0);
+                write.send(Ws::text(json!({ "op": 3, "d": { "t": t, "seq_ack": last_seq } }).to_string())).await?;
+            }
+            frame = read.next() => {
+                let frame = frame.ok_or_else(|| anyhow!("voice connection closed"))??;
+                let text = match frame {
+                    Ws::Text(t) => t,
+                    Ws::Close(c) => {
+                        let code = c.map(|c| u16::from(c.code)).unwrap_or(0);
+                        bail!("{}", close_reason(code));
+                    }
+                    _ => continue,
+                };
+                let v: Value = serde_json::from_str(text.as_str())?;
+                if let Some(s) = v["seq"].as_i64() { last_seq = s; }
+                let d = &v["d"];
+                match v["op"].as_u64() {
+                    Some(8) => {
+                        let ms = d["heartbeat_interval"].as_f64().unwrap_or(13_750.0);
+                        let every = Duration::from_millis(ms as u64);
+                        heartbeat = Some(tokio::time::interval_at(tokio::time::Instant::now() + every, every));
+                    }
+                    Some(2) => {
+                        ssrc = d["ssrc"].as_u64().unwrap_or(0) as u32;
+                        let ip = d["ip"].as_str().ok_or_else(|| anyhow!("voice Ready without ip"))?;
+                        let port = d["port"].as_u64().unwrap_or(0);
+                        let modes: Vec<&str> = d["modes"].as_array().into_iter().flatten().filter_map(|m| m.as_str()).collect();
+                        if !modes.contains(&MODE) {
+                            bail!("voice server offers no supported encryption mode");
+                        }
+                        say("Finding your address...");
+                        dest = format!("{ip}:{port}");
+                        let sock = UdpSocket::bind("0.0.0.0:0").await?;
+                        sock.connect(&dest).await?;
+                        sock.send(&discovery_packet(ssrc)).await?;
+                        let mut reply = [0u8; 128];
+                        let n = tokio::time::timeout(Duration::from_secs(5), sock.recv(&mut reply))
+                            .await
+                            .map_err(|_| anyhow!("voice UDP timed out (blocked by firewall?)"))??;
+                        let (my_ip, my_port) = parse_discovery(&reply[..n]).ok_or_else(|| anyhow!("bad IP discovery reply"))?;
+                        udp = Some(Arc::new(sock));
+                        let select = json!({ "op": 1, "d": { "protocol": "udp", "data": {
+                            "address": my_ip, "port": my_port, "mode": MODE }}});
+                        write.send(Ws::text(select.to_string())).await?;
+                    }
+                    Some(4) => {
+                        let bytes: Vec<u8> = d["secret_key"].as_array().into_iter().flatten().filter_map(|b| b.as_u64()).map(|b| b as u8).collect();
+                        let k: [u8; 32] = bytes.try_into().map_err(|_| anyhow!("bad voice key"))?;
+                        key = Some(k);
+                        say("Voice connected");
+                        let _ = ev.unbounded_send(VoiceEvent::Ready);
+                    }
+                    Some(5) => {
+                        if let (Some(u), Some(s)) = (d["user_id"].as_str(), d["ssrc"].as_u64()) {
+                            ssrc_users.insert(s as u32, u.to_string());
+                            let on = d["speaking"].as_u64().unwrap_or(0) != 0;
+                            let _ = ev.unbounded_send(VoiceEvent::Speaking { user_id: u.to_string(), speaking: on });
+                        }
+                    }
+                    _ => {}
+                }
+            }
+            // incoming audio
+            n = async {
+                match &udp { Some(s) => s.recv(&mut buf).await, None => std::future::pending().await }
+            } => {
+                let n = n?;
+                if let (Some(k), true) = (key.as_ref(), !ctl.deafened.load(Ordering::Relaxed)) {
+                    if let Some((s, opus_data)) = decrypt_packet(k, &buf[..n]) {
+                        if s != ssrc && !opus_data.is_empty() {
+                            let dec = match decoders.entry(s) {
+                                std::collections::hash_map::Entry::Occupied(o) => o.into_mut(),
+                                std::collections::hash_map::Entry::Vacant(v) => match opus::Decoder::new(48_000, opus::Channels::Stereo) {
+                                    Ok(d) => v.insert(d),
+                                    Err(_) => continue,
+                                },
+                            };
+                            let mut pcm = vec![0i16; 5760 * 2];
+                            if let Ok(samples) = dec.decode(&opus_data, &mut pcm, false) {
+                                let mono: Vec<i16> = pcm[..samples * 2]
+                                    .chunks(2)
+                                    .map(|c| ((c[0] as i32 + c[1] as i32) / 2) as i16)
+                                    .collect();
+                                if let Ok(mut m) = mixer.lock() { m.push(s, &mono); }
+                            }
+                        }
+                    }
+                }
+            }
+            // microphone
+            frame = mic.recv() => {
+                let Some(frame) = frame else { continue };
+                let (Some(k), Some(sock)) = (key.as_ref(), udp.as_ref()) else { continue };
+                let silent = ctl.muted.load(Ordering::Relaxed) || ctl.deafened.load(Ordering::Relaxed);
+                let active = !silent && frame.len() == FRAME && vad.update(&frame);
+                if active != speaking {
+                    speaking = active;
+                    let msg = json!({ "op": 5, "d": { "speaking": if active { 1 } else { 0 }, "delay": 0, "ssrc": ssrc }});
+                    write.send(Ws::text(msg.to_string())).await?;
+                }
+                if !active { continue; }
+                let n = encoder.encode(&frame, &mut out).map_err(|e| anyhow!("opus encode: {e}"))?;
+                let pkt = encrypt_packet(k, rtp_header(seq, ts, ssrc), counter, &out[..n])?;
+                seq = seq.wrapping_add(1);
+                ts = ts.wrapping_add(FRAME as u32);
+                counter = counter.wrapping_add(1);
+                let _ = sock.send(&pkt).await;
+            }
+        }
+        let _ = &dest;
+    }
+}
+
+/// Handle to a running voice session; dropping it stops audio and the connection.
+pub struct VoiceHandle {
+    abort: tokio::task::AbortHandle,
+    _devices: std::sync::mpsc::Sender<()>,
+    pub control: VoiceControl,
+}
+
+impl Drop for VoiceHandle {
+    fn drop(&mut self) {
+        self.abort.abort();
+    }
+}
+
+/// Starts audio devices and the connection. Events arrive on the returned stream.
+pub fn start(p: VoiceParams) -> (VoiceHandle, futures::channel::mpsc::UnboundedReceiver<VoiceEvent>) {
+    let (ev_tx, ev_rx) = futures::channel::mpsc::unbounded();
+    let (mic_tx, mic_rx) = tokio::sync::mpsc::unbounded_channel::<Vec<i16>>();
+    let mixer: SharedMixer = Default::default();
+    let control = VoiceControl::new();
+
+    // cpal streams are not Send, so they live on their own thread until the handle drops.
+    let (stop_tx, stop_rx) = std::sync::mpsc::channel::<()>();
+    {
+        let mixer = mixer.clone();
+        let deaf = control.deafened.clone();
+        let ev = ev_tx.clone();
+        std::thread::spawn(move || {
+            match audio::start(mixer, deaf) {
+                Ok((devices, mut rx)) => {
+                    let rt = tokio::runtime::Builder::new_current_thread().build();
+                    // Forward mic frames until the stop sender is dropped.
+                    if let Ok(rt) = rt {
+                        rt.block_on(async {
+                            loop {
+                                tokio::select! {
+                                    f = rx.recv() => match f {
+                                        Some(f) => { let _ = mic_tx.send(f); }
+                                        None => { let _ = stop_rx.recv(); break; }
+                                    },
+                                    _ = tokio::time::sleep(Duration::from_millis(100)) => {
+                                        if matches!(stop_rx.try_recv(), Err(std::sync::mpsc::TryRecvError::Disconnected)) { break; }
+                                    }
+                                }
+                            }
+                        });
+                    }
+                    drop(devices);
+                }
+                Err(e) => {
+                    let _ = ev.unbounded_send(VoiceEvent::Status(format!("Audio device problem: {e}")));
+                    // Keep going without audio so the user still sees the connection result.
+                    let _ = stop_rx.recv();
+                }
+            }
+        });
+    }
+
+    let ctl = control.clone();
+    let task = tokio::spawn({
+        let ev = ev_tx.clone();
+        async move {
+            if let Err(e) = run(p, ev.clone(), mixer, mic_rx, ctl).await {
+                let _ = ev.unbounded_send(VoiceEvent::Failed(e.to_string()));
+            }
+        }
+    });
+    (VoiceHandle { abort: task.abort_handle(), _devices: stop_tx, control }, ev_rx)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use futures::StreamExt as _;
+    use tokio::net::TcpListener;
+
+    #[test]
+    fn packet_roundtrip_and_tamper() {
+        let key = [7u8; 32];
+        let pkt = encrypt_packet(&key, rtp_header(5, 960, 42), 9, b"hello opus").unwrap();
+        let (ssrc, data) = decrypt_packet(&key, &pkt).unwrap();
+        assert_eq!((ssrc, data.as_slice()), (42, &b"hello opus"[..]));
+        let mut bad = pkt.clone();
+        bad[14] ^= 1;
+        assert!(decrypt_packet(&key, &bad).is_none());
+        assert!(decrypt_packet(&[8u8; 32], &pkt).is_none());
+    }
+
+    #[test]
+    fn extension_header_is_authenticated_and_skipped() {
+        let key = [3u8; 32];
+        // header with extension bit, 1 word of extension.
+        let mut h = [0u8; 12];
+        h[0] = 0x90;
+        h[1] = 0x78;
+        h[8..12].copy_from_slice(&7u32.to_be_bytes());
+        let ext_hdr = [0xBE, 0xDE, 0x00, 0x01];
+        let mut aad = h.to_vec();
+        aad.extend_from_slice(&ext_hdr);
+        let mut plain = vec![1u8, 2, 3, 4]; // extension body
+        plain.extend_from_slice(b"payload");
+        let cipher = XChaCha20Poly1305::new((&key).into());
+        let ct = cipher.encrypt((&nonce24(1)).into(), Payload { msg: &plain, aad: &aad }).unwrap();
+        let mut pkt = aad.clone();
+        pkt.extend_from_slice(&ct);
+        pkt.extend_from_slice(&1u32.to_be_bytes());
+        let (ssrc, data) = decrypt_packet(&key, &pkt).unwrap();
+        assert_eq!(ssrc, 7);
+        assert_eq!(data, b"payload");
+    }
+
+    #[test]
+    fn discovery_roundtrip() {
+        let mut reply = [0u8; 74];
+        reply[8..8 + 7].copy_from_slice(b"1.2.3.4");
+        reply[72..74].copy_from_slice(&5555u16.to_be_bytes());
+        assert_eq!(parse_discovery(&reply), Some(("1.2.3.4".into(), 5555)));
+        let d = discovery_packet(0xAABBCCDD);
+        assert_eq!(&d[..8], &[0, 1, 0, 70, 0xAA, 0xBB, 0xCC, 0xDD]);
+    }
+
+    #[test]
+    fn close_4017_mentions_dave() {
+        assert!(close_reason(4017).contains("DAVE"));
+    }
+
+    /// Full handshake + audio both directions against a fake voice server.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn talks_to_a_fake_voice_server() {
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let ws_port = listener.local_addr().unwrap().port();
+        let udp = UdpSocket::bind("127.0.0.1:0").await.unwrap();
+        let udp_port = udp.local_addr().unwrap().port();
+        let key = [9u8; 32];
+
+        // Sine wave opus frame the server sends to the client.
+        let sine: Vec<i16> = (0..FRAME * 2)
+            .map(|i| ((i / 2) as f32 * 440.0 * std::f32::consts::TAU / 48_000.0).sin().mul_add(12000.0, 0.0) as i16)
+            .collect();
+        let sine_mono: Vec<i16> = sine.chunks(2).map(|c| c[0]).collect();
+
+        let server = tokio::spawn(async move {
+            let (tcp, _) = listener.accept().await.unwrap();
+            let mut ws = tokio_tungstenite::accept_async(tcp).await.unwrap();
+            ws.send(Ws::text(json!({"op":8,"d":{"heartbeat_interval":5000.0}}).to_string())).await.unwrap();
+            let ident: Value = serde_json::from_str(ws.next().await.unwrap().unwrap().into_text().unwrap().as_str()).unwrap();
+            assert_eq!(ident["op"], 0);
+            assert_eq!(ident["d"]["server_id"], "guild1");
+            assert_eq!(ident["d"]["session_id"], "sess");
+            ws.send(Ws::text(json!({"op":2,"d":{"ssrc":1234,"ip":"127.0.0.1","port":udp_port,"modes":[MODE]}}).to_string())).await.unwrap();
+
+            let mut b = [0u8; 2048];
+            let (n, client) = udp.recv_from(&mut b).await.unwrap();
+            assert_eq!(n, 74);
+            assert_eq!(u32::from_be_bytes(b[4..8].try_into().unwrap()), 1234);
+            let mut reply = [0u8; 74];
+            reply[..4].copy_from_slice(&[0, 2, 0, 70]);
+            reply[8..15].copy_from_slice(b"1.2.3.4");
+            reply[72..74].copy_from_slice(&5555u16.to_be_bytes());
+            udp.send_to(&reply, client).await.unwrap();
+
+            let sel: Value = serde_json::from_str(ws.next().await.unwrap().unwrap().into_text().unwrap().as_str()).unwrap();
+            assert_eq!(sel["op"], 1);
+            assert_eq!(sel["d"]["data"]["address"], "1.2.3.4");
+            assert_eq!(sel["d"]["data"]["port"], 5555);
+            assert_eq!(sel["d"]["data"]["mode"], MODE);
+            ws.send(Ws::text(json!({"op":4,"d":{"mode":MODE,"secret_key":key.to_vec()}}).to_string())).await.unwrap();
+
+            // Server -> client: a speaking announcement and an audio packet from ssrc 777.
+            ws.send(Ws::text(json!({"op":5,"d":{"user_id":"u9","ssrc":777,"speaking":1}}).to_string())).await.unwrap();
+            let mut enc = opus::Encoder::new(48_000, opus::Channels::Stereo, opus::Application::Voip).unwrap();
+            let mut o = vec![0u8; 1500];
+            let nbytes = enc.encode(&sine, &mut o).unwrap();
+            let pkt = encrypt_packet(&key, rtp_header(1, 0, 777), 1, &o[..nbytes]).unwrap();
+            for _ in 0..3 {
+                udp.send_to(&pkt, client).await.unwrap();
+            }
+
+            // Client -> server: wait for an encrypted mic packet and decode it.
+            let mut dec = opus::Decoder::new(48_000, opus::Channels::Mono).unwrap();
+            loop {
+                let (n, _) = udp.recv_from(&mut b).await.unwrap();
+                if n == 74 { continue; }
+                let (ssrc, data) = decrypt_packet(&key, &b[..n]).expect("client packet decrypts");
+                assert_eq!(ssrc, 1234);
+                let mut pcm = vec![0i16; FRAME];
+                let samples = dec.decode(&data, &mut pcm, false).unwrap();
+                assert_eq!(samples, FRAME);
+                return audio::rms(&pcm);
+            }
+        });
+
+        let mixer: SharedMixer = Default::default();
+        let (ev_tx, mut ev_rx) = futures::channel::mpsc::unbounded();
+        let (mic_tx, mic_rx) = tokio::sync::mpsc::unbounded_channel();
+        let ctl = VoiceControl::new();
+        let params = VoiceParams {
+            url: format!("ws://127.0.0.1:{ws_port}/?v=8"),
+            token: "t".into(),
+            server_id: "guild1".into(),
+            user_id: "me".into(),
+            session_id: "sess".into(),
+        };
+        let m2 = mixer.clone();
+        let client = tokio::spawn(run(params, ev_tx, m2, mic_rx, ctl));
+
+        // Feed loud mic frames until the server has seen one.
+        let feeder = tokio::spawn(async move {
+            for _ in 0..200 {
+                let _ = mic_tx.send(sine_mono[..FRAME].to_vec());
+                tokio::time::sleep(Duration::from_millis(5)).await;
+            }
+        });
+
+        let rms_seen = tokio::time::timeout(Duration::from_secs(10), server).await.expect("server finished").unwrap();
+        assert!(rms_seen > 2000.0, "server heard rms {rms_seen}");
+
+        let mut saw_ready = false;
+        let mut saw_speaking = false;
+        while let Ok(Some(e)) = tokio::time::timeout(Duration::from_millis(300), ev_rx.next()).await {
+            match e {
+                VoiceEvent::Ready => saw_ready = true,
+                VoiceEvent::Speaking { user_id, speaking } if user_id == "u9" && speaking => saw_speaking = true,
+                _ => {}
+            }
+        }
+        assert!(saw_ready && saw_speaking);
+        let pulled = mixer.lock().unwrap().pull(FRAME, 1.0);
+        let energy: f32 = pulled.iter().map(|s| s * s).sum();
+        assert!(energy > 1.0, "mixer got the remote audio");
+        client.abort();
+        feeder.abort();
+    }
+}
