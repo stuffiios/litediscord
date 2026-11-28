@@ -135,3 +135,10 @@ Voice needs Discord's voice gateway, UDP audio, Opus, and Discord's end-to-end e
 - Separate waiting for a participant from stalled voice transport and stalled DAVE negotiation. Wait for keys before sending microphone audio.
 - Add Join voice in the DM and group DM header using the existing voice connection flow. Open in Discord opens the conversation to ring a recipient from Discord.
 - Windows compilation and a two-client Discord call still need verification.
+
+
+## DM call roster and message controls
+
+- Populate DM call participants from voice gateway joins and departures, with the conversation's avatars and names when available.
+- Give the message action bar full-size click targets on short and long messages. Keep row height stable when hovering.
+- Windows build and live checks pending.

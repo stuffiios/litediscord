@@ -44,6 +44,7 @@ pub enum VoiceEvent {
     Status(String),
     SettingUp(&'static str),
     Ready,
+    Participants(Vec<String>),
     Speaking { user_id: String, speaking: bool },
     Failed(String),
 }
@@ -345,10 +346,14 @@ pub async fn run(
                             let _ = ev.unbounded_send(VoiceEvent::Speaking { user_id: u.to_string(), speaking: on });
                         }
                     }
-                    Some(11) => encryption.add_participants(d),
+                    Some(11) => {
+                        encryption.add_participants(d);
+                        let _ = ev.unbounded_send(VoiceEvent::Participants(encryption.participant_ids()));
+                    }
                     Some(13) => {
                         if let Some(user) = dave::user_id(&d["user_id"]) {
                             encryption.remove_participant(user);
+                            let _ = ev.unbounded_send(VoiceEvent::Participants(encryption.participant_ids()));
                             ssrc_users.retain(|ssrc, id| {
                                 if id.parse::<u64>().ok() == Some(user) {
                                     decoders.remove(ssrc);

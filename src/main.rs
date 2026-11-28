@@ -64,6 +64,8 @@ const CHAT_TEXT_SIZE: f32 = 15.0;
 const CHAT_LINE_HEIGHT: f32 = 1.35;
 const MESSAGE_AVATAR_SIZE: f32 = 36.0;
 const MESSAGE_GAP: f32 = 12.0;
+const MESSAGE_ACTION_SIZE: f32 = 30.0;
+const MESSAGE_ACTION_INSET: f32 = 2.0;
 const MIN_CHAT_WIDTH: f32 = 460.0;
 
 fn load_f(a: &AtomicU32) -> f32 {
@@ -340,7 +342,7 @@ enum Msg {
     Context(Menu),
     ClosePopup,
     SetStatus(String),
-    HoverMsg(Option<String>),
+    HoverMsg(String, bool),
     HoverDm(Option<String>),
     React(String, String, model::Emoji, bool),
     ActionDone(Result<(), String>),
@@ -432,6 +434,7 @@ struct App {
     voice: Option<VoiceSession>,
     voice_conn: Option<voice::VoiceHandle>,
     voice_attempt: u64,
+    call_roster: Option<HashSet<String>>,
     voice_server: Option<(String, String, String)>,
     voice_session_id: Option<String>,
     voice_status: String,
@@ -594,6 +597,7 @@ impl App {
             voice: None,
             voice_conn: None,
             voice_attempt: 0,
+            call_roster: None,
             voice_server: None,
             voice_session_id: None,
             voice_status: String::new(),
@@ -1158,6 +1162,7 @@ impl App {
         self.voice_server = None;
         self.voice_session_id = None;
         self.voice_ready = false;
+        self.call_roster = None;
         self.speaking.clear();
     }
 
@@ -1861,6 +1866,9 @@ impl App {
                     self.voice_status = status.into();
                 }
                 voice::VoiceEvent::Ready => self.voice_ready = true,
+                voice::VoiceEvent::Participants(ids) => {
+                    self.call_roster = Some(ids.into_iter().collect());
+                }
                 voice::VoiceEvent::Speaking { user_id, speaking } => {
                     if speaking {
                         self.speaking.insert(user_id);
@@ -2013,6 +2021,8 @@ impl App {
                         if self.voice_server.as_ref() != Some(&server) {
                             self.voice_conn = None;
                             self.voice_ready = false;
+                            self.call_roster = None;
+                            self.speaking.clear();
                             self.voice_server = Some(server);
                             return self.maybe_start_voice();
                         }
@@ -2262,7 +2272,12 @@ impl App {
                     let _ = gw.try_send(GatewayCommand::SetStatus(st));
                 }
             }
-            Msg::HoverMsg(id) => self.hover_msg = id,
+            Msg::HoverMsg(id, true) => self.hover_msg = Some(id),
+            Msg::HoverMsg(id, false) => {
+                if self.hover_msg.as_deref() == Some(id.as_str()) {
+                    self.hover_msg = None;
+                }
+            }
             Msg::HoverDm(id) => self.hover_dm = id,
             Msg::React(ch, id, emoji, add) => {
                 self.popup = None;
@@ -4005,25 +4020,49 @@ impl App {
 
     fn dm_call_panel(&self, channel: &Channel) -> Element<'_, Msg> {
         let p = self.palette;
-        let participant_in_call = |user: &User| {
-            self.voice_users.get(&user.id).is_some_and(|state| {
-                state.channel_id.as_deref() == Some(channel.id.as_str())
-            })
+        let participant_in_call = |id: &str| {
+            if let Some(roster) = &self.call_roster {
+                roster.contains(id)
+            } else {
+                self.voice_users.get(id).is_some_and(|state| {
+                    state.channel_id.as_deref() == Some(channel.id.as_str())
+                })
+            }
         };
-        let mut participants = iced::widget::Row::new().spacing(12);
-        for user in self.me.iter().chain(channel.recipients.iter().filter(|user| participant_in_call(user))).take(5) {
-            let speaking = self.speaking.contains(&user.id);
-            let frame = container(self.avatar(user, 42.0))
+        let mut participants = iced::widget::Row::new().spacing(14);
+        let local = self.me.iter().map(|user| (user.id.as_str(), Some(user)));
+        let recipients = channel.recipients.iter()
+            .filter(|user| !self.is_me(&user.id) && participant_in_call(&user.id))
+            .map(|user| (user.id.as_str(), Some(user)));
+        let mut unknown: Vec<_> = self.call_roster.iter().flatten().map(String::as_str)
+            .filter(|id| !self.is_me(id) && !channel.recipients.iter().any(|user| user.id == *id))
+            .collect();
+        unknown.sort_unstable();
+        for (id, user) in local.chain(recipients).chain(unknown.into_iter().map(|id| (id, None))).take(6) {
+            let speaking = self.speaking.contains(id);
+            let name = user.map(User::display)
+                .or_else(|| self.voice_users.get(id).map(|state| state.name.as_str()).filter(|name| !name.is_empty()))
+                .unwrap_or("Participant");
+            let avatar = match user {
+                Some(user) => self.avatar(user, 48.0),
+                None => letter_avatar(id, &initials(name), 48.0),
+            };
+            let frame = container(avatar)
                 .padding(2)
                 .style(move |_| container::Style {
                     border: Border {
                         color: if speaking { p.green } else { p.selected },
                         width: 2.0,
-                        radius: 25.0.into(),
+                        radius: 28.0.into(),
                     },
                     ..Default::default()
                 });
-            participants = participants.push(frame);
+            let label = container(text(name.to_owned()).size(ts(12.0)).color(p.text)
+                .wrapping(iced::widget::text::Wrapping::None))
+                .width(Length::Fixed(64.0))
+                .align_x(Alignment::Center)
+                .clip(true);
+            participants = participants.push(column![frame, label].spacing(3).align_x(Alignment::Center));
         }
         let status = if self.voice_ready {
             "Voice connected"
@@ -4522,9 +4561,15 @@ impl App {
                 },
                 ..Default::default()
             });
+        // The stack constrains overlays to the height of its base layer.
+        // Reserve the same room before hover so single-line messages don't jump.
+        let base = row![
+            inner,
+            Space::new().height(Length::Fixed(MESSAGE_ACTION_SIZE + 2.0 * MESSAGE_ACTION_INSET)),
+        ];
         let shown: Element<'a, Msg> = if hovered {
             stack![
-                inner,
+                base,
                 container(self.hover_bar(m))
                     .width(Length::Fill)
                     .align_x(iced::alignment::Horizontal::Right)
@@ -4532,11 +4577,11 @@ impl App {
             ]
             .into()
         } else {
-            inner.into()
+            base.into()
         };
         mouse_area(shown)
-            .on_enter(Msg::HoverMsg(Some(m.id.clone())))
-            .on_exit(Msg::HoverMsg(None))
+            .on_enter(Msg::HoverMsg(m.id.clone(), true))
+            .on_exit(Msg::HoverMsg(m.id.clone(), false))
             .on_right_press(Msg::Context(Menu::Message(m.channel_id.clone(), m.id.clone())))
             .into()
     }
@@ -5536,7 +5581,9 @@ impl App {
         };
         let ic = |icon: I, color: Color, msg: Msg| {
             button(icons::icon(icon, 18.0, color))
-                .padding(6)
+                .width(Length::Fixed(MESSAGE_ACTION_SIZE))
+                .height(Length::Fixed(MESSAGE_ACTION_SIZE))
+                .padding(5)
                 .on_press(msg)
                 .style(move |_, st| flat(st))
         };
@@ -5544,7 +5591,9 @@ impl App {
         for e in QUICK_EMOJI.iter().take(3) {
             r = r.push(
                 button(self.emoji_el(e, ts(20.0)))
-                    .padding([4, 6])
+                    .width(Length::Fixed(MESSAGE_ACTION_SIZE))
+                    .height(Length::Fixed(MESSAGE_ACTION_SIZE))
+                    .padding(4)
                     .on_press(Msg::React(ch.clone(), id.clone(), model::Emoji::unicode(e), true))
                     .style(move |_, st| flat(st)),
             );
@@ -5557,7 +5606,7 @@ impl App {
         }
         r = r.push(ic(I::More, p.text, Msg::Context(Menu::Message(ch, id))));
         container(r)
-            .padding(2)
+            .padding(MESSAGE_ACTION_INSET)
             .style(move |_| container::Style {
                 background: Some(Background::Color(p.panel)),
                 border: Border {
@@ -6361,6 +6410,15 @@ mod tests {
         assert_eq!(app.dms.len(), n - 1);
         let _ = app.update(Msg::SetStatus("dnd".into()));
         assert_eq!(app.my_status, "dnd");
+    }
+
+    #[test]
+    fn leaving_one_message_cannot_clear_hover_on_the_next() {
+        let mut app = app_with_messages(1..=2);
+        let _ = app.update(Msg::HoverMsg("1".into(), true));
+        let _ = app.update(Msg::HoverMsg("2".into(), true));
+        let _ = app.update(Msg::HoverMsg("1".into(), false));
+        assert_eq!(app.hover_msg.as_deref(), Some("2"));
     }
 
     #[test]

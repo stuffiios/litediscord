@@ -44,6 +44,10 @@ impl Encryption {
         }
     }
 
+    pub fn participant_ids(&self) -> Vec<String> {
+        self.roster.iter().map(u64::to_string).collect()
+    }
+
     pub fn remove_participant(&mut self, id: u64) {
         self.roster.remove(&id);
     }
@@ -155,6 +159,14 @@ fn binary(opcode: u8, payload: &[u8]) -> Message {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn participant_snapshot_reflects_gateway_joins_and_departures() {
+        let mut encryption = Encryption::default();
+        encryption.add_participants(&json!({ "user_ids": ["1", "2", "2"] }));
+        encryption.remove_participant(1);
+        assert_eq!(encryption.participant_ids(), vec!["2".to_string()]);
+    }
 
     #[test]
     fn publishes_a_key_package_and_waits_to_encrypt_until_transition() {
