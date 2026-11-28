@@ -11,6 +11,11 @@ A lightweight, native Rust client for Discord, built with [iced](https://iced.rs
 - Game detection uses Discord's own list of detectable games (thousands, with icons). The icon shows next to "Playing ..." and other people see it too. The list is cached for a week in `%APPDATA%\discord-lite\detectable.json`
 - Customization (Settings > Appearance): text size and interface size sliders, and draggable panel edges (sidebar and right panel) that you can make wider or narrower. Sizes are saved. "Reset size and layout" restores defaults
 - App icons: any detected app shows its icon next to "Playing ...". Games use Discord's icon; other apps use the icon extracted from the exe (Windows, via PowerShell), and fall back to a lettered tile
+- Status switcher: click your name at the bottom left to pick Online, Idle, Do Not Disturb or Invisible (saved, and re-applied on every connect)
+- Notifications: DMs and @mentions show red badges on the server rail and DM list, the window title shows a count, and Windows toasts appear when the window isn't focused or the message is in another channel. Muted in Do Not Disturb; toggle and test button under Settings > Account
+- Message actions: hover a message for the toolbar (quick reactions, add reaction, reply, edit and delete on your own messages, more), or right click for Reply, Edit, Copy Text, Pin, Copy Link, Copy ID, Profile, Delete. Click a reaction to add or remove yours
+- DM list: hover a DM for the X to close it, right click for Mark As Read, Profile, Copy ID, Remove Friend, Block, Close DM. Friends rows have the same right click menu
+- Profiles: click any avatar or name to see About Me, member since, mutual servers and friends, connections
 - Default theme "Discord" uses colors sampled from Discord's current dark theme
 
 - Token login (optionally remembered), server rail with icons, channel categories, DMs with avatars
@@ -24,7 +29,7 @@ A lightweight, native Rust client for Discord, built with [iced](https://iced.rs
 ## Not built yet
 
 - Voice, video, and screen sharing (see notes below)
-- Emoji images, uploads, replying/reacting from the client, member list, search, threads, forums
+- Custom emoji images, uploads, member list, search, threads, forums
 
 ## Themes
 

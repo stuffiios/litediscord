@@ -19,6 +19,8 @@ pub struct Activity {
 pub enum GatewayCommand {
     /// Set (or clear) the "Playing ..." activity.
     SetActivity(Option<Activity>),
+    /// "online", "idle", "dnd" or "invisible".
+    SetStatus(String),
 }
 
 #[derive(Debug, Clone)]
@@ -28,6 +30,13 @@ pub enum GatewayEvent {
     MessageCreate(Message),
     MessageUpdate(MessageUpdate),
     MessageDelete { channel_id: String, id: String },
+    Reaction {
+        channel_id: String,
+        message_id: String,
+        user_id: String,
+        emoji: crate::model::Emoji,
+        add: bool,
+    },
     Presence {
         user_id: String,
         info: PresenceInfo,
@@ -56,7 +65,7 @@ pub fn connect(token: String) -> impl Stream<Item = GatewayEvent> {
     })
 }
 
-fn presence(activity: &Option<Activity>) -> Value {
+fn presence(activity: &Option<Activity>, status: &str) -> Value {
     let activities: Vec<Value> = activity
         .iter()
         .map(|a| {
@@ -67,7 +76,7 @@ fn presence(activity: &Option<Activity>) -> Value {
             v
         })
         .collect();
-    json!({ "since": null, "activities": activities, "status": "online", "afk": false })
+    json!({ "since": null, "activities": activities, "status": status, "afk": false })
 }
 
 async fn session(
@@ -95,7 +104,7 @@ async fn session(
         "d": {
             "token": token,
             "properties": { "os": "windows", "browser": "discord-lite", "device": "discord-lite" },
-            "presence": presence(&None),
+            "presence": presence(&None, "online"),
         }
     });
     write.send(Ws::text(identify.to_string())).await?;
@@ -105,6 +114,8 @@ async fn session(
 
     let mut heartbeat = tokio::time::interval_at(tokio::time::Instant::now() + interval, interval);
     let mut seq: Option<u64> = None;
+    let mut cur_activity: Option<Activity> = None;
+    let mut cur_status = String::from("online");
 
     loop {
         tokio::select! {
@@ -112,8 +123,12 @@ async fn session(
                 write.send(Ws::text(json!({ "op": 1, "d": seq }).to_string())).await?;
             }
             cmd = rx.recv() => {
-                let Some(GatewayCommand::SetActivity(activity)) = cmd else { continue };
-                let payload = json!({ "op": 3, "d": presence(&activity) });
+                match cmd {
+                    Some(GatewayCommand::SetActivity(a)) => cur_activity = a,
+                    Some(GatewayCommand::SetStatus(st)) => cur_status = st,
+                    None => continue,
+                }
+                let payload = json!({ "op": 3, "d": presence(&cur_activity, &cur_status) });
                 write.send(Ws::text(payload.to_string())).await?;
             }
             frame = read.next() => {
@@ -229,6 +244,15 @@ async fn dispatch(payload: &Value, out: &mut futures::channel::mpsc::Sender<Gate
             channel_id: d["channel_id"].as_str().unwrap_or_default().to_string(),
             id: d["id"].as_str().unwrap_or_default().to_string(),
         }),
+        Some(t @ ("MESSAGE_REACTION_ADD" | "MESSAGE_REACTION_REMOVE")) => {
+            serde_json::from_value(d["emoji"].clone()).ok().map(|emoji| GatewayEvent::Reaction {
+                channel_id: d["channel_id"].as_str().unwrap_or_default().to_string(),
+                message_id: d["message_id"].as_str().unwrap_or_default().to_string(),
+                user_id: d["user_id"].as_str().unwrap_or_default().to_string(),
+                emoji,
+                add: t == "MESSAGE_REACTION_ADD",
+            })
+        }
         Some("PRESENCE_UPDATE") => d["user"]["id"].as_str().map(|id| GatewayEvent::Presence {
             user_id: id.to_string(),
             info: parse_presence(&d),

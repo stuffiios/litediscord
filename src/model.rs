@@ -143,7 +143,7 @@ impl Attachment {
     }
 }
 
-#[derive(Debug, Clone, Deserialize)]
+#[derive(Debug, Clone, Deserialize, PartialEq)]
 pub struct Emoji {
     #[serde(default)]
     pub id: Option<String>,
@@ -239,6 +239,8 @@ pub struct Message {
     #[serde(default)]
     pub mentions: Vec<User>,
     #[serde(default)]
+    pub mention_everyone: bool,
+    #[serde(default)]
     pub reactions: Vec<Reaction>,
     #[serde(default)]
     pub referenced_message: Option<Box<RefMessage>>,
@@ -299,4 +301,67 @@ pub fn day_label(t: &DateTime<Local>) -> String {
 #[allow(dead_code)]
 pub fn local_from_millis(ms: i64) -> Option<DateTime<Local>> {
     Local.timestamp_millis_opt(ms).single()
+}
+
+impl Emoji {
+    /// The form Discord's reaction URLs want: percent-encoded unicode, or `name:id`.
+    pub fn url_part(&self) -> String {
+        match (&self.id, &self.name) {
+            (Some(id), Some(n)) => format!("{n}:{id}"),
+            (_, Some(n)) => n.bytes().map(|b| format!("%{b:02X}")).collect(),
+            _ => String::new(),
+        }
+    }
+
+    pub fn unicode(name: &str) -> Emoji {
+        Emoji { id: None, name: Some(name.to_string()) }
+    }
+}
+
+/// Extra details from `/users/{id}/profile`.
+#[derive(Debug, Clone, Default)]
+pub struct Profile {
+    pub bio: String,
+    pub pronouns: String,
+    pub banner_url: Option<String>,
+    pub accent: Option<u32>,
+    pub mutual_servers: Vec<String>,
+    pub mutual_friends: usize,
+    pub connections: Vec<(String, String)>,
+}
+
+impl Profile {
+    pub fn from_json(v: &serde_json::Value) -> Profile {
+        let uid = v["user"]["id"].as_str().unwrap_or_default();
+        let prof = &v["user_profile"];
+        Profile {
+            bio: prof["bio"].as_str().unwrap_or_default().to_string(),
+            pronouns: prof["pronouns"].as_str().unwrap_or_default().to_string(),
+            banner_url: v["user"]["banner"].as_str().map(|h| {
+                format!("https://cdn.discordapp.com/banners/{uid}/{h}.png?size=480")
+            }),
+            accent: v["user"]["accent_color"].as_u64().map(|n| n as u32),
+            mutual_servers: v["mutual_guilds"]
+                .as_array()
+                .map(|a| a.iter().filter_map(|g| g["id"].as_str().map(String::from)).collect())
+                .unwrap_or_default(),
+            mutual_friends: v["mutual_friends_count"].as_u64().unwrap_or(0) as usize,
+            connections: v["connected_accounts"]
+                .as_array()
+                .map(|a| {
+                    a.iter()
+                        .filter_map(|c| {
+                            Some((c["type"].as_str()?.to_string(), c["name"].as_str()?.to_string()))
+                        })
+                        .collect()
+                })
+                .unwrap_or_default(),
+        }
+    }
+}
+
+/// When an account was created, from its snowflake id.
+pub fn created_at(id: &str) -> Option<DateTime<Local>> {
+    let n: u64 = id.parse().ok()?;
+    Local.timestamp_millis_opt(((n >> 22) + 1_420_070_400_000) as i64).single()
 }

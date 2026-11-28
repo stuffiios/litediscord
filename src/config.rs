@@ -22,6 +22,14 @@ pub struct Config {
     pub sidebar_w: f32,
     #[serde(default = "right_w")]
     pub right_w: f32,
+    #[serde(default = "online")]
+    pub status: String,
+    #[serde(default = "yes")]
+    pub notifications: bool,
+}
+
+fn online() -> String {
+    "online".into()
 }
 
 fn one() -> f32 {
@@ -48,6 +56,8 @@ impl Default for Config {
             text_scale: 1.0,
             sidebar_w: 240.0,
             right_w: 300.0,
+            status: online(),
+            notifications: true,
         }
     }
 }

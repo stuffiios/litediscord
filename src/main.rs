@@ -11,6 +11,7 @@ mod model;
 mod nitro;
 mod plugins;
 mod theme;
+mod toast;
 
 use api::{Api, PAGE_SIZE};
 use chrono::Local;
@@ -29,7 +30,7 @@ use markdown::Block;
 use model::{CH_CATEGORY, Channel, Guild, GuildEmoji, Message, PresenceInfo, User, snowflake};
 use std::collections::{HashMap, HashSet};
 use std::path::PathBuf;
-use std::sync::atomic::{AtomicU32, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU32, Ordering};
 use std::time::{Duration, Instant};
 use theme::{NamedTheme, Palette};
 use tokio::sync::mpsc;
@@ -41,6 +42,47 @@ fn ts(v: f32) -> f32 {
     f32::from_bits(TEXT_SCALE.load(Ordering::Relaxed)) * v
 }
 
+/// Cursor position and window size, tracked without triggering redraws.
+static CURSOR_X: AtomicU32 = AtomicU32::new(0);
+static CURSOR_Y: AtomicU32 = AtomicU32::new(0);
+static WIN_W: AtomicU32 = AtomicU32::new(0x4490_c000); // 1150.0
+static WIN_H: AtomicU32 = AtomicU32::new(0x4434_0000); // 720.0
+static FOCUSED: AtomicBool = AtomicBool::new(true);
+
+fn load_f(a: &AtomicU32) -> f32 {
+    f32::from_bits(a.load(Ordering::Relaxed))
+}
+
+fn track_events(
+    event: iced::Event,
+    _status: iced::event::Status,
+    _window: iced::window::Id,
+) -> Option<Msg> {
+    match event {
+        iced::Event::Mouse(iced::mouse::Event::CursorMoved { position }) => {
+            CURSOR_X.store(position.x.to_bits(), Ordering::Relaxed);
+            CURSOR_Y.store(position.y.to_bits(), Ordering::Relaxed);
+        }
+        iced::Event::Window(iced::window::Event::Resized(size)) => {
+            WIN_W.store(size.width.to_bits(), Ordering::Relaxed);
+            WIN_H.store(size.height.to_bits(), Ordering::Relaxed);
+        }
+        iced::Event::Window(iced::window::Event::Focused) => FOCUSED.store(true, Ordering::Relaxed),
+        iced::Event::Window(iced::window::Event::Unfocused) => {
+            FOCUSED.store(false, Ordering::Relaxed)
+        }
+        _ => {}
+    }
+    None
+}
+
+const QUICK_EMOJI: [&str; 4] = ["👍", "😂", "💀", "😭"];
+const EMOJI_GRID: [&str; 40] = [
+    "👍", "👎", "😂", "😭", "💀", "❤️", "🔥", "😍", "😮", "😢", "😡", "🤔", "🙏", "👀", "🎉", "💯",
+    "😎", "🥺", "😅", "🤣", "😊", "😘", "🤝", "👏", "💪", "🤡", "😴", "🙄", "😬", "🥳", "😈", "👋",
+    "✅", "❌", "⭐", "💔", "🫡", "🗿", "😭", "🤯",
+];
+
 const MAX_CACHED_MESSAGES: usize = 2000;
 const MAX_MEDIA_CACHED: usize = 40;
 const TYPING_TTL: Duration = Duration::from_secs(8);
@@ -50,9 +92,13 @@ fn main() -> iced::Result {
     let app = iced::application(App::new, App::update, App::view)
         .subscription(App::subscription)
         .theme(|_: &App| Theme::Dark)
-        .title(|_: &App| "Discord Lite".to_string())
+        .title(|app: &App| app.window_title())
         .scale_factor(|app: &App| app.ui_scale)
-        .window_size((1150.0, 720.0));
+        .window(iced::window::Settings {
+            size: iced::Size::new(1150.0, 720.0),
+            icon: iced::window::icon::from_file_data(include_bytes!("../assets/icon.png"), None).ok(),
+            ..Default::default()
+        });
     #[cfg(windows)]
     let app = app.default_font(Font::with_name("Segoe UI"));
     app.run()
@@ -106,6 +152,37 @@ enum SettingsTab {
     Appearance,
     Plugins,
     Account,
+}
+
+/// A floating menu opened by a click or right click.
+#[derive(Debug, Clone)]
+enum Menu {
+    Status,
+    /// channel id, message id
+    Message(String, String),
+    Emoji(String, String),
+    Dm(Channel),
+    User(User),
+}
+
+#[derive(Debug, Clone)]
+struct Popup {
+    menu: Menu,
+    x: f32,
+    y: f32,
+}
+
+#[derive(Debug, Clone)]
+struct ProfileView {
+    user: User,
+    data: Option<model::Profile>,
+    error: Option<String>,
+}
+
+enum Entry {
+    Item(Option<icons::Icon>, String, Msg, bool),
+    Sep,
+    Quick(String, String),
 }
 
 #[derive(Debug, Clone)]
@@ -173,6 +250,34 @@ enum Msg {
     ApplyRpc,
     OwnerLoaded(String, Option<String>),
     EmojisLoaded(String, Result<Vec<GuildEmoji>, String>),
+
+    Noop,
+    Context(Menu),
+    ClosePopup,
+    SetStatus(String),
+    HoverMsg(Option<String>),
+    HoverDm(Option<String>),
+    React(String, String, model::Emoji, bool),
+    ActionDone(Result<(), String>),
+    ReplyTo(String, String),
+    CancelReply,
+    EditStart(String, String),
+    CancelEdit,
+    DeleteMsg(String, String),
+    Deleted(String, String, Result<(), String>),
+    PinMsg(String, String),
+    CopyText(String),
+    CloseDm(String),
+    DmClosed(String, Result<(), String>),
+    MarkRead(String),
+    OpenProfile(User),
+    ProfileLoaded(String, Result<model::Profile, String>),
+    CloseProfile,
+    RemoveFriend(String),
+    BlockUser(String),
+    FriendRemoved(String, Result<(), String>),
+    ToggleNotify(bool),
+    TestNotify,
 }
 
 struct App {
@@ -240,6 +345,16 @@ struct App {
     collapsed: HashSet<String>,
     emojis: HashMap<String, GuildEmoji>,
     emoji_guilds: HashSet<String>,
+    my_status: String,
+    notifications: bool,
+    popup: Option<Popup>,
+    hover_msg: Option<String>,
+    hover_dm: Option<String>,
+    reply_to: Option<(String, String)>,
+    editing: Option<String>,
+    profile: Option<ProfileView>,
+    mentions: HashMap<String, u32>,
+    guild_mentions: HashMap<String, u32>,
 }
 
 enum Row {
@@ -353,6 +468,19 @@ impl App {
             collapsed: HashSet::new(),
             emojis: HashMap::new(),
             emoji_guilds: HashSet::new(),
+            my_status: match cfg.status.as_str() {
+                "idle" | "dnd" | "invisible" => cfg.status.clone(),
+                _ => "online".into(),
+            },
+            notifications: cfg.notifications,
+            popup: None,
+            hover_msg: None,
+            hover_dm: None,
+            reply_to: None,
+            editing: None,
+            profile: None,
+            mentions: HashMap::new(),
+            guild_mentions: HashMap::new(),
         };
 
         #[cfg(debug_assertions)]
@@ -482,6 +610,9 @@ impl App {
             msg(json!({"id": "108", "channel_id": "chat",
                 "content": "```\nfn main() {\n    println!(\"hi\");\n}\n```",
                 "timestamp": "2026-11-27T01:32:00+00:00", "author": au("2")})),
+            msg(json!({"id": "109", "channel_id": "chat", "content": "this is my own message",
+                "timestamp": "2026-11-27T01:40:00+00:00", "author": user("1", "dyingsoon", ")"),
+                "reactions": [{"count": 2, "emoji": {"name": "💀"}, "me": true}]})),
         ];
         self.messages.insert("chat".into(), list.clone());
         self.exhausted.insert("chat".into());
@@ -508,6 +639,43 @@ impl App {
                 self.sidebar_w = 300.0;
                 self.text_scale = 1.15;
                 TEXT_SCALE.store(1.15f32.to_bits(), Ordering::Relaxed);
+            }
+            "hover" => {
+                self.hover_msg = Some("109".into());
+                self.mentions.insert("dm1".into(), 3);
+                self.guild_mentions.insert("g2".into(), 2);
+            }
+            "menu" => {
+                self.hover_msg = Some("107".into());
+                self.popup = Some(Popup { menu: Menu::Message("chat".into(), "109".into()), x: 520.0, y: 150.0 });
+            }
+            "emoji" => {
+                self.popup = Some(Popup { menu: Menu::Emoji("chat".into(), "109".into()), x: 520.0, y: 300.0 });
+            }
+            "status" => {
+                self.my_status = "dnd".into();
+                self.popup = Some(Popup { menu: Menu::Status, x: 8.0, y: 380.0 });
+            }
+            "dmmenu" => {
+                self.section = Section::Home;
+                self.show_friends = false;
+                self.hover_dm = Some("dm0".into());
+                self.mentions.insert("dm1".into(), 3);
+                self.popup = Some(Popup { menu: Menu::Dm(self.dms[2].clone()), x: 200.0, y: 200.0 });
+                self.current = Some(self.dms[0].clone());
+            }
+            "profile" => {
+                self.enabled.insert("platform_indicators".into());
+                let u = self.friends[0].clone();
+                let data = model::Profile {
+                    bio: "Never leave home. Life is evil.".into(),
+                    pronouns: "she/her".into(),
+                    mutual_servers: vec!["g1".into(), "g3".into()],
+                    mutual_friends: 4,
+                    connections: vec![("spotify".into(), "luna".into())],
+                    ..Default::default()
+                };
+                self.profile = Some(ProfileView { user: u, data: Some(data), error: None });
             }
             "pending" => {
                 self.enabled.insert("platform_indicators".into());
@@ -566,6 +734,8 @@ impl App {
             text_scale: self.text_scale,
             sidebar_w: self.sidebar_w,
             right_w: self.right_w,
+            status: self.my_status.clone(),
+            notifications: self.notifications,
         });
     }
 
@@ -752,7 +922,74 @@ impl App {
                 self.unread_guilds.insert(g.clone());
             }
         }
+
+        if !own {
+            let is_dm = m.guild_id.is_none();
+            let mentions_me = m.mention_everyone
+                || self
+                    .me
+                    .as_ref()
+                    .is_some_and(|me| m.mentions.iter().any(|u| u.id == me.id));
+            if is_dm || mentions_me {
+                if !is_current {
+                    *self.mentions.entry(m.channel_id.clone()).or_insert(0) += 1;
+                    if let Some(g) = &m.guild_id {
+                        *self.guild_mentions.entry(g.clone()).or_insert(0) += 1;
+                    }
+                }
+                let focused = FOCUSED.load(Ordering::Relaxed);
+                if self.notifications && self.my_status != "dnd" && (!is_current || !focused) {
+                    let mut title = m.author.display().to_string();
+                    if let Some(c) = self.channels.values().flatten().find(|c| c.id == m.channel_id) {
+                        title = format!("{title} (#{})", c.label());
+                    }
+                    let mut body = markdown::resolve_tokens(
+                        &m.content,
+                        |id| m.mentions.iter().find(|u| u.id == id).map(|u| u.display().to_string()),
+                        |_| None,
+                    );
+                    if body.trim().is_empty() {
+                        body = if m.attachments.is_empty() {
+                            "Sent a message".into()
+                        } else {
+                            "Sent an attachment".into()
+                        };
+                    }
+                    task = Task::batch([
+                        task,
+                        Task::perform(toast::show(title, body), |_| Msg::Noop),
+                    ]);
+                }
+            }
+        }
         task
+    }
+
+    fn window_title(&self) -> String {
+        let n: u32 = self.mentions.values().sum();
+        if n > 0 {
+            format!("({n}) Discord Lite")
+        } else {
+            "Discord Lite".into()
+        }
+    }
+
+    /// Forget the unread/mention state of a channel.
+    fn mark_read(&mut self, channel_id: &str) {
+        self.unread_channels.remove(channel_id);
+        let n = self.mentions.remove(channel_id).unwrap_or(0);
+        if n > 0 {
+            if let Some(g) = self
+                .channels
+                .iter()
+                .find(|(_, v)| v.iter().any(|c| c.id == channel_id))
+                .map(|(g, _)| g.clone())
+            {
+                if let Some(c) = self.guild_mentions.get_mut(&g) {
+                    *c = c.saturating_sub(n);
+                }
+            }
+        }
     }
 
     // ---- update --------------------------------------------------------------------
@@ -882,7 +1119,12 @@ impl App {
             Msg::SelectChannel(ch) => {
                 self.settings_open = false;
                 self.show_friends = false;
-                self.unread_channels.remove(&ch.id);
+                self.mark_read(&ch.id);
+                self.reply_to = None;
+                if self.editing.take().is_some() {
+                    self.input.clear();
+                }
+                self.popup = None;
                 let cached = self.messages.contains_key(&ch.id);
                 let id = ch.id.clone();
                 self.current = Some(ch);
@@ -982,8 +1224,27 @@ impl App {
                 if self.on("fake_nitro") {
                     content = nitro::rewrite(&content, &self.emojis);
                 }
+                if let Some(edit_id) = self.editing.take() {
+                    return Task::perform(
+                        async move {
+                            api.edit_message(&ch.id, &edit_id, &content)
+                                .await
+                                .map_err(|e| e.to_string())
+                        },
+                        Msg::ActionDone,
+                    );
+                }
+                let reply = self.reply_to.take().map(|(id, _)| id);
+                let guild = match &self.section {
+                    Section::Guild(g) => Some(g.clone()),
+                    Section::Home => None,
+                };
                 return Task::perform(
-                    async move { api.send(&ch.id, &content).await.map_err(|e| e.to_string()) },
+                    async move {
+                        api.send_reply(&ch.id, &content, reply.as_deref().map(|r| (r, guild.as_deref())))
+                            .await
+                            .map_err(|e| e.to_string())
+                    },
                     Msg::Sent,
                 );
             }
@@ -998,6 +1259,9 @@ impl App {
                     self.gw = Some(tx);
                     self.gw_status = "Connected".into();
                     self.send_activity();
+                    if let Some(gw) = &self.gw {
+                        let _ = gw.try_send(GatewayCommand::SetStatus(self.my_status.clone()));
+                    }
                     // Catch up on anything missed while disconnected.
                     if let Some(c) = self.current.clone() {
                         return self.load_messages(&c.id);
@@ -1031,6 +1295,40 @@ impl App {
                         } else {
                             list.retain(|m| m.id != id);
                         }
+                    }
+                }
+                GatewayEvent::Reaction {
+                    channel_id,
+                    message_id,
+                    user_id,
+                    emoji,
+                    add,
+                } => {
+                    let mine = self.me.as_ref().is_some_and(|u| u.id == user_id);
+                    if let Some(m) = self
+                        .messages
+                        .get_mut(&channel_id)
+                        .and_then(|l| l.iter_mut().find(|m| m.id == message_id))
+                    {
+                        match m.reactions.iter_mut().find(|r| r.emoji == emoji) {
+                            Some(r) if add => {
+                                r.count += 1;
+                                r.me |= mine;
+                            }
+                            Some(r) => {
+                                r.count = r.count.saturating_sub(1);
+                                if mine {
+                                    r.me = false;
+                                }
+                            }
+                            None if add => m.reactions.push(model::Reaction {
+                                count: 1,
+                                emoji,
+                                me: mine,
+                            }),
+                            None => {}
+                        }
+                        m.reactions.retain(|r| r.count > 0);
                     }
                 }
                 GatewayEvent::Presence { user_id, info } => {
@@ -1178,6 +1476,8 @@ impl App {
                 }
             }
             Msg::OpenDm(uid) => {
+                self.popup = None;
+                self.profile = None;
                 let existing = self
                     .dms
                     .iter()
@@ -1204,6 +1504,193 @@ impl App {
                 return Task::batch([task, self.update(Msg::SelectChannel(ch))]);
             }
             Msg::DmOpened(Err(e)) => self.chat_error = Some(format!("Couldn't open DM: {e}")),
+            Msg::Noop => {}
+            Msg::Context(menu) => {
+                let (cx, cy) = (load_f(&CURSOR_X), load_f(&CURSOR_Y));
+                let (w, h) = self.menu_size(&menu);
+                let (ww, wh) = (load_f(&WIN_W), load_f(&WIN_H));
+                let up = matches!(menu, Menu::Status);
+                let x = cx.min(ww - w - 8.0).max(8.0);
+                let y = if up { cy - h - 8.0 } else { cy }.min(wh - h - 8.0).max(8.0);
+                self.popup = Some(Popup { menu, x, y });
+            }
+            Msg::ClosePopup => self.popup = None,
+            Msg::SetStatus(st) => {
+                self.popup = None;
+                self.my_status = st.clone();
+                self.save_config();
+                if let Some(gw) = &self.gw {
+                    let _ = gw.try_send(GatewayCommand::SetStatus(st));
+                }
+            }
+            Msg::HoverMsg(id) => self.hover_msg = id,
+            Msg::HoverDm(id) => self.hover_dm = id,
+            Msg::React(ch, id, emoji, add) => {
+                self.popup = None;
+                if let Some(api) = self.api.clone() {
+                    let part = emoji.url_part();
+                    return Task::perform(
+                        async move { api.react(&ch, &id, &part, add).await.map_err(|e| e.to_string()) },
+                        Msg::ActionDone,
+                    );
+                }
+            }
+            Msg::ActionDone(r) => {
+                if let Err(e) = r {
+                    self.chat_error = Some(e);
+                } else {
+                    self.chat_error = None;
+                }
+            }
+            Msg::ReplyTo(ch, id) => {
+                self.popup = None;
+                if let Some(m) = self.messages.get(&ch).and_then(|l| l.iter().find(|m| m.id == id)) {
+                    self.reply_to = Some((id, m.author.display().to_string()));
+                    self.editing = None;
+                }
+            }
+            Msg::CancelReply => self.reply_to = None,
+            Msg::EditStart(ch, id) => {
+                self.popup = None;
+                if let Some(m) = self.messages.get(&ch).and_then(|l| l.iter().find(|m| m.id == id)) {
+                    self.input = m.content.clone();
+                    self.editing = Some(id);
+                    self.reply_to = None;
+                }
+            }
+            Msg::CancelEdit => {
+                self.editing = None;
+                self.input.clear();
+            }
+            Msg::DeleteMsg(ch, id) => {
+                self.popup = None;
+                if let Some(api) = self.api.clone() {
+                    return Task::perform(
+                        async move {
+                            let r = api.delete_message(&ch, &id).await.map_err(|e| e.to_string());
+                            (ch, id, r)
+                        },
+                        |(c, i, r)| Msg::Deleted(c, i, r),
+                    );
+                }
+            }
+            Msg::Deleted(ch, id, r) => match r {
+                Ok(()) => {
+                    if let Some(l) = self.messages.get_mut(&ch) {
+                        l.retain(|m| m.id != id);
+                    }
+                }
+                Err(e) => self.chat_error = Some(format!("Couldn't delete: {e}")),
+            },
+            Msg::PinMsg(ch, id) => {
+                self.popup = None;
+                if let Some(api) = self.api.clone() {
+                    return Task::perform(
+                        async move { api.pin(&ch, &id).await.map_err(|e| e.to_string()) },
+                        Msg::ActionDone,
+                    );
+                }
+            }
+            Msg::CopyText(t) => {
+                self.popup = None;
+                return iced::clipboard::write(t);
+            }
+            Msg::CloseDm(id) => {
+                self.popup = None;
+                if let Some(api) = self.api.clone() {
+                    return Task::perform(
+                        async move {
+                            let r = api.close_dm(&id).await.map_err(|e| e.to_string());
+                            (id, r)
+                        },
+                        |(i, r)| Msg::DmClosed(i, r),
+                    );
+                }
+            }
+            Msg::DmClosed(id, r) => match r {
+                Ok(()) => {
+                    self.dms.retain(|c| c.id != id);
+                    self.mark_read(&id);
+                    if self.current.as_ref().is_some_and(|c| c.id == id) {
+                        self.current = None;
+                        self.show_friends = true;
+                    }
+                }
+                Err(e) => self.chat_error = Some(format!("Couldn't close the DM: {e}")),
+            },
+            Msg::MarkRead(id) => {
+                self.popup = None;
+                self.mark_read(&id);
+            }
+            Msg::OpenProfile(user) => {
+                self.popup = None;
+                let id = user.id.clone();
+                let avatar = user.avatar_url();
+                self.profile = Some(ProfileView { user, data: None, error: None });
+                let mut tasks = vec![self.want_images(vec![avatar.replace("size=64", "size=128")])];
+                if let Some(api) = self.api.clone() {
+                    tasks.push(Task::perform(
+                        async move {
+                            let r = api.profile(&id).await.map_err(|e| e.to_string());
+                            (id, r)
+                        },
+                        |(i, r)| Msg::ProfileLoaded(i, r),
+                    ));
+                }
+                return Task::batch(tasks);
+            }
+            Msg::ProfileLoaded(id, r) => {
+                let mut urls = Vec::new();
+                if let Some(pv) = self.profile.as_mut().filter(|pv| pv.user.id == id) {
+                    match r {
+                        Ok(d) => {
+                            urls.extend(d.banner_url.clone());
+                            pv.data = Some(d);
+                        }
+                        Err(e) => pv.error = Some(e),
+                    }
+                }
+                return self.want_images(urls);
+            }
+            Msg::CloseProfile => self.profile = None,
+            Msg::RemoveFriend(id) => {
+                self.popup = None;
+                if let Some(api) = self.api.clone() {
+                    return Task::perform(
+                        async move {
+                            let r = api.remove_friend(&id).await.map_err(|e| e.to_string());
+                            (id, r)
+                        },
+                        |(i, r)| Msg::FriendRemoved(i, r),
+                    );
+                }
+            }
+            Msg::BlockUser(id) => {
+                self.popup = None;
+                if let Some(api) = self.api.clone() {
+                    return Task::perform(
+                        async move {
+                            let r = api.block(&id).await.map_err(|e| e.to_string());
+                            (id, r)
+                        },
+                        |(i, r)| Msg::FriendRemoved(i, r),
+                    );
+                }
+            }
+            Msg::FriendRemoved(id, r) => match r {
+                Ok(()) => self.friends.retain(|u| u.id != id),
+                Err(e) => self.chat_error = Some(e),
+            },
+            Msg::ToggleNotify(v) => {
+                self.notifications = v;
+                self.save_config();
+            }
+            Msg::TestNotify => {
+                return Task::perform(
+                    toast::show("Discord Lite".into(), "Notifications are working.".into()),
+                    |_| Msg::Noop,
+                );
+            }
             Msg::ToggleGames(v) => {
                 self.report_games = v;
                 self.save_config();
@@ -1330,6 +1817,9 @@ impl App {
                 _ => None,
             }));
         }
+        if self.phase == Phase::Ready {
+            subs.push(iced::event::listen_with(track_events));
+        }
         if !self.typing.is_empty() {
             subs.push(iced::time::every(Duration::from_secs(1)).map(|_| Msg::Tick));
         }
@@ -1346,13 +1836,23 @@ impl App {
                 .center(Length::Fill)
                 .style(bg(p.chat))
                 .into(),
-            Phase::Ready => row![
-                self.rail(),
-                self.sidebar(),
-                self.divider(Panel::Sidebar),
-                self.main_pane()
-            ]
-            .into(),
+            Phase::Ready => {
+                let base: Element<'_, Msg> = row![
+                    self.rail(),
+                    self.sidebar(),
+                    self.divider(Panel::Sidebar),
+                    self.main_pane()
+                ]
+                .into();
+                let mut layers = vec![base];
+                if let Some(pv) = &self.profile {
+                    layers.push(self.profile_layer(pv));
+                }
+                if let Some(pop) = &self.popup {
+                    layers.push(self.popup_layer(pop));
+                }
+                stack(layers).into()
+            }
         }
     }
 
@@ -1443,6 +1943,11 @@ impl App {
             .dms
             .iter()
             .any(|c| self.unread_channels.contains(&c.id));
+        let home_badge: u32 = self
+            .dms
+            .iter()
+            .map(|c| self.mentions.get(&c.id).copied().unwrap_or(0))
+            .sum();
 
         let mut list = Column::new().spacing(8).padding([8, 0]);
         list = list.push(rail_button(
@@ -1450,6 +1955,7 @@ impl App {
             RailIcon::Text("DM".into()),
             self.section == Section::Home,
             home_unread,
+            home_badge,
             Msg::SelectHome,
         ));
         list = list.push(
@@ -1468,6 +1974,7 @@ impl App {
                 icon,
                 self.section == Section::Guild(g.id.clone()),
                 self.unread_guilds.contains(&g.id),
+                self.guild_mentions.get(&g.id).copied().unwrap_or(0),
                 Msg::SelectGuild(g.id.clone()),
             ));
         }
@@ -1676,11 +2183,49 @@ impl App {
         if let Some(s) = subtitle {
             names = names.push(text(s).size(ts(12.0)).color(p.muted));
         }
-        button(row![face, names].spacing(10).align_y(Alignment::Center))
+        let main = button(row![face, names].spacing(10).align_y(Alignment::Center))
             .width(Length::Fill)
             .padding([5, 8])
             .on_press(Msg::SelectChannel(c.clone()))
-            .style(self.sidebar_button_style(selected, color))
+            .style(self.sidebar_button_style(selected, color));
+
+        let hovered = self.hover_dm.as_deref() == Some(c.id.as_str());
+        let badge = self.mentions.get(&c.id).copied().unwrap_or(0);
+        let mut layers: Vec<Element<'_, Msg>> = vec![main.into()];
+        if hovered {
+            let x = button(icons::icon(icons::Icon::Close, 14.0, p.text))
+                .padding(5)
+                .on_press(Msg::CloseDm(c.id.clone()))
+                .style(move |_, st| button::Style {
+                    background: matches!(st, button::Status::Hovered)
+                        .then(|| Background::Color(p.selected)),
+                    border: border::rounded(10),
+                    ..Default::default()
+                });
+            layers.push(
+                container(x)
+                    .width(Length::Fill)
+                    .height(Length::Fill)
+                    .align_x(iced::alignment::Horizontal::Right)
+                    .center_y(Length::Fill)
+                    .padding([0, 6])
+                    .into(),
+            );
+        } else if badge > 0 {
+            layers.push(
+                container(count_badge(p, badge))
+                    .width(Length::Fill)
+                    .height(Length::Fill)
+                    .align_x(iced::alignment::Horizontal::Right)
+                    .center_y(Length::Fill)
+                    .padding([0, 8])
+                    .into(),
+            );
+        }
+        mouse_area(stack(layers).width(Length::Fill))
+            .on_enter(Msg::HoverDm(Some(c.id.clone())))
+            .on_exit(Msg::HoverDm(None))
+            .on_right_press(Msg::Context(Menu::Dm(c.clone())))
             .into()
     }
 
@@ -1776,7 +2321,7 @@ impl App {
                 r.push(text(label).size(ts(12.0)).color(p.green)).into()
             }
             None => text(if connected {
-                "Online".to_string()
+                status_label(&self.my_status).to_string()
             } else {
                 self.gw_status.clone()
             })
@@ -1789,15 +2334,25 @@ impl App {
             .spacing(2)
             .width(Length::Fill);
 
-        let status = if connected { "online" } else { "offline" };
+        let status = if connected { self.my_status.as_str() } else { "offline" };
         let face: Element<'_, Msg> = match &self.me {
             Some(u) => self.status_avatar(u, 36.0, status, p.panel),
             None => letter_avatar("0", "?", 36.0),
         };
 
+        let who = button(row![face, info].spacing(10).align_y(Alignment::Center))
+            .width(Length::Fill)
+            .padding(4)
+            .on_press(Msg::Context(Menu::Status))
+            .style(move |_, st| button::Style {
+                background: matches!(st, button::Status::Hovered)
+                    .then(|| Background::Color(p.hover)),
+                text_color: p.text,
+                border: border::rounded(6),
+                ..Default::default()
+            });
         let top = row![
-            face,
-            info,
+            who,
             button(text("Settings").size(ts(12.0)).color(p.text))
                 .padding([5, 9])
                 .on_press(Msg::OpenSettings)
@@ -1989,17 +2544,20 @@ impl App {
                     .spacing(12)
                     .align_y(Alignment::Center);
                     list = list.push(
-                        button(content)
-                            .width(Length::Fill)
-                            .padding([10, 12])
-                            .on_press(Msg::OpenDm(u.id.clone()))
-                            .style(move |_, st| button::Style {
-                                background: matches!(st, button::Status::Hovered)
-                                    .then(|| Background::Color(p.hover)),
-                                text_color: p.text,
-                                border: border::rounded(8),
-                                ..Default::default()
-                            }),
+                        mouse_area(
+                            button(content)
+                                .width(Length::Fill)
+                                .padding([10, 12])
+                                .on_press(Msg::OpenDm(u.id.clone()))
+                                .style(move |_, st| button::Style {
+                                    background: matches!(st, button::Status::Hovered)
+                                        .then(|| Background::Color(p.hover)),
+                                    text_color: p.text,
+                                    border: border::rounded(8),
+                                    ..Default::default()
+                                }),
+                        )
+                        .on_right_press(Msg::Context(Menu::User(u.clone()))),
                     );
                 }
             }
@@ -2246,6 +2804,12 @@ impl App {
         if let Some(e) = &self.chat_error {
             col = col.push(container(text(e.clone()).size(ts(13.0)).color(p.red)).padding([4, 16]));
         }
+        if let Some((_, name)) = &self.reply_to {
+            col = col.push(self.input_bar(format!("Replying to {name}"), Msg::CancelReply));
+        }
+        if self.editing.is_some() {
+            col = col.push(self.input_bar("Editing message".into(), Msg::CancelEdit));
+        }
         col = col.push(input).push(
             container(text(typing_line).size(ts(12.0)).color(p.muted))
                 .padding([2, 16])
@@ -2356,10 +2920,14 @@ impl App {
                 .map(|t| model::group_stamp(&t, now, self.on("clock24")))
                 .unwrap_or_default();
             let mut head = row![
-                text(m.author.display().to_string())
-                    .size(ts(15.0))
-                    .font(bold())
-                    .color(p.header),
+                mouse_area(
+                    text(m.author.display().to_string())
+                        .size(ts(15.0))
+                        .font(bold())
+                        .color(p.header)
+                )
+                .on_press(Msg::OpenProfile(m.author.clone()))
+                .interaction(iced::mouse::Interaction::Pointer),
                 text(stamp).size(ts(11.0)).color(p.muted),
             ]
             .spacing(8)
@@ -2492,8 +3060,9 @@ impl App {
                     _ => "?".into(),
                 };
                 let mine = r.me;
+                let (rc, rid, remoji) = (m.channel_id.clone(), m.id.clone(), r.emoji.clone());
                 chips = chips.push(
-                    container(
+                    button(
                         row![
                             text(label).size(ts(14.0)).color(p.text),
                             text(r.count.to_string()).size(ts(13.0)).color(if mine {
@@ -2506,12 +3075,14 @@ impl App {
                         .align_y(Alignment::Center),
                     )
                     .padding([2, 8])
-                    .style(move |_| container::Style {
+                    .on_press(Msg::React(rc, rid, remoji, !mine))
+                    .style(move |_, _| button::Style {
                         background: Some(Background::Color(if mine {
                             Color { a: 0.25, ..p.accent }
                         } else {
                             p.input
                         })),
+                        text_color: p.text,
                         border: Border {
                             color: if mine { p.accent } else { Color::TRANSPARENT },
                             width: 1.0,
@@ -2525,7 +3096,10 @@ impl App {
         }
 
         let gutter: Element<'a, Msg> = if group_start {
-            self.avatar(&m.author, 40.0)
+            mouse_area(self.avatar(&m.author, 40.0))
+                .on_press(Msg::OpenProfile(m.author.clone()))
+                .interaction(iced::mouse::Interaction::Pointer)
+                .into()
         } else {
             Space::new().width(Length::Fixed(40.0)).into()
         };
@@ -2561,12 +3135,36 @@ impl App {
         let top_pad = if group_start { 10.0 } else { 0.0 };
         outer = outer.push(row![gutter, body].spacing(14));
         let tint = m.deleted;
-        container(outer)
+        let hovered = self.hover_msg.as_deref() == Some(m.id.as_str());
+        let inner = container(outer)
             .padding(iced::Padding::ZERO.top(top_pad))
+            .width(Length::Fill)
             .style(move |_| container::Style {
-                background: tint.then(|| Background::Color(Color { a: 0.12, ..p.red })),
+                background: if tint {
+                    Some(Background::Color(Color { a: 0.12, ..p.red }))
+                } else if hovered {
+                    Some(Background::Color(Color { a: 0.06, ..p.text }))
+                } else {
+                    None
+                },
                 ..Default::default()
-            })
+            });
+        let shown: Element<'a, Msg> = if hovered {
+            stack![
+                inner,
+                container(self.hover_bar(m))
+                    .width(Length::Fill)
+                    .align_x(iced::alignment::Horizontal::Right)
+                    .padding(iced::Padding::ZERO.right(12.0))
+            ]
+            .into()
+        } else {
+            inner.into()
+        };
+        mouse_area(shown)
+            .on_enter(Msg::HoverMsg(Some(m.id.clone())))
+            .on_exit(Msg::HoverMsg(None))
+            .on_right_press(Msg::Context(Menu::Message(m.channel_id.clone(), m.id.clone())))
             .into()
     }
 
@@ -2865,6 +3463,23 @@ impl App {
                 .label("Share game activity (Playing ...)")
                 .on_toggle(Msg::ToggleGames)
                 .text_size(14),
+            checkbox(self.notifications)
+                .label("Desktop notifications for DMs and mentions (muted in Do Not Disturb)")
+                .on_toggle(Msg::ToggleNotify)
+                .text_size(14),
+            button(text("Send a test notification").size(ts(13.0)).color(p.text))
+                .padding([6, 14])
+                .on_press(Msg::TestNotify)
+                .style(move |_, st| button::Style {
+                    background: Some(Background::Color(if matches!(st, button::Status::Hovered) {
+                        p.hover
+                    } else {
+                        p.selected
+                    })),
+                    text_color: p.text,
+                    border: border::rounded(6),
+                    ..Default::default()
+                }),
             button(text("Log out").size(ts(13.0)).color(Color::WHITE))
                 .padding([6, 14])
                 .on_press(Msg::Logout)
@@ -2872,6 +3487,586 @@ impl App {
         ]
         .spacing(12)
         .into()
+    }
+}
+
+// ---- menus, hover bar, profile ------------------------------------------------------
+
+impl App {
+    fn is_me(&self, id: &str) -> bool {
+        self.me.as_ref().is_some_and(|u| u.id == id)
+    }
+
+    fn entries(&self, menu: &Menu) -> Vec<Entry> {
+        use icons::Icon as I;
+        let item = |i: I, l: &str, m: Msg| Entry::Item(Some(i), l.to_string(), m, false);
+        match menu {
+            Menu::Message(ch, id) => {
+                let Some(m) = self
+                    .messages
+                    .get(ch)
+                    .and_then(|l| l.iter().find(|m| m.id == *id))
+                else {
+                    return vec![];
+                };
+                let own = self.is_me(&m.author.id);
+                let guild = m.guild_id.clone().or_else(|| match &self.section {
+                    Section::Guild(g) => Some(g.clone()),
+                    Section::Home => None,
+                });
+                let link = format!(
+                    "https://discord.com/channels/{}/{ch}/{id}",
+                    guild.as_deref().unwrap_or("@me")
+                );
+                let mut v = vec![
+                    Entry::Quick(ch.clone(), id.clone()),
+                    item(I::Smile, "Add Reaction", Msg::Context(Menu::Emoji(ch.clone(), id.clone()))),
+                    Entry::Sep,
+                    item(I::Reply, "Reply", Msg::ReplyTo(ch.clone(), id.clone())),
+                ];
+                if own {
+                    v.push(item(I::Edit, "Edit Message", Msg::EditStart(ch.clone(), id.clone())));
+                }
+                v.push(Entry::Sep);
+                if !m.content.is_empty() {
+                    v.push(item(I::Copy, "Copy Text", Msg::CopyText(m.content.clone())));
+                }
+                v.push(item(I::Pin, "Pin Message", Msg::PinMsg(ch.clone(), id.clone())));
+                v.push(item(I::Link, "Copy Message Link", Msg::CopyText(link)));
+                v.push(item(I::Copy, "Copy Message ID", Msg::CopyText(id.clone())));
+                v.push(item(I::Person, "Profile", Msg::OpenProfile(m.author.clone())));
+                if own {
+                    v.push(Entry::Sep);
+                    v.push(Entry::Item(
+                        Some(I::Trash),
+                        "Delete Message".into(),
+                        Msg::DeleteMsg(ch.clone(), id.clone()),
+                        true,
+                    ));
+                }
+                v
+            }
+            Menu::Dm(c) => {
+                let mut v = vec![item(I::Check, "Mark As Read", Msg::MarkRead(c.id.clone())), Entry::Sep];
+                if let (true, Some(u)) = (c.kind == model::CH_DM, c.recipients.first()) {
+                    v.push(item(I::Person, "Profile", Msg::OpenProfile(u.clone())));
+                    v.push(item(I::Copy, "Copy User ID", Msg::CopyText(u.id.clone())));
+                    v.push(Entry::Sep);
+                    if self.friends.iter().any(|f| f.id == u.id) {
+                        v.push(Entry::Item(None, "Remove Friend".into(), Msg::RemoveFriend(u.id.clone()), true));
+                    }
+                    v.push(Entry::Item(None, "Block".into(), Msg::BlockUser(u.id.clone()), true));
+                    v.push(Entry::Sep);
+                }
+                v.push(item(I::Close, "Close DM", Msg::CloseDm(c.id.clone())));
+                v
+            }
+            Menu::User(u) => {
+                let mut v = vec![
+                    item(I::Person, "Profile", Msg::OpenProfile(u.clone())),
+                    item(I::Reply, "Message", Msg::OpenDm(u.id.clone())),
+                    item(I::Copy, "Copy User ID", Msg::CopyText(u.id.clone())),
+                    Entry::Sep,
+                ];
+                if self.friends.iter().any(|f| f.id == u.id) {
+                    v.push(Entry::Item(None, "Remove Friend".into(), Msg::RemoveFriend(u.id.clone()), true));
+                }
+                v.push(Entry::Item(None, "Block".into(), Msg::BlockUser(u.id.clone()), true));
+                v
+            }
+            Menu::Status | Menu::Emoji(..) => vec![],
+        }
+    }
+
+    /// Estimated size of a menu, used to keep it inside the window.
+    fn menu_size(&self, menu: &Menu) -> (f32, f32) {
+        let row_h = ts(14.0) * 1.3 + 14.0 + 2.0;
+        match menu {
+            Menu::Status => (270.0, 4.0 * (ts(14.0) * 1.3 + ts(12.0) * 1.3 + 22.0) + 24.0),
+            Menu::Emoji(..) => (8.0 * 38.0 + 32.0, 5.0 * 38.0 + 32.0),
+            other => {
+                let mut h = 16.0;
+                for e in self.entries(other) {
+                    h += match e {
+                        Entry::Sep => 11.0,
+                        Entry::Quick(..) => 50.0,
+                        Entry::Item(..) => row_h,
+                    };
+                }
+                (230.0, h)
+            }
+        }
+    }
+
+    fn menu_box<'a>(&self, inner: Element<'a, Msg>, width: f32) -> Element<'a, Msg> {
+        let p = self.palette;
+        mouse_area(
+            container(inner)
+                .width(Length::Fixed(width))
+                .padding(8)
+                .style(move |_| container::Style {
+                    background: Some(Background::Color(p.rail)),
+                    border: Border {
+                        color: p.selected,
+                        width: 1.0,
+                        radius: 8.0.into(),
+                    },
+                    ..Default::default()
+                }),
+        )
+        .on_press(Msg::Noop)
+        .on_right_press(Msg::Noop)
+        .into()
+    }
+
+    fn popup_layer(&self, pop: &Popup) -> Element<'_, Msg> {
+        let (w, _) = self.menu_size(&pop.menu);
+        let content: Element<'_, Msg> = match &pop.menu {
+            Menu::Status => self.status_menu(),
+            Menu::Emoji(ch, id) => self.emoji_picker(ch, id),
+            other => self.entries_menu(self.entries(other)),
+        };
+        let positioned = container(self.menu_box(content, w))
+            .width(Length::Fill)
+            .height(Length::Fill)
+            .padding(iced::Padding {
+                top: pop.y,
+                left: pop.x,
+                right: 0.0,
+                bottom: 0.0,
+            });
+        let scrim = mouse_area(Space::new().width(Length::Fill).height(Length::Fill))
+            .on_press(Msg::ClosePopup)
+            .on_right_press(Msg::ClosePopup);
+        stack![scrim, positioned].into()
+    }
+
+    fn entries_menu(&self, entries: Vec<Entry>) -> Element<'_, Msg> {
+        let p = self.palette;
+        let mut col = Column::new().spacing(2);
+        for e in entries {
+            match e {
+                Entry::Sep => {
+                    col = col.push(
+                        container(
+                            container(Space::new())
+                                .width(Length::Fill)
+                                .height(Length::Fixed(1.0))
+                                .style(bg(p.selected)),
+                        )
+                        .padding([4, 2]),
+                    );
+                }
+                Entry::Quick(ch, id) => {
+                    let mut r = row![].spacing(6);
+                    for e in QUICK_EMOJI {
+                        r = r.push(
+                            button(text(e).size(ts(20.0)).center())
+                                .padding([6, 8])
+                                .on_press(Msg::React(
+                                    ch.clone(),
+                                    id.clone(),
+                                    model::Emoji::unicode(e),
+                                    true,
+                                ))
+                                .style(move |_, st| button::Style {
+                                    background: Some(Background::Color(
+                                        if matches!(st, button::Status::Hovered) {
+                                            p.hover
+                                        } else {
+                                            p.panel
+                                        },
+                                    )),
+                                    text_color: p.text,
+                                    border: border::rounded(6),
+                                    ..Default::default()
+                                }),
+                        );
+                    }
+                    col = col.push(container(r).padding([2, 0]));
+                }
+                Entry::Item(icon, label, msg, danger) => {
+                    let color = if danger { p.red } else { p.text };
+                    let mut r = row![].spacing(10).align_y(Alignment::Center);
+                    if let Some(i) = icon {
+                        r = r.push(icons::icon(i, 16.0, color));
+                    }
+                    r = r.push(text(label).size(ts(14.0)).color(color));
+                    col = col.push(
+                        button(r)
+                            .width(Length::Fill)
+                            .padding([7, 10])
+                            .on_press(msg)
+                            .style(move |_, st| {
+                                let hovered = matches!(st, button::Status::Hovered);
+                                button::Style {
+                                    background: hovered.then(|| {
+                                        Background::Color(if danger { p.red } else { p.accent })
+                                    }),
+                                    text_color: if hovered && !danger { Color::WHITE } else { color },
+                                    border: border::rounded(4),
+                                    ..Default::default()
+                                }
+                            }),
+                    );
+                }
+            }
+        }
+        col.into()
+    }
+
+    fn status_menu(&self) -> Element<'_, Msg> {
+        let p = self.palette;
+        let items = [
+            ("online", "Online", ""),
+            ("idle", "Idle", ""),
+            ("dnd", "Do Not Disturb", "You will not receive desktop notifications"),
+            ("invisible", "Invisible", "You will appear offline"),
+        ];
+        let mut col = Column::new().spacing(2);
+        for (key, label, desc) in items {
+            let dot_color = status_color(if key == "invisible" { "offline" } else { key });
+            let dot = container(Space::new())
+                .width(Length::Fixed(12.0))
+                .height(Length::Fixed(12.0))
+                .style(move |_| container::Style {
+                    background: Some(Background::Color(dot_color)),
+                    border: border::rounded(6),
+                    ..Default::default()
+                });
+            let mut names = Column::new().push(text(label).size(ts(14.0)).color(p.text));
+            if !desc.is_empty() {
+                names = names.push(text(desc).size(ts(12.0)).color(p.muted));
+            }
+            let mut r = row![dot, names.width(Length::Fill)]
+                .spacing(10)
+                .align_y(Alignment::Center);
+            if self.my_status == key {
+                r = r.push(icons::icon(icons::Icon::Check, 16.0, p.text));
+            }
+            col = col.push(
+                button(r)
+                    .width(Length::Fill)
+                    .padding([8, 10])
+                    .on_press(Msg::SetStatus(key.to_string()))
+                    .style(move |_, st| button::Style {
+                        background: matches!(st, button::Status::Hovered)
+                            .then(|| Background::Color(p.accent)),
+                        text_color: p.text,
+                        border: border::rounded(4),
+                        ..Default::default()
+                    }),
+            );
+        }
+        col.into()
+    }
+
+    fn emoji_picker(&self, ch: &str, id: &str) -> Element<'_, Msg> {
+        let p = self.palette;
+        let mut col = Column::new().spacing(2);
+        for chunk in EMOJI_GRID.chunks(8) {
+            let mut r = row![].spacing(2);
+            for e in chunk {
+                r = r.push(
+                    button(text(*e).size(ts(20.0)).center())
+                        .width(Length::Fixed(34.0))
+                        .padding([5, 0])
+                        .on_press(Msg::React(
+                            ch.to_string(),
+                            id.to_string(),
+                            model::Emoji::unicode(e),
+                            true,
+                        ))
+                        .style(move |_, st| button::Style {
+                            background: matches!(st, button::Status::Hovered)
+                                .then(|| Background::Color(p.hover)),
+                            text_color: p.text,
+                            border: border::rounded(6),
+                            ..Default::default()
+                        }),
+                );
+            }
+            col = col.push(r);
+        }
+        col.into()
+    }
+
+    /// The floating toolbar shown over a hovered message.
+    fn hover_bar(&self, m: &Message) -> Element<'_, Msg> {
+        use icons::Icon as I;
+        let p = self.palette;
+        let (ch, id) = (m.channel_id.clone(), m.id.clone());
+        let flat = move |st: button::Status| button::Style {
+            background: matches!(st, button::Status::Hovered).then(|| Background::Color(p.hover)),
+            text_color: p.text,
+            border: border::rounded(4),
+            ..Default::default()
+        };
+        let ic = |icon: I, color: Color, msg: Msg| {
+            button(icons::icon(icon, 18.0, color))
+                .padding(6)
+                .on_press(msg)
+                .style(move |_, st| flat(st))
+        };
+        let mut r = row![].spacing(0).align_y(Alignment::Center);
+        for e in QUICK_EMOJI.iter().take(3) {
+            r = r.push(
+                button(text(*e).size(ts(16.0)).center())
+                    .padding([4, 6])
+                    .on_press(Msg::React(ch.clone(), id.clone(), model::Emoji::unicode(e), true))
+                    .style(move |_, st| flat(st)),
+            );
+        }
+        r = r.push(ic(I::Smile, p.text, Msg::Context(Menu::Emoji(ch.clone(), id.clone()))));
+        r = r.push(ic(I::Reply, p.text, Msg::ReplyTo(ch.clone(), id.clone())));
+        if self.is_me(&m.author.id) {
+            r = r.push(ic(I::Edit, p.text, Msg::EditStart(ch.clone(), id.clone())));
+            r = r.push(ic(I::Trash, p.red, Msg::DeleteMsg(ch.clone(), id.clone())));
+        }
+        r = r.push(ic(I::More, p.text, Msg::Context(Menu::Message(ch, id))));
+        container(r)
+            .padding(2)
+            .style(move |_| container::Style {
+                background: Some(Background::Color(p.panel)),
+                border: Border {
+                    color: p.selected,
+                    width: 1.0,
+                    radius: 6.0.into(),
+                },
+                ..Default::default()
+            })
+            .into()
+    }
+
+    /// "Replying to X" / "Editing message" strip above the input box.
+    fn input_bar(&self, label: String, cancel: Msg) -> Element<'_, Msg> {
+        let p = self.palette;
+        container(
+            container(
+                row![
+                    text(label).size(ts(13.0)).color(p.muted).width(Length::Fill),
+                    button(icons::icon(icons::Icon::Close, 14.0, p.muted))
+                        .padding(4)
+                        .on_press(cancel)
+                        .style(|_, _| button::Style::default()),
+                ]
+                .align_y(Alignment::Center),
+            )
+            .padding([6, 12])
+            .width(Length::Fill)
+            .style(move |_| container::Style {
+                background: Some(Background::Color(p.panel)),
+                border: border::rounded(iced::border::Radius::default().top(8)),
+                ..Default::default()
+            }),
+        )
+        .padding([0, 16])
+        .into()
+    }
+
+    fn profile_layer<'a>(&'a self, pv: &'a ProfileView) -> Element<'a, Msg> {
+        let p = self.palette;
+        let u = &pv.user;
+        let status = if self.is_me(&u.id) {
+            self.my_status.clone()
+        } else {
+            self.presence
+                .get(&u.id)
+                .map(|i| i.status.clone())
+                .unwrap_or_else(|| "offline".into())
+        };
+
+        let accent = pv
+            .data
+            .as_ref()
+            .and_then(|d| d.accent)
+            .map(|c| Color::from_rgb8((c >> 16) as u8, (c >> 8) as u8, c as u8))
+            .unwrap_or(p.accent);
+        let banner_img = pv
+            .data
+            .as_ref()
+            .and_then(|d| d.banner_url.as_ref())
+            .and_then(|u| self.images.get(u));
+        let banner: Element<'_, Msg> = match banner_img {
+            Some(h) => image(h.clone())
+                .width(Length::Fill)
+                .height(Length::Fixed(110.0))
+                .content_fit(iced::ContentFit::Cover)
+                .into(),
+            None => container(Space::new())
+                .width(Length::Fill)
+                .height(Length::Fixed(110.0))
+                .style(bg(accent))
+                .into(),
+        };
+        let big_avatar = container(self.status_avatar(u, 80.0, &status, p.rail))
+            .padding(iced::Padding {
+                top: 68.0,
+                left: 18.0,
+                right: 0.0,
+                bottom: 0.0,
+            });
+        let head = stack![banner, big_avatar].height(Length::Fixed(160.0));
+
+        let info = self.presence.get(&u.id);
+        let mut names = Column::new().spacing(2).push(
+            text(u.display().to_string()).size(ts(22.0)).font(bold()).color(p.header),
+        );
+        let mut line = u.username.clone();
+        if let Some(d) = &pv.data {
+            if !d.pronouns.is_empty() {
+                line = format!("{line} · {}", d.pronouns);
+            }
+        }
+        names = names.push(text(line).size(ts(14.0)).color(p.text));
+        let status_line = if self.is_me(&u.id) {
+            status_label(&self.my_status).to_string()
+        } else {
+            info.map(|i| i.status_text().to_string()).unwrap_or_else(|| "Offline".into())
+        };
+        names = names.push(text(status_line).size(ts(13.0)).color(p.muted));
+        if let Some(a) = info.and_then(|i| i.activity.clone()) {
+            names = names.push(
+                row![
+                    icons::icon(icons::Icon::Game, 15.0, p.green),
+                    text(a).size(ts(13.0)).color(p.green)
+                ]
+                .spacing(6)
+                .align_y(Alignment::Center),
+            );
+        }
+
+        let section = |title: &str, body: Element<'a, Msg>| -> Element<'a, Msg> {
+            column![text(title.to_uppercase()).size(ts(11.0)).font(bold()).color(p.muted), body]
+                .spacing(4)
+                .into()
+        };
+        let mut details = Column::new().spacing(14);
+        match (&pv.data, &pv.error) {
+            (Some(d), _) => {
+                if !d.bio.is_empty() {
+                    details = details.push(section(
+                        "About me",
+                        text(d.bio.clone()).size(ts(14.0)).color(p.text).into(),
+                    ));
+                }
+                if let Some(t) = model::created_at(&u.id) {
+                    details = details.push(section(
+                        "Discord member since",
+                        text(t.format("%b %-d, %Y").to_string()).size(ts(14.0)).color(p.text).into(),
+                    ));
+                }
+                if !d.mutual_servers.is_empty() {
+                    let names: Vec<String> = self
+                        .guilds
+                        .iter()
+                        .filter(|g| d.mutual_servers.contains(&g.id))
+                        .map(|g| g.name.clone())
+                        .collect();
+                    details = details.push(section(
+                        &format!("Mutual servers - {}", d.mutual_servers.len()),
+                        text(names.join(", ")).size(ts(14.0)).color(p.text).into(),
+                    ));
+                }
+                if d.mutual_friends > 0 {
+                    details = details.push(section(
+                        "Mutual friends",
+                        text(d.mutual_friends.to_string()).size(ts(14.0)).color(p.text).into(),
+                    ));
+                }
+                if !d.connections.is_empty() {
+                    let c: Vec<String> =
+                        d.connections.iter().map(|(t, n)| format!("{t}: {n}")).collect();
+                    details = details.push(section(
+                        "Connections",
+                        text(c.join("   ")).size(ts(14.0)).color(p.text).into(),
+                    ));
+                }
+            }
+            (None, Some(e)) => {
+                if let Some(t) = model::created_at(&u.id) {
+                    details = details.push(section(
+                        "Discord member since",
+                        text(t.format("%b %-d, %Y").to_string()).size(ts(14.0)).color(p.text).into(),
+                    ));
+                }
+                details = details.push(
+                    text(format!("Couldn't load the full profile: {e}")).size(ts(12.0)).color(p.muted),
+                );
+            }
+            (None, None) => {
+                details = details.push(text("Loading profile...").size(ts(13.0)).color(p.muted));
+            }
+        }
+
+        let actions = row![
+            button(text("Send Message").size(ts(14.0)).color(Color::WHITE))
+                .padding([8, 16])
+                .on_press(Msg::OpenDm(u.id.clone()))
+                .style(move |_, st| solid_button(p.accent, st)),
+            Space::new().width(Length::Fill),
+            button(text("Close").size(ts(14.0)).color(p.text))
+                .padding([8, 16])
+                .on_press(Msg::CloseProfile)
+                .style(move |_, st| button::Style {
+                    background: Some(Background::Color(if matches!(st, button::Status::Hovered) {
+                        p.hover
+                    } else {
+                        p.selected
+                    })),
+                    text_color: p.text,
+                    border: border::rounded(6),
+                    ..Default::default()
+                }),
+        ];
+
+        let body = container(
+            Column::new()
+                .spacing(14)
+                .push(names)
+                .push(
+                    container(details)
+                        .padding(14)
+                        .width(Length::Fill)
+                        .style(move |_| container::Style {
+                            background: Some(Background::Color(p.panel)),
+                            border: border::rounded(8),
+                            ..Default::default()
+                        }),
+                )
+                .push(actions),
+        )
+        .padding(iced::Padding {
+            top: 6.0,
+            right: 18.0,
+            bottom: 18.0,
+            left: 18.0,
+        });
+
+        let card = mouse_area(
+            container(column![head, body])
+                .width(Length::Fixed(440.0))
+                .style(move |_| container::Style {
+                    background: Some(Background::Color(p.rail)),
+                    border: Border {
+                        color: p.selected,
+                        width: 1.0,
+                        radius: 10.0.into(),
+                    },
+                    ..Default::default()
+                }),
+        )
+        .on_press(Msg::Noop)
+        .on_right_press(Msg::Noop);
+
+        let scrim = mouse_area(
+            container(Space::new())
+                .width(Length::Fill)
+                .height(Length::Fill)
+                .style(bg(Color { a: 0.65, ..Color::BLACK })),
+        )
+        .on_press(Msg::CloseProfile);
+        stack![scrim, container(card).center(Length::Fill)].into()
     }
 }
 
@@ -2903,6 +4098,15 @@ fn app_tile<'a>(name: &str, size: f32) -> Element<'a, Msg> {
             ..Default::default()
         })
         .into()
+}
+
+fn status_label(status: &str) -> &'static str {
+    match status {
+        "idle" => "Idle",
+        "dnd" => "Do Not Disturb",
+        "invisible" => "Invisible",
+        _ => "Online",
+    }
 }
 
 fn status_color(status: &str) -> Color {
@@ -3011,6 +4215,7 @@ fn rail_button<'a>(
     icon: RailIcon,
     selected: bool,
     unread: bool,
+    badge: u32,
     msg: Msg,
 ) -> Element<'a, Msg> {
     let pill_h = if selected {
@@ -3056,8 +4261,39 @@ fn rail_button<'a>(
         }
     });
 
-    row![pill, Space::new().width(Length::Fixed(8.0)), btn]
+    let face: Element<'a, Msg> = if badge > 0 {
+        stack![
+            btn,
+            container(count_badge(p, badge))
+                .width(Length::Fixed(48.0))
+                .height(Length::Fixed(48.0))
+                .align_x(iced::alignment::Horizontal::Right)
+                .align_y(iced::alignment::Vertical::Bottom)
+        ]
+        .into()
+    } else {
+        btn.into()
+    };
+
+    row![pill, Space::new().width(Length::Fixed(8.0)), face]
         .align_y(Alignment::Center)
+        .into()
+}
+
+/// Red pill with an unread/mention count.
+fn count_badge<'a>(p: Palette, n: u32) -> Element<'a, Msg> {
+    let label = if n > 99 { "99+".to_string() } else { n.to_string() };
+    container(text(label).size(ts(11.0)).font(bold()).color(Color::WHITE))
+        .padding([1, 5])
+        .style(move |_| container::Style {
+            background: Some(Background::Color(p.red)),
+            border: Border {
+                color: p.rail,
+                width: 2.0,
+                radius: 10.0.into(),
+            },
+            ..Default::default()
+        })
         .into()
 }
 
@@ -3227,5 +4463,68 @@ mod tests {
         m.author.id = "7".into();
         let _ = app.update(Msg::Gateway(GatewayEvent::MessageCreate(m)));
         assert_eq!(app.typing_text("c1"), "");
+    }
+
+    #[test]
+    fn reaction_events_update_counts_and_mine() {
+        let (mut app, _) = App::new();
+        app.load_demo("guild");
+        let emoji = model::Emoji::unicode("💀");
+        let ev = |user: &str, add: bool| {
+            Msg::Gateway(GatewayEvent::Reaction {
+                channel_id: "chat".into(),
+                message_id: "109".into(),
+                user_id: user.into(),
+                emoji: emoji.clone(),
+                add,
+            })
+        };
+        let count = |app: &App| {
+            app.messages["chat"].iter().find(|m| m.id == "109").unwrap().reactions.iter()
+                .find(|r| r.emoji.name.as_deref() == Some("💀")).map(|r| (r.count, r.me))
+        };
+        assert_eq!(count(&app), Some((2, true)));
+        let _ = app.update(ev("9", true));
+        assert_eq!(count(&app), Some((3, true)));
+        let _ = app.update(ev("1", false)); // me removes mine
+        assert_eq!(count(&app), Some((2, false)));
+        let _ = app.update(ev("9", false));
+        let _ = app.update(ev("8", false));
+        assert_eq!(count(&app), None); // gone at zero
+    }
+
+    #[test]
+    fn dm_mentions_badge_and_mark_read() {
+        let (mut app, _) = App::new();
+        app.load_demo("guild");
+        let m: Message = serde_json::from_value(serde_json::json!({
+            "id": "500", "channel_id": "dm1", "content": "hi",
+            "timestamp": "2026-11-27T01:32:00+00:00",
+            "author": {"id": "3", "username": "tav"}
+        })).unwrap();
+        app.notifications = false;
+        let _ = app.update(Msg::Gateway(GatewayEvent::MessageCreate(m)));
+        assert_eq!(app.mentions.get("dm1"), Some(&1));
+        assert!(app.window_title().starts_with("(1)"));
+        let _ = app.update(Msg::MarkRead("dm1".into()));
+        assert_eq!(app.window_title(), "Discord Lite");
+    }
+
+    #[test]
+    fn closing_a_dm_removes_it_and_status_is_saved_in_state() {
+        let (mut app, _) = App::new();
+        app.load_demo("guild");
+        let n = app.dms.len();
+        let _ = app.update(Msg::DmClosed("dm0".into(), Ok(())));
+        assert_eq!(app.dms.len(), n - 1);
+        let _ = app.update(Msg::SetStatus("dnd".into()));
+        assert_eq!(app.my_status, "dnd");
+    }
+
+    #[test]
+    fn emoji_url_parts() {
+        assert_eq!(model::Emoji::unicode("👍").url_part(), "%F0%9F%91%8D");
+        let custom = model::Emoji { id: Some("12".into()), name: Some("pog".into()) };
+        assert_eq!(custom.url_part(), "pog:12");
     }
 }

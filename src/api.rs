@@ -115,7 +115,66 @@ impl Api {
         Ok(msgs)
     }
 
-    pub async fn send(&self, channel_id: &str, content: &str) -> Result<Message> {
+    /// Send a request that returns no useful body.
+    async fn call(&self, method: reqwest::Method, path: &str, body: Option<serde_json::Value>) -> Result<()> {
+        let mut req = self
+            .client
+            .request(method, format!("{BASE}{path}"))
+            .header("Authorization", &self.token);
+        if let Some(b) = body {
+            req = req.json(&b);
+        }
+        let resp = req.send().await.context("network error")?;
+        let status = resp.status();
+        if status.is_success() {
+            return Ok(());
+        }
+        let body = resp.text().await.unwrap_or_default();
+        Err(match status.as_u16() {
+            403 => anyhow!("No permission (403)"),
+            404 => anyhow!("Not found (404)"),
+            429 => anyhow!("Rate limited, slow down (429)"),
+            code => anyhow!("Discord returned {code}: {}", body.chars().take(160).collect::<String>()),
+        })
+    }
+
+    pub async fn react(&self, channel: &str, msg: &str, emoji: &str, add: bool) -> Result<()> {
+        let m = if add { reqwest::Method::PUT } else { reqwest::Method::DELETE };
+        self.call(m, &format!("/channels/{channel}/messages/{msg}/reactions/{emoji}/@me?location=Message&type=0"), None).await
+    }
+
+    pub async fn delete_message(&self, channel: &str, msg: &str) -> Result<()> {
+        self.call(reqwest::Method::DELETE, &format!("/channels/{channel}/messages/{msg}"), None).await
+    }
+
+    pub async fn edit_message(&self, channel: &str, msg: &str, content: &str) -> Result<()> {
+        self.call(reqwest::Method::PATCH, &format!("/channels/{channel}/messages/{msg}"), Some(serde_json::json!({ "content": content }))).await
+    }
+
+    pub async fn pin(&self, channel: &str, msg: &str) -> Result<()> {
+        self.call(reqwest::Method::PUT, &format!("/channels/{channel}/pins/{msg}"), None).await
+    }
+
+    pub async fn close_dm(&self, channel: &str) -> Result<()> {
+        self.call(reqwest::Method::DELETE, &format!("/channels/{channel}"), None).await
+    }
+
+    pub async fn remove_friend(&self, user: &str) -> Result<()> {
+        self.call(reqwest::Method::DELETE, &format!("/users/@me/relationships/{user}"), None).await
+    }
+
+    pub async fn block(&self, user: &str) -> Result<()> {
+        self.call(reqwest::Method::PUT, &format!("/users/@me/relationships/{user}"), Some(serde_json::json!({ "type": 2 }))).await
+    }
+
+    pub async fn profile(&self, user: &str) -> Result<crate::model::Profile> {
+        let v: serde_json::Value = self
+            .get(&format!("/users/{user}/profile?with_mutual_guilds=true&with_mutual_friends_count=true"))
+            .await?;
+        Ok(crate::model::Profile::from_json(&v))
+    }
+
+    pub async fn send_reply(&self, channel_id: &str, content: &str, reply_to: Option<(&str, Option<&str>)>) -> Result<Message> {
         let nonce = std::time::SystemTime::now()
             .duration_since(std::time::UNIX_EPOCH)
             .map(|d| d.as_millis().to_string())
@@ -124,7 +183,15 @@ impl Api {
             .client
             .post(format!("{BASE}/channels/{channel_id}/messages"))
             .header("Authorization", &self.token)
-            .json(&serde_json::json!({ "content": content, "nonce": nonce }))
+            .json(&{
+                let mut body = serde_json::json!({ "content": content, "nonce": nonce });
+                if let Some((id, guild)) = reply_to {
+                    body["message_reference"] = serde_json::json!({
+                        "message_id": id, "channel_id": channel_id, "guild_id": guild
+                    });
+                }
+                body
+            })
             .send()
             .await
             .context("network error")?;
