@@ -14,6 +14,26 @@ pub struct Config {
     pub plugins: Vec<String>,
     #[serde(default)]
     pub plugin_settings: std::collections::HashMap<String, String>,
+    #[serde(default = "one")]
+    pub ui_scale: f32,
+    #[serde(default = "one")]
+    pub text_scale: f32,
+    #[serde(default = "sidebar_w")]
+    pub sidebar_w: f32,
+    #[serde(default = "right_w")]
+    pub right_w: f32,
+}
+
+fn one() -> f32 {
+    1.0
+}
+
+fn sidebar_w() -> f32 {
+    240.0
+}
+
+fn right_w() -> f32 {
+    300.0
 }
 
 impl Default for Config {
@@ -24,6 +44,10 @@ impl Default for Config {
             theme: default_theme(),
             plugins: Vec::new(),
             plugin_settings: Default::default(),
+            ui_scale: 1.0,
+            text_scale: 1.0,
+            sidebar_w: 240.0,
+            right_w: 300.0,
         }
     }
 }

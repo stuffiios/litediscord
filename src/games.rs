@@ -14,6 +14,8 @@ pub struct Detected {
     pub name: String,
     pub app_id: Option<String>,
     pub icon_url: Option<String>,
+    /// Full path of the running program, used to pull its icon when Discord has none.
+    pub exe_path: Option<String>,
 }
 
 #[derive(Debug, Clone)]
@@ -37,6 +39,7 @@ impl Entry {
                 )),
                 _ => None,
             },
+            exe_path: None,
         }
     }
 }
@@ -57,6 +60,29 @@ const GENERIC: &[&str] = &[
 /// (process name lowercase, display name, is_game)
 const BUILTIN: &[(&str, &str, bool)] = &[
     ("code.exe", "Visual Studio Code", false),
+    ("devenv.exe", "Visual Studio", false),
+    ("idea64.exe", "IntelliJ IDEA", false),
+    ("pycharm64.exe", "PyCharm", false),
+    ("rustrover64.exe", "RustRover", false),
+    ("notion.exe", "Notion", false),
+    ("figma.exe", "Figma", false),
+    ("telegram.exe", "Telegram", false),
+    ("whatsapp.exe", "WhatsApp", false),
+    ("obsidian.exe", "Obsidian", false),
+    ("postman.exe", "Postman", false),
+    ("premiere pro.exe", "Adobe Premiere Pro", false),
+    ("afterfx.exe", "Adobe After Effects", false),
+    ("resolve.exe", "DaVinci Resolve", false),
+    ("unity.exe", "Unity", false),
+    ("godot.exe", "Godot Engine", false),
+    ("aseprite.exe", "Aseprite", false),
+    ("fl64.exe", "FL Studio", false),
+    ("ableton live 12 suite.exe", "Ableton Live", false),
+    ("winword.exe", "Microsoft Word", false),
+    ("excel.exe", "Microsoft Excel", false),
+    ("powerpnt.exe", "Microsoft PowerPoint", false),
+    ("musicbee.exe", "MusicBee", false),
+    ("foobar2000.exe", "foobar2000", false),
     ("spotify.exe", "Spotify", false),
     ("vlc.exe", "VLC media player", false),
     ("obs64.exe", "OBS Studio", false),
@@ -230,10 +256,12 @@ fn scan(local: &Table) -> Option<Detected> {
             .and_then(|v| pick(v, &path))
             .or_else(|| detect.and_then(|t| t.get(&name)).and_then(|v| pick(v, &path)));
         if let Some(e) = hit {
+            let mut d = e.detected();
+            d.exe_path = process.exe().map(|x| x.to_string_lossy().to_string());
             if e.is_game {
-                return Some(e.detected());
+                return Some(d);
             }
-            app.get_or_insert_with(|| e.detected());
+            app.get_or_insert(d);
         }
     }
     app

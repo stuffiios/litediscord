@@ -1,6 +1,7 @@
 #![cfg_attr(all(not(debug_assertions), target_os = "windows"), windows_subsystem = "windows")]
 
 mod api;
+mod appicon;
 mod config;
 mod games;
 mod gateway;
@@ -17,7 +18,7 @@ use gateway::{GatewayCommand, GatewayEvent};
 use iced::widget::image::Handle;
 use iced::widget::scrollable::Viewport;
 use iced::widget::{
-    Column, Space, stack, button, checkbox, column, container, image, rich_text, row, scrollable, span,
+    Column, Space, mouse_area, slider, stack, button, checkbox, column, container, image, rich_text, row, scrollable, span,
     text, text_input,
 };
 use iced::{
@@ -27,9 +28,18 @@ use iced::{
 use markdown::Block;
 use model::{CH_CATEGORY, Channel, Guild, GuildEmoji, Message, PresenceInfo, User, snowflake};
 use std::collections::{HashMap, HashSet};
+use std::path::PathBuf;
+use std::sync::atomic::{AtomicU32, Ordering};
 use std::time::{Duration, Instant};
 use theme::{NamedTheme, Palette};
 use tokio::sync::mpsc;
+
+/// Text size multiplier, applied to every text through `ts()`.
+static TEXT_SCALE: AtomicU32 = AtomicU32::new(0x3f80_0000); // 1.0
+
+fn ts(v: f32) -> f32 {
+    f32::from_bits(TEXT_SCALE.load(Ordering::Relaxed)) * v
+}
 
 const MAX_CACHED_MESSAGES: usize = 2000;
 const MAX_MEDIA_CACHED: usize = 40;
@@ -41,6 +51,7 @@ fn main() -> iced::Result {
         .subscription(App::subscription)
         .theme(|_: &App| Theme::Dark)
         .title(|_: &App| "Discord Lite".to_string())
+        .scale_factor(|app: &App| app.ui_scale)
         .window_size((1150.0, 720.0));
     #[cfg(windows)]
     let app = app.default_font(Font::with_name("Segoe UI"));
@@ -58,6 +69,28 @@ enum Phase {
 enum Section {
     Home,
     Guild(String),
+}
+
+#[derive(Debug, Clone, Copy, PartialEq)]
+enum Panel {
+    Sidebar,
+    Right,
+}
+
+#[derive(Debug, Clone, Copy)]
+struct Drag {
+    panel: Panel,
+    anchor: Option<f32>,
+    start: f32,
+}
+
+/// New width of a panel while its edge is dragged.
+fn drag_width(panel: Panel, start: f32, anchor: f32, x: f32) -> f32 {
+    let delta = x - anchor;
+    match panel {
+        Panel::Sidebar => (start + delta).clamp(180.0, 420.0),
+        Panel::Right => (start - delta).clamp(220.0, 520.0),
+    }
 }
 
 #[derive(Debug, Clone, Copy, PartialEq)]
@@ -105,6 +138,15 @@ enum Msg {
     Gateway(GatewayEvent),
     GameTick(Option<games::Detected>),
     DetectableLoaded(Option<Vec<u8>>),
+    AppIcon(String, Option<PathBuf>),
+    DragStart(Panel),
+    DragMove(f32),
+    DragEnd,
+    UiScalePreview(f32),
+    UiScaleApply,
+    TextScale(f32),
+    SaveLayout,
+    ResetLayout,
     FriendsLoaded(Result<Vec<(u8, User)>, String>),
     SetHomeTab(HomeTab),
     ShowFriends,
@@ -181,6 +223,14 @@ struct App {
     plugin_filter: String,
     owners: HashMap<String, String>,
     presence: HashMap<String, PresenceInfo>,
+    ui_scale: f32,
+    ui_scale_pending: f32,
+    text_scale: f32,
+    sidebar_w: f32,
+    right_w: f32,
+    drag: Option<Drag>,
+    app_icons: HashMap<String, Handle>,
+    app_icons_pending: HashSet<String>,
     friends: Vec<User>,
     pending: Vec<(u8, User)>,
     blocked: Vec<User>,
@@ -246,6 +296,7 @@ impl App {
             .map(|t| t.palette)
             .unwrap_or(Palette::DISCORD);
 
+        TEXT_SCALE.store(cfg.text_scale.clamp(0.7, 1.8).to_bits(), Ordering::Relaxed);
         let mut app = App {
             phase: Phase::Login,
             token_input: String::new(),
@@ -285,6 +336,14 @@ impl App {
             plugin_filter: String::new(),
             owners: HashMap::new(),
             presence: HashMap::new(),
+            ui_scale: cfg.ui_scale.clamp(0.6, 2.0),
+            ui_scale_pending: cfg.ui_scale.clamp(0.6, 2.0),
+            text_scale: cfg.text_scale.clamp(0.7, 1.8),
+            sidebar_w: cfg.sidebar_w.clamp(180.0, 420.0),
+            right_w: cfg.right_w.clamp(220.0, 520.0),
+            drag: None,
+            app_icons: HashMap::new(),
+            app_icons_pending: HashSet::new(),
             friends: Vec::new(),
             pending: Vec::new(),
             blocked: Vec::new(),
@@ -388,6 +447,7 @@ impl App {
             name: "Void Stranger".into(),
             app_id: None,
             icon_url: None,
+            exe_path: None,
         });
 
         let msg = |v: serde_json::Value| -> Message { serde_json::from_value(v).unwrap() };
@@ -442,6 +502,13 @@ impl App {
                 self.section = Section::Home;
                 self.show_friends = true;
             }
+            "appearance" => {
+                self.settings_open = true;
+                self.settings_tab = SettingsTab::Appearance;
+                self.sidebar_w = 300.0;
+                self.text_scale = 1.15;
+                TEXT_SCALE.store(1.15f32.to_bits(), Ordering::Relaxed);
+            }
             "pending" => {
                 self.enabled.insert("platform_indicators".into());
                 self.section = Section::Home;
@@ -495,6 +562,10 @@ impl App {
                 v
             },
             plugin_settings: self.plugin_settings.clone(),
+            ui_scale: self.ui_scale,
+            text_scale: self.text_scale,
+            sidebar_w: self.sidebar_w,
+            right_w: self.right_w,
         });
     }
 
@@ -1005,7 +1076,75 @@ impl App {
                     if let Some(url) = self.game.as_ref().and_then(|g| g.icon_url.clone()) {
                         return self.want_images(vec![url]);
                     }
+                    // No Discord icon: pull it from the program itself.
+                    if let Some(path) = self.game.as_ref().and_then(|g| g.exe_path.clone()) {
+                        if !self.app_icons.contains_key(&path)
+                            && self.app_icons_pending.insert(path.clone())
+                        {
+                            return Task::perform(
+                                async move {
+                                    let r = appicon::extract(path.clone()).await;
+                                    (path, r)
+                                },
+                                |(p, r)| Msg::AppIcon(p, r),
+                            );
+                        }
+                    }
                 }
+            }
+            Msg::AppIcon(path, file) => {
+                if let Some(f) = file {
+                    self.app_icons.insert(path, Handle::from_path(f));
+                }
+            }
+            Msg::DragStart(panel) => {
+                let start = match panel {
+                    Panel::Sidebar => self.sidebar_w,
+                    Panel::Right => self.right_w,
+                };
+                self.drag = Some(Drag {
+                    panel,
+                    anchor: None,
+                    start,
+                });
+            }
+            Msg::DragMove(x) => {
+                if let Some(d) = self.drag {
+                    match d.anchor {
+                        None => self.drag = Some(Drag { anchor: Some(x), ..d }),
+                        Some(a) => {
+                            let w = drag_width(d.panel, d.start, a, x);
+                            match d.panel {
+                                Panel::Sidebar => self.sidebar_w = w,
+                                Panel::Right => self.right_w = w,
+                            }
+                        }
+                    }
+                }
+            }
+            Msg::DragEnd => {
+                if self.drag.take().is_some() {
+                    self.save_config();
+                }
+            }
+            Msg::UiScalePreview(v) => self.ui_scale_pending = v,
+            Msg::UiScaleApply => {
+                self.ui_scale = self.ui_scale_pending;
+                self.save_config();
+            }
+            Msg::TextScale(v) => {
+                self.text_scale = v;
+                TEXT_SCALE.store(v.to_bits(), Ordering::Relaxed);
+            }
+            Msg::SaveLayout => self.save_config(),
+            Msg::ResetLayout => {
+                self.ui_scale = 1.0;
+                self.ui_scale_pending = 1.0;
+                self.text_scale = 1.0;
+                TEXT_SCALE.store(1.0f32.to_bits(), Ordering::Relaxed);
+                self.sidebar_w = 240.0;
+                self.right_w = 300.0;
+                self.save_config();
             }
             Msg::DetectableLoaded(bytes) => {
                 if let Some(b) = bytes {
@@ -1180,6 +1319,17 @@ impl App {
                 );
             }
         }
+        if self.drag.is_some() {
+            subs.push(iced::event::listen_with(|event, _status, _window| match event {
+                iced::Event::Mouse(iced::mouse::Event::CursorMoved { position }) => {
+                    Some(Msg::DragMove(position.x))
+                }
+                iced::Event::Mouse(iced::mouse::Event::ButtonReleased(
+                    iced::mouse::Button::Left,
+                )) => Some(Msg::DragEnd),
+                _ => None,
+            }));
+        }
         if !self.typing.is_empty() {
             subs.push(iced::time::every(Duration::from_secs(1)).map(|_| Msg::Tick));
         }
@@ -1192,11 +1342,17 @@ impl App {
         let p = self.palette;
         match self.phase {
             Phase::Login => self.login_view(),
-            Phase::Loading => container(text("Connecting to Discord...").size(20).color(p.text))
+            Phase::Loading => container(text("Connecting to Discord...").size(ts(20.0)).color(p.text))
                 .center(Length::Fill)
                 .style(bg(p.chat))
                 .into(),
-            Phase::Ready => row![self.rail(), self.sidebar(), self.main_pane()].into(),
+            Phase::Ready => row![
+                self.rail(),
+                self.sidebar(),
+                self.divider(Panel::Sidebar),
+                self.main_pane()
+            ]
+            .into(),
         }
     }
 
@@ -1205,10 +1361,10 @@ impl App {
         let mut card = Column::new()
             .spacing(14)
             .width(Length::Fixed(440.0))
-            .push(text("Discord Lite").size(28).font(bold()).color(p.header))
+            .push(text("Discord Lite").size(ts(28.0)).font(bold()).color(p.header))
             .push(
                 text("Paste your account token to sign in.")
-                    .size(14)
+                    .size(ts(14.0))
                     .color(p.muted),
             )
             .push(
@@ -1234,7 +1390,7 @@ impl App {
             );
 
         if let Some(e) = &self.error {
-            card = card.push(text(e.clone()).size(14).color(p.red));
+            card = card.push(text(e.clone()).size(ts(14.0)).color(p.red));
         }
 
         card = card.push(
@@ -1243,7 +1399,7 @@ impl App {
                  Discord's Terms of Service and can get the account disabled. Never share your \
                  token with anyone.",
             )
-            .size(12)
+            .size(ts(12.0))
             .color(p.muted),
         );
 
@@ -1254,6 +1410,20 @@ impl App {
         }))
         .center(Length::Fill)
         .style(bg(p.chat))
+        .into()
+    }
+
+    /// A thin strip you can drag to resize the panel next to it.
+    fn divider(&self, panel: Panel) -> Element<'_, Msg> {
+        let p = self.palette;
+        mouse_area(
+            container(Space::new())
+                .width(Length::Fixed(5.0))
+                .height(Length::Fill)
+                .style(bg(p.rail)),
+        )
+        .on_press(Msg::DragStart(panel))
+        .interaction(iced::mouse::Interaction::ResizingHorizontally)
         .into()
     }
 
@@ -1316,7 +1486,7 @@ impl App {
             Section::Guild(id) => self.guild_sidebar(id),
         };
         container(column![body, self.user_panel()])
-            .width(Length::Fixed(240.0))
+            .width(Length::Fixed(self.sidebar_w))
             .height(Length::Fill)
             .style(bg(p.sidebar))
             .into()
@@ -1328,7 +1498,7 @@ impl App {
             text_input("Find or start a conversation", &self.dm_filter)
                 .on_input(Msg::DmFilter)
                 .padding(8)
-                .size(14)
+                .size(ts(14.0))
                 .style(input_style(p)),
         )
         .padding([10, 10]);
@@ -1336,7 +1506,7 @@ impl App {
         let sel = self.show_friends;
         let color = if sel { p.header } else { p.muted };
         let friends_btn = container(
-            button(text("Friends").size(16).color(color))
+            button(text("Friends").size(ts(16.0)).color(color))
                 .width(Length::Fill)
                 .padding([10, 12])
                 .on_press(Msg::ShowFriends)
@@ -1344,7 +1514,7 @@ impl App {
         )
         .padding([0, 8]);
 
-        let label = container(text("Direct Messages").size(13).color(p.muted)).padding([14, 16]);
+        let label = container(text("Direct Messages").size(ts(13.0)).color(p.muted)).padding([14, 16]);
 
         let f = self.dm_filter.to_lowercase();
         let items: Vec<Element<'_, Msg>> = self
@@ -1380,8 +1550,8 @@ impl App {
                             items.push(
                                 button(
                                     row![
-                                        text(arrow).size(11).color(p.muted),
-                                        text(name).size(13).font(bold()).color(p.muted),
+                                        text(arrow).size(ts(11.0)).color(p.muted),
+                                        text(name).size(ts(13.0)).font(bold()).color(p.muted),
                                     ]
                                     .spacing(6)
                                     .align_y(Alignment::Center),
@@ -1405,10 +1575,10 @@ impl App {
                     }
                 }
             }
-            None => items.push(text("Loading channels...").size(13).color(p.muted).into()),
+            None => items.push(text("Loading channels...").size(ts(13.0)).color(p.muted).into()),
         }
 
-        let header = container(text(name).size(16).font(bold()).color(p.header))
+        let header = container(text(name).size(ts(16.0)).font(bold()).color(p.header))
             .padding([14, 16])
             .width(Length::Fill)
             .style(move |_| container::Style {
@@ -1453,7 +1623,7 @@ impl App {
         let selected = self.current.as_ref().is_some_and(|cur| cur.id == c.id);
         let unread = self.unread_channels.contains(&c.id);
         let color = if selected || unread { p.header } else { p.muted };
-        let mut t = text(format!("# {}", c.label())).size(16).color(color);
+        let mut t = text(format!("# {}", c.label())).size(ts(16.0)).color(color);
         if unread && !selected {
             t = t.font(bold());
         }
@@ -1470,7 +1640,7 @@ impl App {
         let selected = self.current.as_ref().is_some_and(|cur| cur.id == c.id);
         let unread = self.unread_channels.contains(&c.id);
         let color = if selected || unread { p.header } else { p.muted };
-        let mut t = text(c.label()).size(16).color(color);
+        let mut t = text(c.label()).size(ts(16.0)).color(color);
         if unread && !selected {
             t = t.font(bold());
         }
@@ -1504,7 +1674,7 @@ impl App {
         };
         let mut names = Column::new().push(name_row);
         if let Some(s) = subtitle {
-            names = names.push(text(s).size(12).color(p.muted));
+            names = names.push(text(s).size(ts(12.0)).color(p.muted));
         }
         button(row![face, names].spacing(10).align_y(Alignment::Center))
             .width(Length::Fill)
@@ -1574,7 +1744,12 @@ impl App {
             Some((format!("Playing {custom}"), None))
         } else if self.report_games {
             self.game.as_ref().map(|g| {
-                let icon = g.icon_url.as_ref().and_then(|u| self.images.get(u)).cloned();
+                let icon = g
+                    .icon_url
+                    .as_ref()
+                    .and_then(|u| self.images.get(u))
+                    .or_else(|| g.exe_path.as_ref().and_then(|p| self.app_icons.get(p)))
+                    .cloned();
                 (format!("Playing {}", g.name), icon)
             })
         } else {
@@ -1584,27 +1759,33 @@ impl App {
         let subtitle: Element<'_, Msg> = match playing {
             Some((label, icon)) => {
                 let mut r = row![].spacing(5).align_y(Alignment::Center);
-                if let Some(h) = icon {
-                    r = r.push(
-                        image(h)
-                            .width(Length::Fixed(16.0))
-                            .height(Length::Fixed(16.0))
-                            .border_radius(4.0),
-                    );
+                // Always show something: the real icon, or a lettered tile.
+                match icon {
+                    Some(h) => {
+                        r = r.push(
+                            image(h)
+                                .width(Length::Fixed(16.0))
+                                .height(Length::Fixed(16.0))
+                                .border_radius(4.0),
+                        );
+                    }
+                    None => {
+                        r = r.push(app_tile(label.trim_start_matches("Playing "), 16.0));
+                    }
                 }
-                r.push(text(label).size(12).color(p.green)).into()
+                r.push(text(label).size(ts(12.0)).color(p.green)).into()
             }
             None => text(if connected {
                 "Online".to_string()
             } else {
                 self.gw_status.clone()
             })
-            .size(12)
+            .size(ts(12.0))
             .color(p.muted)
             .into(),
         };
 
-        let info = column![text(name).size(14).font(bold()).color(p.header), subtitle]
+        let info = column![text(name).size(ts(14.0)).font(bold()).color(p.header), subtitle]
             .spacing(2)
             .width(Length::Fill);
 
@@ -1617,7 +1798,7 @@ impl App {
         let top = row![
             face,
             info,
-            button(text("Settings").size(12).color(p.text))
+            button(text("Settings").size(ts(12.0)).color(p.text))
                 .padding([5, 9])
                 .on_press(Msg::OpenSettings)
                 .style(move |_, status| {
@@ -1656,7 +1837,7 @@ impl App {
         let p = self.palette;
         let tab = |label: &'static str, t: HomeTab| {
             let sel = self.home_tab == t;
-            button(text(label).size(15).color(if sel { p.header } else { p.muted }))
+            button(text(label).size(ts(15.0)).color(if sel { p.header } else { p.muted }))
                 .padding([4, 12])
                 .on_press(Msg::SetHomeTab(t))
                 .style(move |_, st| {
@@ -1678,7 +1859,7 @@ impl App {
 
         let header = container(
             row![
-                text("Friends").size(16).font(bold()).color(p.header),
+                text("Friends").size(ts(16.0)).font(bold()).color(p.header),
                 tab("Online", HomeTab::Online),
                 tab("All", HomeTab::All),
                 tab("Pending", HomeTab::Pending),
@@ -1704,8 +1885,8 @@ impl App {
                 row![
                     self.avatar(u, 36.0),
                     column![
-                        text(u.display().to_string()).size(16).font(bold()).color(p.header),
-                        text(sub.to_string()).size(13).color(p.muted),
+                        text(u.display().to_string()).size(ts(16.0)).font(bold()).color(p.header),
+                        text(sub.to_string()).size(ts(13.0)).color(p.muted),
                     ]
                     .spacing(1),
                 ]
@@ -1721,13 +1902,13 @@ impl App {
             HomeTab::Pending => {
                 list = list.push(
                     container(
-                        text(format!("Pending - {}", self.pending.len())).size(13).color(p.muted),
+                        text(format!("Pending - {}", self.pending.len())).size(ts(13.0)).color(p.muted),
                     )
                     .padding([8, 0]),
                 );
                 if self.pending.is_empty() {
                     list = list.push(
-                        text("There are no pending friend requests.").size(14).color(p.muted),
+                        text("There are no pending friend requests.").size(ts(14.0)).color(p.muted),
                     );
                 }
                 for (kind, u) in &self.pending {
@@ -1742,12 +1923,12 @@ impl App {
             HomeTab::Blocked => {
                 list = list.push(
                     container(
-                        text(format!("Blocked - {}", self.blocked.len())).size(13).color(p.muted),
+                        text(format!("Blocked - {}", self.blocked.len())).size(ts(13.0)).color(p.muted),
                     )
                     .padding([8, 0]),
                 );
                 if self.blocked.is_empty() {
-                    list = list.push(text("You haven't blocked anyone.").size(14).color(p.muted));
+                    list = list.push(text("You haven't blocked anyone.").size(ts(14.0)).color(p.muted));
                 }
                 for u in &self.blocked {
                     list = list.push(plain_row(u, "Blocked"));
@@ -1767,7 +1948,7 @@ impl App {
                 } else {
                     format!("All friends - {}", shown.len())
                 };
-                list = list.push(container(text(title).size(13).color(p.muted)).padding([8, 0]));
+                list = list.push(container(text(title).size(ts(13.0)).color(p.muted)).padding([8, 0]));
                 if shown.is_empty() {
                     list = list.push(
                         text(if self.friends.is_empty() {
@@ -1775,7 +1956,7 @@ impl App {
                         } else {
                             "Nobody is online right now."
                         })
-                        .size(14)
+                        .size(ts(14.0))
                         .color(p.muted),
                     );
                 }
@@ -1788,8 +1969,8 @@ impl App {
                             info.map(|i| i.status_text()).unwrap_or("Offline").to_string()
                         });
                     let mut name_row = row![
-                        text(u.display().to_string()).size(16).font(bold()).color(p.header),
-                        text(u.username.clone()).size(13).color(p.muted),
+                        text(u.display().to_string()).size(ts(16.0)).font(bold()).color(p.header),
+                        text(u.username.clone()).size(ts(13.0)).color(p.muted),
                     ]
                     .spacing(8)
                     .align_y(Alignment::Center);
@@ -1800,10 +1981,10 @@ impl App {
                     }
                     let content = row![
                         self.status_avatar(u, 36.0, status, p.chat),
-                        column![name_row, text(sub).size(13).color(p.muted)]
+                        column![name_row, text(sub).size(ts(13.0)).color(p.muted)]
                             .spacing(1)
                             .width(Length::Fill),
-                        text("Message").size(13).color(p.muted),
+                        text("Message").size(ts(13.0)).color(p.muted),
                     ]
                     .spacing(12)
                     .align_y(Alignment::Center);
@@ -1824,10 +2005,7 @@ impl App {
             }
         }
 
-        let divider = container(Space::new())
-            .width(Length::Fixed(1.0))
-            .height(Length::Fill)
-            .style(bg(p.rail));
+        let divider = self.divider(Panel::Right);
         let body = row![
             scrollable(list).width(Length::Fill).height(Length::Fill),
             divider,
@@ -1846,7 +2024,7 @@ impl App {
         let p = self.palette;
         let mut col = Column::new()
             .spacing(12)
-            .push(text("Active Now").size(20).font(bold()).color(p.header));
+            .push(text("Active Now").size(ts(20.0)).font(bold()).color(p.header));
 
         let active: Vec<(&User, &PresenceInfo)> = self
             .friends
@@ -1862,9 +2040,9 @@ impl App {
         if active.is_empty() {
             col = col.push(
                 column![
-                    text("It's quiet for now...").size(16).font(bold()).color(p.header),
+                    text("It's quiet for now...").size(ts(16.0)).font(bold()).color(p.header),
                     text("When a friend starts an activity, like playing a game, we'll show it here!")
-                        .size(13)
+                        .size(ts(13.0))
                         .color(p.muted),
                 ]
                 .spacing(6),
@@ -1876,9 +2054,9 @@ impl App {
                     row![
                         self.status_avatar(u, 40.0, &info.status, p.sidebar),
                         column![
-                            text(u.display().to_string()).size(15).font(bold()).color(p.header),
+                            text(u.display().to_string()).size(ts(15.0)).font(bold()).color(p.header),
                             text(info.activity.clone().unwrap_or_default())
-                                .size(13)
+                                .size(ts(13.0))
                                 .color(p.muted),
                         ]
                         .spacing(2),
@@ -1897,7 +2075,7 @@ impl App {
         }
 
         container(col)
-            .width(Length::Fixed(300.0))
+            .width(Length::Fixed(self.right_w))
             .height(Length::Fill)
             .padding(20)
             .into()
@@ -1931,16 +2109,16 @@ impl App {
             .unwrap_or_default();
         container(
             row![
-                container(text("->").size(16).font(bold()).color(p.green))
+                container(text("->").size(ts(16.0)).font(bold()).color(p.green))
                     .width(Length::Fixed(40.0))
                     .center_x(Length::Fixed(40.0)),
                 row![
                     text(m.author.display().to_string())
-                        .size(16)
+                        .size(ts(16.0))
                         .font(bold())
                         .color(p.header),
-                    text(" joined the server.").size(16).color(p.muted),
-                    text(format!("   {stamp}")).size(12).color(p.muted),
+                    text(" joined the server.").size(ts(16.0)).color(p.muted),
+                    text(format!("   {stamp}")).size(ts(12.0)).color(p.muted),
                 ]
                 .align_y(Alignment::Center),
             ]
@@ -1956,7 +2134,7 @@ impl App {
         let Some(ch) = &self.current else {
             return container(
                 text("Select a channel to start chatting")
-                    .size(18)
+                    .size(ts(18.0))
                     .color(p.muted),
             )
             .center(Length::Fill)
@@ -1969,7 +2147,7 @@ impl App {
         } else {
             format!("# {}", ch.label())
         };
-        let header = container(text(title.clone()).size(16).font(bold()).color(p.header))
+        let header = container(text(title.clone()).size(ts(16.0)).font(bold()).color(p.header))
             .padding([14, 16])
             .width(Length::Fill)
             .style(move |_| container::Style {
@@ -1990,11 +2168,11 @@ impl App {
                     col = col.push(
                         column![
                             text(format!("Welcome to {title}!"))
-                                .size(26)
+                                .size(ts(26.0))
                                 .font(bold())
                                 .color(p.header),
                             text("This is the beginning of the conversation.")
-                                .size(14)
+                                .size(ts(14.0))
                                 .color(p.muted),
                         ]
                         .spacing(6)
@@ -2002,7 +2180,7 @@ impl App {
                     );
                 } else if self.loading_older.contains(&ch.id) {
                     col = col.push(
-                        container(text("Loading older messages...").size(13).color(p.muted))
+                        container(text("Loading older messages...").size(ts(13.0)).color(p.muted))
                             .center_x(Length::Fill)
                             .padding(8),
                     );
@@ -2057,7 +2235,7 @@ impl App {
                 .on_input(Msg::InputChanged)
                 .on_submit(Msg::Send)
                 .padding(14)
-                .size(16)
+                .size(ts(16.0))
                 .style(input_style(p)),
         )
         .padding([0, 16]);
@@ -2066,10 +2244,10 @@ impl App {
 
         let mut col = Column::new().push(header).push(body);
         if let Some(e) = &self.chat_error {
-            col = col.push(container(text(e.clone()).size(13).color(p.red)).padding([4, 16]));
+            col = col.push(container(text(e.clone()).size(ts(13.0)).color(p.red)).padding([4, 16]));
         }
         col = col.push(input).push(
-            container(text(typing_line).size(12).color(p.muted))
+            container(text(typing_line).size(ts(12.0)).color(p.muted))
                 .padding([2, 16])
                 .height(Length::Fixed(22.0)),
         );
@@ -2179,17 +2357,17 @@ impl App {
                 .unwrap_or_default();
             let mut head = row![
                 text(m.author.display().to_string())
-                    .size(15)
+                    .size(ts(15.0))
                     .font(bold())
                     .color(p.header),
-                text(stamp).size(11).color(p.muted),
+                text(stamp).size(ts(11.0)).color(p.muted),
             ]
             .spacing(8)
             .align_y(Alignment::Center);
             if self.on("show_me_your_name") && m.author.display() != m.author.username {
                 head = head.push(
                     text(format!("({})", m.author.username))
-                        .size(11)
+                        .size(ts(11.0))
                         .color(p.muted),
                 );
             }
@@ -2212,7 +2390,7 @@ impl App {
                 }
             }
             if m.deleted {
-                head = head.push(text("(deleted)").size(11).color(p.red));
+                head = head.push(text("(deleted)").size(ts(11.0)).color(p.red));
             }
             body = body.push(head);
         }
@@ -2221,7 +2399,7 @@ impl App {
             match block {
                 Block::Text(spans) => {
                     if !spans.is_empty() {
-                        body = body.push(self.rich(&spans, 16.0));
+                        body = body.push(self.rich(&spans, ts(16.0)));
                     }
                 }
                 Block::Quote(spans) => {
@@ -2231,14 +2409,14 @@ impl App {
                                 .width(Length::Fixed(4.0))
                                 .height(Length::Fill)
                                 .style(bg(p.selected)),
-                            self.rich(&spans, 16.0),
+                            self.rich(&spans, ts(16.0)),
                         ]
                         .spacing(10),
                     );
                 }
                 Block::Code(code) => {
                     body = body.push(
-                        container(text(code).font(Font::MONOSPACE).size(13).color(p.text))
+                        container(text(code).font(Font::MONOSPACE).size(ts(13.0)).color(p.text))
                             .padding(8)
                             .width(Length::Fill)
                             .style(move |_| container::Style {
@@ -2255,7 +2433,7 @@ impl App {
             }
         }
         if m.edited_timestamp.is_some() && !m.content.is_empty() {
-            body = body.push(text("(edited)").size(10).color(p.muted));
+            body = body.push(text("(edited)").size(ts(10.0)).color(p.muted));
         }
 
         for a in &m.attachments {
@@ -2275,7 +2453,7 @@ impl App {
                         body = body.push(
                             container(
                                 text(format!("Loading {}...", a.filename))
-                                    .size(12)
+                                    .size(ts(12.0))
                                     .color(p.muted),
                             )
                             .width(Length::Fixed(w))
@@ -2288,7 +2466,7 @@ impl App {
                 }
             } else {
                 body = body.push(
-                    button(text(a.filename.clone()).size(14).color(p.link))
+                    button(text(a.filename.clone()).size(ts(14.0)).color(p.link))
                         .padding([8, 12])
                         .on_press(Msg::OpenLink(a.url.clone()))
                         .style(move |_, _| button::Style {
@@ -2317,8 +2495,8 @@ impl App {
                 chips = chips.push(
                     container(
                         row![
-                            text(label).size(14).color(p.text),
-                            text(r.count.to_string()).size(13).color(if mine {
+                            text(label).size(ts(14.0)).color(p.text),
+                            text(r.count.to_string()).size(ts(13.0)).color(if mine {
                                 lighten(p.accent)
                             } else {
                                 p.muted
@@ -2372,8 +2550,8 @@ impl App {
                     row![
                         Space::new().width(Length::Fixed(54.0)),
                         face,
-                        text(format!("@{who}")).size(13).font(bold()).color(p.muted),
-                        text(preview).size(13).color(p.muted),
+                        text(format!("@{who}")).size(ts(13.0)).font(bold()).color(p.muted),
+                        text(preview).size(ts(13.0)).color(p.muted),
                     ]
                     .spacing(6)
                     .align_y(Alignment::Center),
@@ -2398,7 +2576,7 @@ impl App {
         let p = self.palette;
         let tab_btn = |label: &'static str, tab: SettingsTab| {
             let selected = self.settings_tab == tab;
-            button(text(label).size(14).color(if selected { p.header } else { p.muted }))
+            button(text(label).size(ts(14.0)).color(if selected { p.header } else { p.muted }))
                 .padding([8, 14])
                 .on_press(Msg::SetTab(tab))
                 .style(move |_, status| {
@@ -2420,9 +2598,9 @@ impl App {
 
         let header = container(
             row![
-                text("Settings").size(18).font(bold()).color(p.header),
+                text("Settings").size(ts(18.0)).font(bold()).color(p.header),
                 Space::new().width(Length::Fill),
-                button(text("Close").size(13).color(Color::WHITE))
+                button(text("Close").size(ts(13.0)).color(Color::WHITE))
                     .padding([6, 14])
                     .on_press(Msg::CloseSettings)
                     .style(move |_, s| solid_button(p.accent, s)),
@@ -2467,9 +2645,48 @@ impl App {
 
     fn appearance_tab(&self) -> Element<'_, Msg> {
         let p = self.palette;
+        let pct = |v: f32| format!("{}%", (v * 100.0).round() as i32);
         let mut col = Column::new()
             .spacing(6)
-            .push(text("Color theme").size(14).font(bold()).color(p.header));
+            .push(text("Size and layout").size(ts(14.0)).font(bold()).color(p.header))
+            .push(
+                row![
+                    text("Text size").size(ts(14.0)).color(p.text).width(Length::Fixed(110.0)),
+                    slider(0.7..=1.6, self.text_scale, Msg::TextScale)
+                        .step(0.05_f32)
+                        .on_release(Msg::SaveLayout)
+                        .width(Length::Fixed(260.0)),
+                    text(pct(self.text_scale)).size(ts(13.0)).color(p.muted),
+                ]
+                .spacing(12)
+                .align_y(Alignment::Center),
+            )
+            .push(
+                row![
+                    text("Interface size").size(ts(14.0)).color(p.text).width(Length::Fixed(110.0)),
+                    slider(0.7..=1.6, self.ui_scale_pending, Msg::UiScalePreview)
+                        .step(0.05_f32)
+                        .on_release(Msg::UiScaleApply)
+                        .width(Length::Fixed(260.0)),
+                    text(pct(self.ui_scale_pending)).size(ts(13.0)).color(p.muted),
+                ]
+                .spacing(12)
+                .align_y(Alignment::Center),
+            )
+            .push(
+                text("Drag the thin edge between panels to make the side panels wider or narrower. \
+                      Interface size applies when you let go of the slider.")
+                    .size(ts(12.0))
+                    .color(p.muted),
+            )
+            .push(
+                button(text("Reset size and layout").size(ts(13.0)).color(Color::WHITE))
+                    .padding([6, 12])
+                    .on_press(Msg::ResetLayout)
+                    .style(move |_, st| solid_button(p.accent, st)),
+            )
+            .push(Space::new().height(Length::Fixed(14.0)))
+            .push(text("Color theme").size(ts(14.0)).font(bold()).color(p.header));
         for t in &self.themes {
             let selected = t.name == self.theme_name;
             let pal = t.palette;
@@ -2497,10 +2714,10 @@ impl App {
                         swatch(pal.sidebar),
                         swatch(pal.chat),
                         swatch(pal.accent),
-                        text(t.name.clone()).size(14).color(p.text),
+                        text(t.name.clone()).size(ts(14.0)).color(p.text),
                         Space::new().width(Length::Fill),
                         text(if selected { "Selected" } else { "" })
-                            .size(12)
+                            .size(ts(12.0))
                             .color(p.green),
                     ]
                     .spacing(8)
@@ -2538,11 +2755,11 @@ impl App {
             .push(Space::new().height(Length::Fixed(10.0)))
             .push(
                 row![
-                    button(text("Open themes folder").size(13).color(Color::WHITE))
+                    button(text("Open themes folder").size(ts(13.0)).color(Color::WHITE))
                         .padding([6, 12])
                         .on_press(Msg::OpenThemesFolder)
                         .style(move |_, s| solid_button(p.accent, s)),
-                    button(text("Reload themes").size(13).color(Color::WHITE))
+                    button(text("Reload themes").size(ts(13.0)).color(Color::WHITE))
                         .padding([6, 12])
                         .on_press(Msg::ReloadThemes)
                         .style(move |_, s| solid_button(p.accent, s)),
@@ -2555,7 +2772,7 @@ impl App {
                      themes folder, then press Reload. CSS themes are imported by reading their \
                      color variables, so layout-changing CSS is ignored.",
                 )
-                .size(12)
+                .size(ts(12.0))
                 .color(p.muted),
             );
         col.into()
@@ -2568,9 +2785,9 @@ impl App {
 
         let mut col = Column::new().spacing(8).push(
             row![
-                text("Plugins").size(14).font(bold()).color(p.header),
+                text("Plugins").size(ts(14.0)).font(bold()).color(p.header),
                 text(format!("{enabled_count} enabled, all off by default"))
-                    .size(12)
+                    .size(ts(12.0))
                     .color(p.muted),
             ]
             .spacing(10)
@@ -2596,7 +2813,7 @@ impl App {
                     .on_toggle(move |v| Msg::TogglePlugin(id.clone(), v))
                     .text_size(15),
             );
-            card = card.push(text(info.desc).size(12).color(p.muted));
+            card = card.push(text(info.desc).size(ts(12.0)).color(p.muted));
             if let (true, Some(hint)) = (on, info.setting) {
                 let sid = info.id.to_string();
                 let mut input = text_input(hint, self.setting(info.id))
@@ -2629,7 +2846,7 @@ impl App {
                  so they can't run here. Useful ones are reimplemented in Rust instead. A disabled \
                  plugin is skipped entirely.",
             )
-            .size(12)
+            .size(ts(12.0))
             .color(p.muted),
         );
         col.into()
@@ -2643,12 +2860,12 @@ impl App {
             .map(|u| format!("Signed in as {} ({})", u.display(), u.username))
             .unwrap_or_default();
         column![
-            text(name).size(14).color(p.text),
+            text(name).size(ts(14.0)).color(p.text),
             checkbox(self.report_games)
                 .label("Share game activity (Playing ...)")
                 .on_toggle(Msg::ToggleGames)
                 .text_size(14),
-            button(text("Log out").size(13).color(Color::WHITE))
+            button(text("Log out").size(ts(13.0)).color(Color::WHITE))
                 .padding([6, 14])
                 .on_press(Msg::Logout)
                 .style(move |_, s| solid_button(p.red, s)),
@@ -2672,6 +2889,20 @@ fn bold() -> Font {
         weight: Weight::Bold,
         ..Font::DEFAULT
     }
+}
+
+/// Colored lettered square used when an app has no icon we could find.
+fn app_tile<'a>(name: &str, size: f32) -> Element<'a, Msg> {
+    let color = avatar_color(name);
+    let letter: String = name.chars().next().unwrap_or('?').to_uppercase().collect();
+    container(text(letter).size(size * 0.62).color(Color::WHITE))
+        .center(Length::Fixed(size))
+        .style(move |_| container::Style {
+            background: Some(Background::Color(color)),
+            border: border::rounded(4),
+            ..Default::default()
+        })
+        .into()
 }
 
 fn status_color(status: &str) -> Color {
@@ -2799,7 +3030,7 @@ fn rail_button<'a>(
         });
 
     let face: Element<'a, Msg> = match icon {
-        RailIcon::Text(label) => container(text(label).size(15).color(if selected {
+        RailIcon::Text(label) => container(text(label).size(ts(15.0)).color(if selected {
             Color::WHITE
         } else {
             p.text
@@ -2840,7 +3071,7 @@ fn day_divider<'a>(p: Palette, label: &str) -> Element<'a, Msg> {
     container(
         row![
             line(),
-            text(label.to_string()).size(12).font(bold()).color(p.muted),
+            text(label.to_string()).size(ts(12.0)).font(bold()).color(p.muted),
             line()
         ]
         .spacing(8)
@@ -2885,6 +3116,30 @@ mod tests {
             })
             .collect();
         assert_eq!(names, ["welcome", "[Text]", "memes", "general"]);
+    }
+
+    #[test]
+    fn dragging_resizes_and_clamps() {
+        assert_eq!(drag_width(Panel::Sidebar, 240.0, 100.0, 140.0), 280.0);
+        assert_eq!(drag_width(Panel::Sidebar, 240.0, 100.0, 900.0), 420.0);
+        assert_eq!(drag_width(Panel::Right, 300.0, 800.0, 750.0), 350.0);
+        assert_eq!(drag_width(Panel::Right, 300.0, 800.0, 1200.0), 220.0);
+    }
+
+    #[test]
+    fn drag_messages_update_width_and_scale_applies() {
+        let mut app = app_with_messages(1..=1);
+        let _ = app.update(Msg::DragStart(Panel::Sidebar));
+        let _ = app.update(Msg::DragMove(100.0)); // first move sets the anchor
+        assert_eq!(app.sidebar_w, 240.0);
+        let _ = app.update(Msg::DragMove(130.0));
+        assert_eq!(app.sidebar_w, 270.0);
+        let _ = app.update(Msg::DragEnd);
+        assert!(app.drag.is_none());
+        let _ = app.update(Msg::TextScale(1.5));
+        assert_eq!(ts(10.0), 15.0);
+        let _ = app.update(Msg::ResetLayout);
+        assert_eq!((app.sidebar_w, ts(10.0)), (240.0, 10.0));
     }
 
     #[test]
