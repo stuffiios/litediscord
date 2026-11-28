@@ -188,6 +188,7 @@ enum Menu {
     /// channel id, message id
     Message(String, String),
     Emoji(String, String),
+    ComposerEmoji,
     Dm(Channel),
     User(User),
     Guild(String),
@@ -291,6 +292,10 @@ enum Msg {
     ApplyRpc,
     GuildInfoLoaded(String, Option<model::GuildInfo>),
     ToggleMembers,
+    ToggleMessageSearch,
+    MessageSearchChanged(String),
+    InsertComposerEmoji(String),
+    LoadMoreSearchHistory,
     OpenSwitcher,
     SwitcherInput(String),
     SwitcherGo(Target),
@@ -369,6 +374,7 @@ struct App {
 
     input: String,
     chat_error: Option<String>,
+    message_search: Option<String>,
 
     gw: Option<mpsc::Sender<GatewayCommand>>,
     gw_status: String,
@@ -532,6 +538,7 @@ impl App {
             exhausted: HashSet::new(),
             input: String::new(),
             chat_error: None,
+            message_search: None,
             gw: None,
             gw_status: "Connecting...".into(),
             game: None,
@@ -1425,6 +1432,7 @@ impl App {
                 self.dms.clear();
                 self.messages.clear();
                 self.exhausted.clear();
+                self.message_search = None;
                 self.loading_older.clear();
                 self.current = None;
                 self.gw = None;
@@ -1495,6 +1503,9 @@ impl App {
                 self.settings_open = false;
                 self.show_friends = false;
                 self.mark_read(&ch.id);
+                if self.current.as_ref().is_none_or(|current| current.id != ch.id) {
+                    self.message_search = None;
+                }
                 self.reply_to = None;
                 if self.editing.take().is_some() {
                     self.input.clear();
@@ -1581,6 +1592,12 @@ impl App {
             }
 
             Msg::InputChanged(v) => self.input = v,
+            Msg::InsertComposerEmoji(emoji) => {
+                self.popup = None;
+                if self.current.is_some() {
+                    self.input.push_str(&emoji);
+                }
+            }
             Msg::Send => {
                 let content = self.input.trim().to_string();
                 let has_files = !self.staged.is_empty() && self.editing.is_none();
@@ -2198,6 +2215,7 @@ impl App {
                     self.mark_read(&id);
                     if self.current.as_ref().is_some_and(|c| c.id == id) {
                         self.current = None;
+                        self.message_search = None;
                         self.show_friends = true;
                     }
                 }
@@ -2360,6 +2378,26 @@ impl App {
                 }
             }
             Msg::ToggleMembers => self.show_members = !self.show_members,
+            Msg::ToggleMessageSearch => {
+                self.message_search = if self.message_search.is_some() {
+                    None
+                } else {
+                    Some(String::new())
+                };
+            }
+            Msg::MessageSearchChanged(query) => {
+                if let Some(search) = &mut self.message_search {
+                    *search = query;
+                }
+            }
+            Msg::LoadMoreSearchHistory => {
+                if let Some(channel) = &self.current {
+                    let id = channel.id.clone();
+                    if !self.loading_older.contains(&id) && !self.exhausted.contains(&id) {
+                        return self.load_older(&id);
+                    }
+                }
+            }
             Msg::OpenSwitcher => {
                 if self.phase == Phase::Ready {
                     self.popup = None;
@@ -3527,6 +3565,13 @@ impl App {
                     }),
             );
         }
+        let search_open = self.message_search.is_some();
+        head_row = head_row.push(
+            button(text(if search_open { "Close search" } else { "Search" }).size(ts(13.0)))
+                .padding([5, 8])
+                .on_press(Msg::ToggleMessageSearch)
+                .style(self.sidebar_button_style(search_open, p.text)),
+        );
         let header = container(head_row)
             .padding([14, 16])
             .width(Length::Fill)
@@ -3540,11 +3585,13 @@ impl App {
                 ..Default::default()
             });
 
+        let needle = self.message_search.as_deref().unwrap_or("").trim().to_lowercase();
+        let filtering = !needle.is_empty();
         let body: Element<'_, Msg> = match self.messages.get(&ch.id) {
             Some(list) => {
                 let mut col = Column::new().spacing(2).padding([8, 16]);
 
-                if self.exhausted.contains(&ch.id) {
+                if !filtering && self.exhausted.contains(&ch.id) {
                     col = col.push(
                         column![
                             text(format!("Welcome to {title}!"))
@@ -3569,6 +3616,9 @@ impl App {
                 let now = Local::now();
                 let mut prev: Option<&Message> = None;
                 for m in list {
+                    if filtering && !message_matches(m, &needle) {
+                        continue;
+                    }
                     let time = m.local_time();
                     let day_changed = match (prev.and_then(|p| p.local_time()), time) {
                         (Some(a), Some(b)) => a.date_naive() != b.date_naive(),
@@ -3580,7 +3630,7 @@ impl App {
                             col = col.push(day_divider(p, &model::day_label(t)));
                         }
                     }
-                    let group_start = day_changed
+                    let group_start = filtering || day_changed
                         || m.referenced_message.is_some()
                         || match prev {
                             None => true,
@@ -3597,12 +3647,15 @@ impl App {
                     col = col.push(self.message_view(m, group_start, &now));
                     prev = Some(m);
                 }
-                scrollable(col)
-                    .anchor_bottom()
-                    .on_scroll(Msg::Scrolled)
-                    .height(Length::Fill)
-                    .width(Length::Fill)
-                    .into()
+                if filtering && prev.is_none() {
+                    col = col.push(text("No matches in loaded history.").size(ts(14.0)).color(p.muted));
+                }
+                let history = scrollable(col).height(Length::Fill).width(Length::Fill);
+                if filtering {
+                    history.into()
+                } else {
+                    history.anchor_bottom().on_scroll(Msg::Scrolled).into()
+                }
             }
             None => container(text("Loading messages...").color(p.muted))
                 .center(Length::Fill)
@@ -3641,6 +3694,10 @@ impl App {
                 solid_button(p.accent, status)
             }
         });
+        let emoji_button = button(icons::icon(icons::Icon::Smile, 20.0, p.muted))
+            .padding(6)
+            .on_press(Msg::Context(Menu::ComposerEmoji))
+            .style(self.sidebar_button_style(false, p.text));
         let mut composer = Column::new();
         if !self.staged.is_empty() {
             let mut chips = iced::widget::Row::new().spacing(8);
@@ -3688,7 +3745,7 @@ impl App {
             );
         }
         composer = composer.push(
-            container(row![plus, field, send].spacing(8).align_y(Alignment::Center))
+            container(row![plus, field, emoji_button, send].spacing(8).align_y(Alignment::Center))
                 .padding([4, 8])
                 .style(move |_| container::Style {
                 background: Some(Background::Color(p.panel)),
@@ -3704,7 +3761,27 @@ impl App {
 
         let typing_line = self.typing_text(&ch.id);
 
-        let mut col = Column::new().push(header).push(body);
+        let mut col = Column::new().push(header);
+        if let Some(query) = &self.message_search {
+            let search = text_input("Search loaded history by text or author", query)
+                .on_input(Msg::MessageSearchChanged)
+                .padding(8)
+                .size(ts(14.0))
+                .style(input_style(p));
+            let mut controls = row![search].spacing(8).align_y(Alignment::Center);
+            let has_history = self.messages.get(&ch.id).is_some_and(|list| !list.is_empty());
+            if self.api.is_some() && has_history && !self.exhausted.contains(&ch.id) {
+                let loading = self.loading_older.contains(&ch.id);
+                controls = controls.push(
+                    button(text(if loading { "Loading…" } else { "Load older" }).size(ts(13.0)))
+                        .padding(8)
+                        .on_press_maybe((!loading).then_some(Msg::LoadMoreSearchHistory))
+                        .style(self.sidebar_button_style(false, p.text)),
+                );
+            }
+            col = col.push(container(controls).padding([8, 16]));
+        }
+        col = col.push(body);
         if let Some(e) = &self.chat_error {
             col = col.push(container(text(e.clone()).size(ts(13.0)).color(p.red)).padding([4, 16]));
         }
@@ -4854,7 +4931,7 @@ impl App {
                     item(I::Copy, "Copy Channel ID", Msg::CopyText(c.id.clone())),
                 ]
             }
-            Menu::Status | Menu::Emoji(..) => vec![],
+            Menu::Status | Menu::Emoji(..) | Menu::ComposerEmoji => vec![],
         }
     }
 
@@ -4863,7 +4940,7 @@ impl App {
         let row_h = ts(14.0) * 1.3 + 14.0 + 2.0;
         match menu {
             Menu::Status => (270.0, 4.0 * (ts(14.0) * 1.3 + ts(12.0) * 1.3 + 22.0) + 24.0),
-            Menu::Emoji(..) => (8.0 * 38.0 + 32.0, 5.0 * 38.0 + 32.0),
+            Menu::Emoji(..) | Menu::ComposerEmoji => (8.0 * 38.0 + 32.0, 5.0 * 38.0 + 32.0),
             other => {
                 let mut h = 16.0;
                 for e in self.entries(other) {
@@ -4903,7 +4980,10 @@ impl App {
         let (w, _) = self.menu_size(&pop.menu);
         let content: Element<'_, Msg> = match &pop.menu {
             Menu::Status => self.status_menu(),
-            Menu::Emoji(ch, id) => self.emoji_picker(ch, id),
+            Menu::Emoji(ch, id) => self.emoji_picker(|emoji| {
+                Msg::React(ch.clone(), id.clone(), model::Emoji::unicode(emoji), true)
+            }),
+            Menu::ComposerEmoji => self.emoji_picker(|emoji| Msg::InsertComposerEmoji(emoji.into())),
             other => self.entries_menu(self.entries(other)),
         };
         let positioned = container(self.menu_box(content, w))
@@ -5041,7 +5121,7 @@ impl App {
         col.into()
     }
 
-    fn emoji_picker(&self, ch: &str, id: &str) -> Element<'_, Msg> {
+    fn emoji_picker(&self, pick: impl Fn(&str) -> Msg) -> Element<'_, Msg> {
         let p = self.palette;
         let mut col = Column::new().spacing(2);
         for chunk in EMOJI_GRID.chunks(8) {
@@ -5051,12 +5131,7 @@ impl App {
                     button(container(self.emoji_el(e, ts(26.0))).center_x(Length::Fill))
                         .width(Length::Fixed(34.0))
                         .padding([5, 0])
-                        .on_press(Msg::React(
-                            ch.to_string(),
-                            id.to_string(),
-                            model::Emoji::unicode(e),
-                            true,
-                        ))
+                        .on_press(pick(e))
                         .style(move |_, st| button::Style {
                             background: matches!(st, button::Status::Hovered)
                                 .then(|| Background::Color(p.hover)),
@@ -5441,6 +5516,12 @@ fn solid_button(color: Color, status: button::Status) -> button::Style {
     }
 }
 
+fn message_matches(message: &Message, needle: &str) -> bool {
+    message.content.to_lowercase().contains(needle)
+        || message.author.display().to_lowercase().contains(needle)
+        || message.author.username.to_lowercase().contains(needle)
+}
+
 fn initials(name: &str) -> String {
     let s: String = name
         .split_whitespace()
@@ -5718,6 +5799,25 @@ mod tests {
         app.messages
             .insert("c1".into(), ids.map(|i| msg(i, &format!("m{i}"))).collect());
         app
+    }
+
+    #[test]
+    fn message_search_matches_content_display_name_and_username() {
+        let mut message = msg(1, "Release Notes");
+        message.author.global_name = Some("Test Member".into());
+        message.author.username = "MemberExample".into();
+        assert!(message_matches(&message, "release notes"));
+        assert!(message_matches(&message, "test member"));
+        assert!(message_matches(&message, "memberexample"));
+        assert!(!message_matches(&message, "unrelated"));
+    }
+
+    #[test]
+    fn composer_picker_appends_emoji_to_the_current_draft() {
+        let mut app = app_with_messages(1..=1);
+        app.input = "Hello ".into();
+        let _ = app.update(Msg::InsertComposerEmoji("👋".into()));
+        assert_eq!(app.input, "Hello 👋");
     }
 
     #[test]
