@@ -400,6 +400,7 @@ struct App {
     gw_status: String,
 
     game: Option<games::Detected>,
+    game_started: Option<Instant>,
     report_games: bool,
 
     unread_channels: HashSet<String>,
@@ -564,6 +565,7 @@ impl App {
             gw: None,
             gw_status: "Connecting...".into(),
             game: None,
+            game_started: None,
             report_games: cfg.report_games,
             unread_channels: HashSet::new(),
             unread_guilds: HashSet::new(),
@@ -2012,25 +2014,36 @@ impl App {
 
             Msg::GameTick(game) => {
                 if game != self.game {
+                    let previous = self.game.as_ref().map(|game| game.name.as_str());
+                    let next = game.as_ref().map(|game| game.name.as_str());
+                    if previous != next {
+                        self.game_started = next.map(|_| Instant::now());
+                    }
                     self.game = game;
                     self.send_activity();
-                    if let Some(url) = self.game.as_ref().and_then(|g| g.icon_url.clone()) {
-                        return self.want_images(vec![url]);
+
+                    let url = self.game.as_ref().and_then(|game| game.icon_url.clone());
+                    let path = self.game.as_ref().and_then(|game| game.exe_path.clone());
+                    let mut tasks = Vec::new();
+                    if let Some(url) = url {
+                        tasks.push(self.want_images(vec![url]));
                     }
-                    // No Discord icon: pull it from the program itself.
-                    if let Some(path) = self.game.as_ref().and_then(|g| g.exe_path.clone()) {
+                    // Try the executable even if a CDN icon is listed, in case that artwork
+                    // is unavailable or slow to load.
+                    if let Some(path) = path {
                         if !self.app_icons.contains_key(&path)
                             && self.app_icons_pending.insert(path.clone())
                         {
-                            return Task::perform(
+                            tasks.push(Task::perform(
                                 async move {
-                                    let r = appicon::extract(path.clone()).await;
-                                    (path, r)
+                                    let result = appicon::extract(path.clone()).await;
+                                    (path, result)
                                 },
-                                |(p, r)| Msg::AppIcon(p, r),
-                            );
+                                |(path, result)| Msg::AppIcon(path, result),
+                            ));
                         }
                     }
+                    return Task::batch(tasks);
                 }
             }
             Msg::AppIcon(path, file) => {
@@ -3165,6 +3178,33 @@ impl App {
         .into()
     }
 
+    fn current_activity(&self) -> Option<(&str, Option<&games::Detected>)> {
+        let custom = self.setting("custom_rpc").trim();
+        if self.on("custom_rpc") && !custom.is_empty() {
+            Some((custom, None))
+        } else if self.report_games {
+            self.game.as_ref().map(|game| (game.name.as_str(), Some(game)))
+        } else {
+            None
+        }
+    }
+
+    fn activity_icon(&self, name: &str, detected: Option<&games::Detected>, size: f32) -> Element<'_, Msg> {
+        let handle = detected.and_then(|game| {
+            game.icon_url.as_ref().and_then(|url| self.images.get(url))
+                .or_else(|| game.exe_path.as_ref().and_then(|path| self.app_icons.get(path)))
+        });
+        match handle {
+            Some(handle) => image(handle.clone())
+                .width(Length::Fixed(size))
+                .height(Length::Fixed(size))
+                .content_fit(iced::ContentFit::Contain)
+                .border_radius(6.0)
+                .into(),
+            None => app_tile(name, size),
+        }
+    }
+
     fn user_panel(&self) -> Element<'_, Msg> {
         let p = self.palette;
         let name = self
@@ -3174,43 +3214,14 @@ impl App {
             .unwrap_or_default();
         let connected = self.gw.is_some();
 
-        let custom = self.setting("custom_rpc").trim().to_string();
-        let playing: Option<(String, Option<Handle>)> = if self.on("custom_rpc") && !custom.is_empty()
-        {
-            Some((format!("Playing {custom}"), None))
-        } else if self.report_games {
-            self.game.as_ref().map(|g| {
-                let icon = g
-                    .icon_url
-                    .as_ref()
-                    .and_then(|u| self.images.get(u))
-                    .or_else(|| g.exe_path.as_ref().and_then(|p| self.app_icons.get(p)))
-                    .cloned();
-                (format!("Playing {}", g.name), icon)
-            })
-        } else {
-            None
-        };
-
-        let subtitle: Element<'_, Msg> = match playing {
-            Some((label, icon)) => {
-                let mut r = row![].spacing(5).align_y(Alignment::Center);
-                // Always show something: the real icon, or a lettered tile.
-                match icon {
-                    Some(h) => {
-                        r = r.push(
-                            image(h)
-                                .width(Length::Fixed(16.0))
-                                .height(Length::Fixed(16.0))
-                                .border_radius(4.0),
-                        );
-                    }
-                    None => {
-                        r = r.push(app_tile(label.trim_start_matches("Playing "), 16.0));
-                    }
-                }
-                r.push(text(label).size(ts(12.0)).color(p.green)).into()
-            }
+        let subtitle: Element<'_, Msg> = match self.current_activity() {
+            Some((name, detected)) => row![
+                self.activity_icon(name, detected, 16.0),
+                text(format!("Playing {name}")).size(ts(12.0)).color(p.green),
+            ]
+            .spacing(5)
+            .align_y(Alignment::Center)
+            .into(),
             None => text(if connected {
                 status_label(&self.my_status).to_string()
             } else {
@@ -5206,7 +5217,11 @@ impl App {
     fn menu_size(&self, menu: &Menu) -> (f32, f32) {
         let row_h = ts(14.0) * 1.3 + 14.0 + 2.0;
         match menu {
-            Menu::Status => (270.0, 4.0 * (ts(14.0) * 1.3 + ts(12.0) * 1.3 + 22.0) + 24.0),
+            Menu::Status => {
+                let rows = 4.0 * (ts(14.0) * 1.3 + ts(12.0) * 1.3 + 22.0);
+                let activity = if self.current_activity().is_some() { 84.0 } else { 0.0 };
+                (270.0, rows + activity + 24.0)
+            }
             Menu::Emoji(..) | Menu::ComposerEmoji => (8.0 * 38.0 + 32.0, 5.0 * 38.0 + 32.0),
             other => {
                 let mut h = 16.0;
@@ -5351,6 +5366,38 @@ impl App {
             ("invisible", "Invisible", "You will appear offline"),
         ];
         let mut col = Column::new().spacing(2);
+        if let Some((name, detected)) = self.current_activity() {
+            let mut details = column![
+                text("Playing").size(ts(11.0)).color(p.muted),
+                text(name.to_owned()).size(ts(15.0)).font(bold()).color(p.header)
+                    .wrapping(iced::widget::text::Wrapping::None),
+            ]
+            .spacing(3);
+            if let (Some(_), Some(start)) = (detected, self.game_started) {
+                let elapsed = start.elapsed().as_secs();
+                details = details.push(
+                    text(format!("{}:{:02} elapsed", elapsed / 60, elapsed % 60))
+                        .size(ts(11.0))
+                        .color(p.green),
+                );
+            }
+            let activity = row![
+                self.activity_icon(name, detected, 46.0),
+                container(details).width(Length::Fill).clip(true),
+            ]
+            .spacing(10)
+            .align_y(Alignment::Center);
+            col = col.push(
+                container(activity)
+                    .padding(10)
+                    .width(Length::Fill)
+                    .style(move |_| container::Style {
+                        background: Some(Background::Color(p.panel)),
+                        border: border::rounded(8),
+                        ..Default::default()
+                    }),
+            );
+        }
         for (key, label, desc) in items {
             let dot_color = status_color(if key == "invisible" { "offline" } else { key });
             let dot = container(Space::new())

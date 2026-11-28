@@ -121,3 +121,10 @@ Voice needs Discord's voice gateway, UDP audio, Opus, and Discord's end-to-end e
 - Show short group timestamps and the full date and time on hover.
 - Wrap reaction chips on narrow chats, add a reaction picker button, and render custom reactions as static emoji images with a text fallback.
 - Added unit tests for sidebar sizing and reaction URL generation. Windows visual verification is pending.
+
+
+## Detected app activity card
+
+- The account menu shows the current detected app with a larger icon and elapsed time. The account strip uses the same icon lookup.
+- Use Discord application artwork when available, then locally extracted executable artwork, then a letter tile. Extraction works even when the app has a CDN icon URL that fails to load.
+- Windows activity card verification is pending.
