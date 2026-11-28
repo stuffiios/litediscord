@@ -93,3 +93,10 @@ Voice needs Discord's voice gateway, UDP audio, Opus, and Discord's end-to-end e
 - Added DAVE negotiation, MLS group updates, and encrypted Opus media using davey. A voice connection waits for usable encryption keys before reporting ready or sending microphone audio.
 - Windows applies the embedded icon to the main window for taskbar and Alt+Tab. A resource-compiler error now fails the build.
 - Validation pending: Windows compilation, taskbar icon on a fresh launch, and two-way audio with a participant joining and leaving.
+
+
+## Windows notification badge and compact layout
+
+- Added a taskbar overlay for unread DMs and mentions, including counts up to 99+ and clearing when those conversations are read or the user logs out.
+- Added a compact layout preset and an active DM call panel with mute, deafen, and disconnect controls.
+- Windows build and live checks pending.

@@ -54,6 +54,8 @@ static CURSOR_Y: AtomicU32 = AtomicU32::new(0);
 static WIN_W: AtomicU32 = AtomicU32::new(0x4490_c000); // 1150.0
 static WIN_H: AtomicU32 = AtomicU32::new(0x4434_0000); // 720.0
 static FOCUSED: AtomicBool = AtomicBool::new(true);
+#[cfg(windows)]
+static TASKBAR_COUNT: AtomicU32 = AtomicU32::new(0);
 
 const RAIL_WIDTH: f32 = 64.0;
 const DIVIDER_WIDTH: f32 = 5.0;
@@ -90,7 +92,11 @@ fn track_events(
         iced::Event::Window(iced::window::Event::FileDropped(path)) => {
             return Some(Msg::FileDropped(path));
         }
-        iced::Event::Window(iced::window::Event::Focused) => FOCUSED.store(true, Ordering::Relaxed),
+        iced::Event::Window(iced::window::Event::Focused) => {
+            FOCUSED.store(true, Ordering::Relaxed);
+            #[cfg(windows)]
+            return Some(Msg::RefreshTaskbarBadge);
+        }
         iced::Event::Window(iced::window::Event::Unfocused) => {
             FOCUSED.store(false, Ordering::Relaxed)
         }
@@ -235,6 +241,8 @@ enum Msg {
     WindowResized,
     #[cfg(windows)]
     WindowOpened(iced::window::Id),
+    #[cfg(windows)]
+    RefreshTaskbarBadge,
     TokenChanged(String),
     RememberToggled(bool),
     Login,
@@ -265,6 +273,7 @@ enum Msg {
     TextScale(f32),
     SaveLayout,
     ResetLayout,
+    CompactLayout,
     FriendsLoaded(Result<Vec<(u8, User)>, String>),
     SetHomeTab(HomeTab),
     ShowFriends,
@@ -360,6 +369,8 @@ struct PendingUpload {
 
 struct App {
     phase: Phase,
+    #[cfg(windows)]
+    window_id: Option<iced::window::Id>,
     token_input: String,
     remember: bool,
     error: Option<String>,
@@ -527,6 +538,8 @@ impl App {
         TEXT_SCALE.store(cfg.text_scale.clamp(0.7, 1.8).to_bits(), Ordering::Relaxed);
         let mut app = App {
             phase: Phase::Login,
+            #[cfg(windows)]
+            window_id: None,
             token_input: String::new(),
             remember: cfg.token.is_some(),
             error: None,
@@ -1351,8 +1364,12 @@ impl App {
         task
     }
 
+    fn notification_count(&self) -> u32 {
+        self.mentions.values().copied().fold(0, u32::saturating_add)
+    }
+
     fn window_title(&self) -> String {
-        let n: u32 = self.mentions.values().sum();
+        let n = self.notification_count();
         if n > 0 {
             format!("({n}) Discord Lite")
         } else {
@@ -1381,12 +1398,42 @@ impl App {
     // ---- update --------------------------------------------------------------------
 
     fn update(&mut self, msg: Msg) -> Task<Msg> {
+        #[cfg(windows)]
+        let previous = self.notification_count();
+        let task = self.handle_message(msg);
+        #[cfg(windows)]
+        if self.notification_count() != previous {
+            return Task::batch([task, self.refresh_taskbar_badge()]);
+        }
+        task
+    }
+
+    #[cfg(windows)]
+    fn refresh_taskbar_badge(&self) -> Task<Msg> {
+        TASKBAR_COUNT.store(self.notification_count(), Ordering::Relaxed);
+        if let Some(id) = self.window_id {
+            iced::window::run(id, |window| {
+                window_icon::set_badge(window, TASKBAR_COUNT.load(Ordering::Relaxed));
+            })
+            .map(|()| Msg::Noop)
+        } else {
+            Task::none()
+        }
+    }
+
+    fn handle_message(&mut self, msg: Msg) -> Task<Msg> {
         match msg {
             Msg::WindowResized => {}
             #[cfg(windows)]
             Msg::WindowOpened(id) => {
-                return iced::window::run(id, window_icon::apply).map(|()| Msg::Noop);
+                self.window_id = Some(id);
+                return Task::batch([
+                    iced::window::run(id, window_icon::apply).map(|()| Msg::Noop),
+                    self.refresh_taskbar_badge(),
+                ]);
             }
+            #[cfg(windows)]
+            Msg::RefreshTaskbarBadge => return self.refresh_taskbar_badge(),
             Msg::TokenChanged(t) => self.token_input = t,
             Msg::RememberToggled(v) => self.remember = v,
             Msg::Login => {
@@ -1448,6 +1495,8 @@ impl App {
                 self.gw = None;
                 self.unread_channels.clear();
                 self.unread_guilds.clear();
+                self.mentions.clear();
+                self.guild_mentions.clear();
             }
 
             Msg::SelectHome | Msg::ShowFriends => {
@@ -1503,7 +1552,7 @@ impl App {
                         .is_some_and(|c| self.channels[&id].iter().any(|g| g.id == c.id));
                     if viewing && !in_guild {
                         if let Some(c) = first {
-                            return self.update(Msg::SelectChannel(c));
+                            return self.handle_message(Msg::SelectChannel(c));
                         }
                     }
                 }
@@ -2020,6 +2069,13 @@ impl App {
                 TEXT_SCALE.store(v.to_bits(), Ordering::Relaxed);
             }
             Msg::SaveLayout => self.save_config(),
+            Msg::CompactLayout => {
+                self.text_scale = 0.90;
+                TEXT_SCALE.store(self.text_scale.to_bits(), Ordering::Relaxed);
+                self.sidebar_w = 244.0;
+                self.right_w = 248.0;
+                self.save_config();
+            }
             Msg::ResetLayout => {
                 self.ui_scale = 1.0;
                 self.ui_scale_pending = 1.0;
@@ -2071,7 +2127,7 @@ impl App {
                     })
                     .cloned();
                 if let Some(c) = existing {
-                    return self.update(Msg::SelectChannel(c));
+                    return self.handle_message(Msg::SelectChannel(c));
                 }
                 if let Some(api) = self.api.clone() {
                     return Task::perform(
@@ -2442,14 +2498,14 @@ impl App {
             Msg::SwitcherGo(target) => {
                 self.switcher = None;
                 match target {
-                    Target::Guild(g) => return self.update(Msg::SelectGuild(g)),
+                    Target::Guild(g) => return self.handle_message(Msg::SelectGuild(g)),
                     Target::Channel(Some(g), c) => {
                         self.section = Section::Guild(g);
-                        return self.update(Msg::SelectChannel(c));
+                        return self.handle_message(Msg::SelectChannel(c));
                     }
                     Target::Channel(None, c) => {
                         self.section = Section::Home;
-                        return self.update(Msg::SelectChannel(c));
+                        return self.handle_message(Msg::SelectChannel(c));
                     }
                 }
             }
@@ -3552,9 +3608,19 @@ impl App {
             format!("# {}", ch.label())
         };
         let in_guild = matches!(self.section, Section::Guild(_)) && !ch.is_dm();
-        let mut head_row = row![text(title.clone()).size(ts(16.0)).font(bold()).color(p.header)]
+        let mut head_row = iced::widget::Row::new()
+            .spacing(8)
             .width(Length::Fill)
             .align_y(Alignment::Center);
+        let head_label = if ch.is_dm() {
+            if let Some(recipient) = ch.recipients.first() {
+                head_row = head_row.push(self.avatar(recipient, 24.0));
+            }
+            ch.label()
+        } else {
+            title.clone()
+        };
+        head_row = head_row.push(text(head_label).size(ts(16.0)).font(bold()).color(p.header));
         if let Some(topic) = ch.topic.as_deref().filter(|t| !t.trim().is_empty() && in_guild) {
             head_row = head_row.push(
                 container(Space::new())
@@ -3788,6 +3854,9 @@ impl App {
         let typing_line = self.typing_text(&ch.id);
 
         let mut col = Column::new().push(header);
+        if ch.is_dm() && self.voice.as_ref().is_some_and(|call| call.channel.id == ch.id) {
+            col = col.push(self.dm_call_panel(ch));
+        }
         if let Some(query) = &self.message_search {
             let search = text_input("Search loaded history by text or author", query)
                 .on_input(Msg::MessageSearchChanged)
@@ -3856,6 +3925,61 @@ impl App {
             .width(Length::Fill)
             .height(Length::Fill)
             .style(bg(p.chat))
+            .into()
+    }
+
+    fn dm_call_panel(&self, channel: &Channel) -> Element<'_, Msg> {
+        let p = self.palette;
+        let participant_in_call = |user: &User| {
+            self.voice_users.get(&user.id).is_some_and(|state| {
+                state.channel_id.as_deref() == Some(channel.id.as_str())
+            })
+        };
+        let mut participants = iced::widget::Row::new().spacing(12);
+        for user in self.me.iter().chain(channel.recipients.iter().filter(|user| participant_in_call(user))).take(5) {
+            let speaking = self.speaking.contains(&user.id);
+            let frame = container(self.avatar(user, 42.0))
+                .padding(2)
+                .style(move |_| container::Style {
+                    border: Border {
+                        color: if speaking { p.green } else { p.selected },
+                        width: 2.0,
+                        radius: 25.0.into(),
+                    },
+                    ..Default::default()
+                });
+            participants = participants.push(frame);
+        }
+        let status = if self.voice_ready { "Voice connected" } else { "Connecting to voice…" };
+        let control = |label, msg| {
+            button(text(label).size(ts(13.0)).color(p.text))
+                .padding([7, 11])
+                .on_press(msg)
+                .style(self.sidebar_button_style(true, p.text))
+        };
+        let actions = row![
+            control(if self.mic_muted { "Unmute" } else { "Mute" }, Msg::ToggleMute),
+            control(if self.deafened { "Undeafen" } else { "Deafen" }, Msg::ToggleDeafen),
+            button(text("Disconnect").size(ts(13.0)).color(Color::WHITE))
+                .padding([7, 11])
+                .on_press(Msg::LeaveVoice)
+                .style(move |_, state| solid_button(p.red, state)),
+        ]
+        .spacing(6);
+        let stage = column![
+            participants,
+            text(status).size(ts(13.0)).color(if self.voice_ready { p.green } else { p.muted }),
+            actions,
+        ]
+        .spacing(8)
+        .align_x(Alignment::Center);
+        container(container(stage).width(Length::Fill).align_x(Alignment::Center).padding(12)
+            .style(move |_| container::Style {
+                background: Some(Background::Color(p.panel)),
+                border: border::rounded(10),
+                ..Default::default()
+            }))
+            .padding([8, 12])
             .into()
     }
 
@@ -4421,6 +4545,12 @@ impl App {
                     .padding([6, 12])
                     .on_press(Msg::ResetLayout)
                     .style(move |_, st| solid_button(p.accent, st)),
+            )
+            .push(
+                button(text("Use compact layout").size(ts(13.0)).color(p.text))
+                    .padding([6, 10])
+                    .on_press(Msg::CompactLayout)
+                    .style(self.sidebar_button_style(false, p.text)),
             )
             .push(Space::new().height(Length::Fixed(14.0)))
             .push(text("Color theme").size(ts(14.0)).font(bold()).color(p.header));
