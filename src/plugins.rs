@@ -35,6 +35,12 @@ pub const PLUGINS: &[PluginInfo] = &[
         setting: None,
     },
     PluginInfo {
+        id: "apple_emoji",
+        name: "AppleEmoji",
+        desc: "Shows iPhone-style emoji pictures in messages, reactions and pickers. Downloads the images when first seen and caches them.",
+        setting: None,
+    },
+    PluginInfo {
         id: "clock24",
         name: "24HourClock",
         desc: "Shows message times in 24-hour format.",

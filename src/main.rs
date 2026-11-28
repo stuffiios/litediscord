@@ -3,6 +3,7 @@
 mod api;
 mod appicon;
 mod config;
+mod emoji;
 mod games;
 mod gateway;
 mod icons;
@@ -236,6 +237,7 @@ enum Msg {
 
     ImageLoaded(String, Option<Handle>),
     MediaLoaded(String, Option<Handle>),
+    EmojiLoaded(String, Option<Vec<u8>>),
     OpenLink(String),
 
     OpenSettings,
@@ -345,6 +347,8 @@ struct App {
     collapsed: HashSet<String>,
     emojis: HashMap<String, GuildEmoji>,
     emoji_guilds: HashSet<String>,
+    emoji_imgs: HashMap<String, Option<Handle>>,
+    emoji_pending: HashSet<String>,
     my_status: String,
     notifications: bool,
     popup: Option<Popup>,
@@ -468,6 +472,8 @@ impl App {
             collapsed: HashSet::new(),
             emojis: HashMap::new(),
             emoji_guilds: HashSet::new(),
+            emoji_imgs: HashMap::new(),
+            emoji_pending: HashSet::new(),
             my_status: match cfg.status.as_str() {
                 "idle" | "dnd" | "invisible" => cfg.status.clone(),
                 _ => "online".into(),
@@ -612,7 +618,12 @@ impl App {
                 "timestamp": "2026-11-27T01:32:00+00:00", "author": au("2")})),
             msg(json!({"id": "109", "channel_id": "chat", "content": "this is my own message",
                 "timestamp": "2026-11-27T01:40:00+00:00", "author": user("1", "dyingsoon", ")"),
-                "reactions": [{"count": 2, "emoji": {"name": "💀"}, "me": true}]})),
+                "reactions": [{"count": 2, "emoji": {"name": "💀"}, "me": true},
+                              {"count": 1, "emoji": {"name": "😂"}}]})),
+            msg(json!({"id": "110", "channel_id": "chat", "content": "lol 😂 thats 💀 fr ❤️ **so good** 👍🏽 🇪🇬",
+                "timestamp": "2026-11-27T01:41:00+00:00", "author": au("2")})),
+            msg(json!({"id": "111", "channel_id": "chat", "content": "😭😭🔥",
+                "timestamp": "2026-11-27T01:42:00+00:00", "author": au("2")})),
         ];
         self.messages.insert("chat".into(), list.clone());
         self.exhausted.insert("chat".into());
@@ -648,6 +659,25 @@ impl App {
             "menu" => {
                 self.hover_msg = Some("107".into());
                 self.popup = Some(Popup { menu: Menu::Message("chat".into(), "109".into()), x: 520.0, y: 150.0 });
+            }
+            "apple" => {
+                self.enabled.insert("apple_emoji".into());
+                let mut all: Vec<String> = QUICK_EMOJI.iter().chain(EMOJI_GRID.iter()).map(|s| s.to_string()).collect();
+                for list in self.messages.values() {
+                    for m in list {
+                        all.extend(message_emoji(m));
+                    }
+                }
+                for e in all {
+                    for c in emoji::candidates(&e) {
+                        let f = config::dir().join("emoji").join(format!("{c}.png"));
+                        if let Ok(b) = std::fs::read(f) {
+                            self.emoji_imgs.insert(e.clone(), Some(Handle::from_bytes(b)));
+                            break;
+                        }
+                    }
+                }
+                self.popup = Some(Popup { menu: Menu::Emoji("chat".into(), "109".into()), x: 760.0, y: 330.0 });
             }
             "emoji" => {
                 self.popup = Some(Popup { menu: Menu::Emoji("chat".into(), "109".into()), x: 520.0, y: 300.0 });
@@ -846,7 +876,87 @@ impl App {
                 media.push(a.thumb_url());
             }
         }
-        Task::batch([self.want_images(avatars), self.want_media(media)])
+        let mut emojis = Vec::new();
+        if self.on("apple_emoji") {
+            for m in list {
+                emojis.extend(message_emoji(m));
+            }
+        }
+        Task::batch([
+            self.want_images(avatars),
+            self.want_media(media),
+            self.want_emoji(emojis),
+        ])
+    }
+
+    /// Start loading the pictures for these emoji (skips ones already known).
+    fn want_emoji(&mut self, list: Vec<String>) -> Task<Msg> {
+        if !self.on("apple_emoji") {
+            return Task::none();
+        }
+        let mut tasks = Vec::new();
+        for e in list {
+            if self.emoji_imgs.contains_key(&e) || !self.emoji_pending.insert(e.clone()) {
+                continue;
+            }
+            let key = e.clone();
+            tasks.push(Task::perform(emoji::load(e), move |b| Msg::EmojiLoaded(key, b)));
+        }
+        Task::batch(tasks)
+    }
+
+    /// Everything the UI might show as an emoji picture right now.
+    fn preload_emoji(&mut self) -> Task<Msg> {
+        let mut all: Vec<String> = QUICK_EMOJI.iter().chain(EMOJI_GRID.iter()).map(|s| s.to_string()).collect();
+        for list in self.messages.values() {
+            for m in list {
+                all.extend(message_emoji(m));
+            }
+        }
+        self.want_emoji(all)
+    }
+
+    /// An emoji as a picture when AppleEmoji is on and loaded, else as text.
+    fn emoji_el<'a>(&self, e: &str, px: f32) -> Element<'a, Msg> {
+        if self.on("apple_emoji") {
+            if let Some(Some(h)) = self.emoji_imgs.get(e) {
+                return image(h.clone())
+                    .width(Length::Fixed(px))
+                    .height(Length::Fixed(px))
+                    .into();
+            }
+        }
+        text(e.to_string())
+            .size(px * 0.8)
+            .color(self.palette.text)
+            .into()
+    }
+
+    /// Rich text where emoji are drawn as pictures (falls back to plain `rich`).
+    fn rich_emoji(&self, spans: &[markdown::Span], size: f32) -> Element<'static, Msg> {
+        let anything = self.on("apple_emoji") && spans.iter().any(|s| !s.code && emoji::has_emoji(&s.text));
+        if !anything {
+            return self.rich(spans, size);
+        }
+        let px = size * 1.25;
+        let mut parts: Vec<Element<'static, Msg>> = Vec::new();
+        for sp in spans {
+            if sp.code {
+                parts.push(self.rich(std::slice::from_ref(sp), size));
+                continue;
+            }
+            for seg in emoji::split(&sp.text) {
+                match seg {
+                    emoji::Seg::Text(t) => {
+                        let mut one = sp.clone();
+                        one.text = t;
+                        parts.push(self.rich(std::slice::from_ref(&one), size));
+                    }
+                    emoji::Seg::Emoji(e) => parts.push(self.emoji_el(&e, px)),
+                }
+            }
+        }
+        row(parts).spacing(1).align_y(Alignment::Center).wrap().into()
     }
 
     fn on(&self, id: &str) -> bool {
@@ -1029,7 +1139,8 @@ impl App {
                     ),
                     None => Task::none(),
                 };
-                return Task::batch([self.want_images(urls), friends]);
+                let emojis = self.preload_emoji();
+                return Task::batch([self.want_images(urls), friends, emojis]);
             }
             Msg::Loaded(Err(e)) => {
                 self.phase = Phase::Login;
@@ -1505,6 +1616,10 @@ impl App {
             }
             Msg::DmOpened(Err(e)) => self.chat_error = Some(format!("Couldn't open DM: {e}")),
             Msg::Noop => {}
+            Msg::EmojiLoaded(e, bytes) => {
+                self.emoji_pending.remove(&e);
+                self.emoji_imgs.insert(e, bytes.map(Handle::from_bytes));
+            }
             Msg::Context(menu) => {
                 let (cx, cy) = (load_f(&CURSOR_X), load_f(&CURSOR_Y));
                 let (w, h) = self.menu_size(&menu);
@@ -1753,6 +1868,9 @@ impl App {
                     self.enabled.remove(&id);
                 }
                 self.save_config();
+                if id == "apple_emoji" && v {
+                    return self.preload_emoji();
+                }
                 if id == "custom_rpc" {
                     self.send_activity();
                 }
@@ -2967,7 +3085,7 @@ impl App {
             match block {
                 Block::Text(spans) => {
                     if !spans.is_empty() {
-                        body = body.push(self.rich(&spans, ts(16.0)));
+                        body = body.push(self.rich_emoji(&spans, ts(16.0)));
                     }
                 }
                 Block::Quote(spans) => {
@@ -2977,7 +3095,7 @@ impl App {
                                 .width(Length::Fixed(4.0))
                                 .height(Length::Fill)
                                 .style(bg(p.selected)),
-                            self.rich(&spans, ts(16.0)),
+                            self.rich_emoji(&spans, ts(16.0)),
                         ]
                         .spacing(10),
                     );
@@ -3059,12 +3177,17 @@ impl App {
                     (_, Some(n)) => n.clone(),
                     _ => "?".into(),
                 };
+                let face: Element<'a, Msg> = if r.emoji.id.is_none() {
+                    self.emoji_el(&label, 20.0)
+                } else {
+                    text(label).size(ts(14.0)).color(p.text).into()
+                };
                 let mine = r.me;
                 let (rc, rid, remoji) = (m.channel_id.clone(), m.id.clone(), r.emoji.clone());
                 chips = chips.push(
                     button(
                         row![
-                            text(label).size(ts(14.0)).color(p.text),
+                            face,
                             text(r.count.to_string()).size(ts(13.0)).color(if mine {
                                 lighten(p.accent)
                             } else {
@@ -3661,7 +3784,7 @@ impl App {
                     let mut r = row![].spacing(6);
                     for e in QUICK_EMOJI {
                         r = r.push(
-                            button(text(e).size(ts(20.0)).center())
+                            button(self.emoji_el(e, ts(26.0)))
                                 .padding([6, 8])
                                 .on_press(Msg::React(
                                     ch.clone(),
@@ -3768,7 +3891,7 @@ impl App {
             let mut r = row![].spacing(2);
             for e in chunk {
                 r = r.push(
-                    button(text(*e).size(ts(20.0)).center())
+                    button(container(self.emoji_el(e, ts(26.0))).center_x(Length::Fill))
                         .width(Length::Fixed(34.0))
                         .padding([5, 0])
                         .on_press(Msg::React(
@@ -3811,7 +3934,7 @@ impl App {
         let mut r = row![].spacing(0).align_y(Alignment::Center);
         for e in QUICK_EMOJI.iter().take(3) {
             r = r.push(
-                button(text(*e).size(ts(16.0)).center())
+                button(self.emoji_el(e, ts(20.0)))
                     .padding([4, 6])
                     .on_press(Msg::React(ch.clone(), id.clone(), model::Emoji::unicode(e), true))
                     .style(move |_, st| flat(st)),
@@ -4098,6 +4221,21 @@ fn app_tile<'a>(name: &str, size: f32) -> Element<'a, Msg> {
             ..Default::default()
         })
         .into()
+}
+
+/// Unicode emoji used by a message's text and reactions.
+fn message_emoji(m: &Message) -> Vec<String> {
+    let mut v: Vec<String> = emoji::split(&m.content)
+        .into_iter()
+        .filter_map(|g| if let emoji::Seg::Emoji(e) = g { Some(e) } else { None })
+        .collect();
+    v.extend(
+        m.reactions
+            .iter()
+            .filter(|r| r.emoji.id.is_none())
+            .filter_map(|r| r.emoji.name.clone()),
+    );
+    v
 }
 
 fn status_label(status: &str) -> &'static str {
