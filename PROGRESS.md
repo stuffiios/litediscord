@@ -27,10 +27,11 @@ Status key: **Done** = built and checked in screenshots/tests here. **Untested l
 | Search loaded channel and DM history by message text or author | Implemented in the draft PR. Windows build and live checks pending. |
 | Full-history server search and advanced filters | Todo |
 
-## Composer emoji picker
+## Composer tools
 
 - The composer now opens the shared Unicode emoji picker. Choosing an emoji appends it to the draft without sending it.
-- Added Rust tests for emoji insertion and message search matching. The tests still need to run.
+- Typing `@` in the draft suggests people from the current conversation’s loaded data. Selecting a person inserts a Discord user mention.
+- Added Rust tests for emoji insertion, message search matching, and mention insertion. The tests still need to run.
 
 ## People
 | Feature | Status |
