@@ -34,6 +34,23 @@ const fn c(r: u8, g: u8, b: u8) -> Color {
 }
 
 impl Palette {
+    pub const LITE: Palette = Palette {
+        rail: c(16, 24, 27),
+        sidebar: c(24, 36, 40),
+        panel: c(29, 44, 48),
+        chat: c(19, 30, 34),
+        input: c(32, 48, 52),
+        hover: c(36, 54, 58),
+        selected: c(46, 66, 71),
+        text: c(224, 235, 234),
+        muted: c(163, 185, 186),
+        header: c(243, 250, 249),
+        accent: c(22, 110, 102),
+        link: c(114, 221, 202),
+        green: c(111, 215, 167),
+        red: c(197, 66, 79),
+    };
+
     pub const DARK: Palette = Palette {
         rail: c(30, 31, 34),
         sidebar: c(43, 45, 49),
@@ -133,6 +150,7 @@ pub fn presets() -> Vec<NamedTheme> {
         palette,
     };
     vec![
+        mk("Lite", Palette::LITE),
         mk("Discord", Palette::DISCORD),
         mk("Dark", Palette::DARK),
         mk("Ash", Palette::ASH),
