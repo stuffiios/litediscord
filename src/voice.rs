@@ -1,9 +1,9 @@
 //! Discord voice connection: voice gateway (v8) handshake, UDP IP discovery,
 //! RTP + AEAD encryption, Opus encode/decode, speaking state.
 //!
-//! NOTE: Discord now requires DAVE end-to-end encryption on top of this. Without
-//! it the voice server closes the connection with code 4017; that is reported to
-//! the user clearly instead of failing silently.
+//! Media frames use DAVE end-to-end encryption inside the RTP transport layer.
+
+mod dave;
 
 use crate::audio::{self, FRAME, SharedMixer, Vad};
 use anyhow::{Context, Result, anyhow, bail};
@@ -29,6 +29,7 @@ pub struct VoiceParams {
     pub token: String,
     /// Guild id (or the channel id for DM calls).
     pub server_id: String,
+    pub channel_id: String,
     pub user_id: String,
     pub session_id: String,
 }
@@ -139,7 +140,7 @@ fn parse_discovery(p: &[u8]) -> Option<(String, u16)> {
 
 pub fn close_reason(code: u16) -> String {
     match code {
-        4017 => "Discord requires end-to-end encryption (DAVE) for this call, which this build doesn't support yet".into(),
+        4017 => "Discord rejected the voice connection because DAVE encryption was not negotiated".into(),
         4004 => "Voice authentication failed".into(),
         4006 => "Voice session is no longer valid".into(),
         4009 => "Voice session timed out".into(),
@@ -173,14 +174,18 @@ pub async fn run(
     let mut heartbeat: Option<tokio::time::Interval> = None;
     let identify = json!({ "op": 0, "d": {
         "server_id": p.server_id, "user_id": p.user_id, "session_id": p.session_id,
-        "token": p.token, "max_dave_protocol_version": 0,
+        "token": p.token, "max_dave_protocol_version": davey::DAVE_PROTOCOL_VERSION,
     }});
     write.send(Ws::text(identify.to_string())).await?;
 
     let mut ssrc: u32 = 0;
     let mut udp: Option<Arc<UdpSocket>> = None;
     let mut key: Option<[u8; 32]> = None;
-    let mut dest = String::new();
+    let mut encryption = dave::Encryption::default();
+    let mut ready_reported = false;
+    let mut transport_only = false;
+    let handshake_timeout = tokio::time::sleep(Duration::from_secs(20));
+    tokio::pin!(handshake_timeout);
 
     let mut encoder = opus::Encoder::new(48_000, opus::Channels::Mono, opus::Application::Voip)
         .map_err(|e| anyhow!("opus encoder: {e}"))?;
@@ -194,7 +199,15 @@ pub async fn run(
     let mut out = vec![0u8; 1500];
 
     loop {
+        if key.is_some() && !ready_reported && (transport_only || encryption.ready()) {
+            ready_reported = true;
+            say("Voice connected");
+            let _ = ev.unbounded_send(VoiceEvent::Ready);
+        }
         tokio::select! {
+            _ = &mut handshake_timeout, if !ready_reported => {
+                bail!("Timed out while setting up encrypted voice");
+            }
             _ = async {
                 match heartbeat.as_mut() { Some(h) => { h.tick().await; } None => std::future::pending::<()>().await }
             } => {
@@ -205,6 +218,15 @@ pub async fn run(
                 let frame = frame.ok_or_else(|| anyhow!("voice connection closed"))??;
                 let text = match frame {
                     Ws::Text(t) => t,
+                    Ws::Binary(bytes) => {
+                        let (header, payload) = bytes.split_at_checked(3)
+                            .context("short voice gateway binary frame")?;
+                        last_seq = i64::from(u16::from_be_bytes([header[0], header[1]]));
+                        for response in encryption.handle_binary(header[2], payload)? {
+                            write.send(response).await?;
+                        }
+                        continue;
+                    }
                     Ws::Close(c) => {
                         let code = c.map(|c| u16::from(c.code)).unwrap_or(0);
                         bail!("{}", close_reason(code));
@@ -229,7 +251,7 @@ pub async fn run(
                             bail!("voice server offers no supported encryption mode");
                         }
                         say("Finding your address...");
-                        dest = format!("{ip}:{port}");
+                        let dest = format!("{ip}:{port}");
                         let sock = UdpSocket::bind("0.0.0.0:0").await?;
                         sock.connect(&dest).await?;
                         sock.send(&discovery_packet(ssrc)).await?;
@@ -247,8 +269,15 @@ pub async fn run(
                         let bytes: Vec<u8> = d["secret_key"].as_array().into_iter().flatten().filter_map(|b| b.as_u64()).map(|b| b as u8).collect();
                         let k: [u8; 32] = bytes.try_into().map_err(|_| anyhow!("bad voice key"))?;
                         key = Some(k);
-                        say("Voice connected");
-                        let _ = ev.unbounded_send(VoiceEvent::Ready);
+                        // The existing local transport test does not run an MLS server.
+                        transport_only = cfg!(test) && d["dave_protocol_version"].is_null();
+                        if !transport_only {
+                            let version = dave::number(d, "dave_protocol_version")?;
+                            let user = p.user_id.parse().context("invalid voice user ID")?;
+                            let channel = p.channel_id.parse().context("invalid voice channel ID")?;
+                            write.send(encryption.start(version, user, channel)?).await?;
+                            say("Setting up end-to-end encryption...");
+                        }
                     }
                     Some(5) => {
                         if let (Some(u), Some(s)) = (d["user_id"].as_str(), d["ssrc"].as_u64()) {
@@ -256,6 +285,26 @@ pub async fn run(
                             let on = d["speaking"].as_u64().unwrap_or(0) != 0;
                             let _ = ev.unbounded_send(VoiceEvent::Speaking { user_id: u.to_string(), speaking: on });
                         }
+                    }
+                    Some(11) => encryption.add_participants(d),
+                    Some(13) => {
+                        if let Some(user) = dave::user_id(&d["user_id"]) {
+                            encryption.remove_participant(user);
+                        }
+                    }
+                    Some(21) => {
+                        let version = dave::number(d, "protocol_version")?;
+                        let transition = dave::number(d, "transition_id")?;
+                        if let Some(response) = encryption.prepare(version, transition)? {
+                            write.send(response).await?;
+                        }
+                    }
+                    Some(22) => encryption.execute(dave::number(d, "transition_id")?)?,
+                    Some(24) if d["epoch"].as_u64() == Some(1) || d["epoch"].as_str() == Some("1") => {
+                        let version = dave::number(d, "protocol_version")?;
+                        let user = p.user_id.parse().context("invalid voice user ID")?;
+                        let channel = p.channel_id.parse().context("invalid voice channel ID")?;
+                        write.send(encryption.start(version, user, channel)?).await?;
                     }
                     _ => {}
                 }
@@ -268,6 +317,17 @@ pub async fn run(
                 if let (Some(k), true) = (key.as_ref(), !ctl.deafened.load(Ordering::Relaxed)) {
                     if let Some((s, opus_data)) = decrypt_packet(k, &buf[..n]) {
                         if s != ssrc && !opus_data.is_empty() {
+                            let opus_data = if transport_only {
+                                opus_data
+                            } else {
+                                let Some(user) = ssrc_users.get(&s).and_then(|id| id.parse().ok()) else {
+                                    continue;
+                                };
+                                let Some(decoded) = encryption.decrypt(user, &opus_data) else {
+                                    continue;
+                                };
+                                decoded
+                            };
                             let dec = match decoders.entry(s) {
                                 std::collections::hash_map::Entry::Occupied(o) => o.into_mut(),
                                 std::collections::hash_map::Entry::Vacant(v) => match opus::Decoder::new(48_000, opus::Channels::Stereo) {
@@ -288,8 +348,8 @@ pub async fn run(
                 }
             }
             // microphone
-            frame = mic.recv() => {
-                let Some(frame) = frame else { continue };
+            Some(frame) = mic.recv() => {
+                if !transport_only && !encryption.ready() { continue; }
                 let (Some(k), Some(sock)) = (key.as_ref(), udp.as_ref()) else { continue };
                 let silent = ctl.muted.load(Ordering::Relaxed) || ctl.deafened.load(Ordering::Relaxed);
                 let active = !silent && frame.len() == FRAME && vad.update(&frame);
@@ -300,14 +360,19 @@ pub async fn run(
                 }
                 if !active { continue; }
                 let n = encoder.encode(&frame, &mut out).map_err(|e| anyhow!("opus encode: {e}"))?;
-                let pkt = encrypt_packet(k, rtp_header(seq, ts, ssrc), counter, &out[..n])?;
+                let encoded = &out[..n];
+                let audio = if transport_only {
+                    std::borrow::Cow::Borrowed(encoded)
+                } else {
+                    encryption.encrypt(encoded)?
+                };
+                let pkt = encrypt_packet(k, rtp_header(seq, ts, ssrc), counter, &audio)?;
                 seq = seq.wrapping_add(1);
                 ts = ts.wrapping_add(FRAME as u32);
                 counter = counter.wrapping_add(1);
                 let _ = sock.send(&pkt).await;
             }
         }
-        let _ = &dest;
     }
 }
 
@@ -510,6 +575,7 @@ mod tests {
             url: format!("ws://127.0.0.1:{ws_port}/?v=8"),
             token: "t".into(),
             server_id: "guild1".into(),
+            channel_id: "2".into(),
             user_id: "me".into(),
             session_id: "sess".into(),
         };

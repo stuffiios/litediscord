@@ -15,6 +15,8 @@ mod nitro;
 mod plugins;
 mod theme;
 mod toast;
+#[cfg(windows)]
+mod window_icon;
 
 use api::{Api, PAGE_SIZE};
 use chrono::Local;
@@ -231,6 +233,8 @@ struct Bootstrap {
 #[derive(Debug, Clone)]
 enum Msg {
     WindowResized,
+    #[cfg(windows)]
+    WindowOpened(iced::window::Id),
     TokenChanged(String),
     RememberToggled(bool),
     Login,
@@ -1143,11 +1147,11 @@ impl App {
 
     /// Starts the audio connection once Discord has given us both the server and our session.
     fn maybe_start_voice(&mut self) -> Task<Msg> {
-        if self.voice.is_none() || self.voice_conn.is_some() {
+        if self.voice_conn.is_some() {
             return Task::none();
         }
-        let (Some((id, token, endpoint)), Some(session), Some(me)) =
-            (self.voice_server.clone(), self.voice_session_id.clone(), self.me.clone())
+        let (Some(target), Some((id, token, endpoint)), Some(session), Some(me)) =
+            (&self.voice, self.voice_server.clone(), self.voice_session_id.clone(), self.me.clone())
         else {
             return Task::none();
         };
@@ -1155,6 +1159,7 @@ impl App {
             url: voice::voice_url(&endpoint),
             token,
             server_id: id,
+            channel_id: target.channel.id.clone(),
             user_id: me.id,
             session_id: session,
         });
@@ -1378,6 +1383,10 @@ impl App {
     fn update(&mut self, msg: Msg) -> Task<Msg> {
         match msg {
             Msg::WindowResized => {}
+            #[cfg(windows)]
+            Msg::WindowOpened(id) => {
+                return iced::window::run(id, window_icon::apply).map(|()| Msg::Noop);
+            }
             Msg::TokenChanged(t) => self.token_input = t,
             Msg::RememberToggled(v) => self.remember = v,
             Msg::Login => {
@@ -2474,6 +2483,8 @@ impl App {
 
     fn subscription(&self) -> Subscription<Msg> {
         let mut subs = vec![Subscription::run(games::watch).map(Msg::GameTick)];
+        #[cfg(windows)]
+        subs.push(iced::window::open_events().map(Msg::WindowOpened));
         if self.phase == Phase::Ready {
             if let Some(token) = &self.token {
                 subs.push(

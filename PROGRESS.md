@@ -85,4 +85,11 @@ Voice needs Discord's voice gateway, UDP audio, Opus, and Discord's end-to-end e
 - `voice.rs`: voice gateway v8 handshake, UDP IP discovery, RTP + xchacha20-poly1305 (rtpsize) encryption, Opus encode/decode, speaking events. Tested end to end against a fake local voice server (both audio directions).
 - `audio.rs`: resampler, mixer, voice-activity gate; real mic/speaker streams via cpal on Windows only (not compile-checked here).
 - UI: "Connecting..." / "Voice Connected" panel, green ring on whoever is speaking, errors shown in the sidebar.
-- Expected on a live test: Discord closes with 4017 (DAVE end-to-end encryption required). Stage 3 adds DAVE (MLS).
+- Prior builds advertise DAVE version 0 and can be rejected with close code 4017.
+
+
+## DAVE voice and Windows taskbar icon
+
+- Added DAVE negotiation, MLS group updates, and encrypted Opus media using davey. A voice connection waits for usable encryption keys before reporting ready or sending microphone audio.
+- Windows applies the embedded icon to the main window for taskbar and Alt+Tab. A resource-compiler error now fails the build.
+- Validation pending: Windows compilation, taskbar icon on a fresh launch, and two-way audio with a participant joining and leaving.
