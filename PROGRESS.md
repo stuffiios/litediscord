@@ -157,3 +157,9 @@ Voice needs Discord's voice gateway, UDP audio, Opus, and Discord's end-to-end e
 - Animate unread DM avatars into the server rail. Additional messages update the count, and reading the conversation clears the tile.
 - Load Discord channel details for DMs that were absent from the initial list.
 - Windows visual and live verification pending.
+
+
+## Windows taskbar count fix
+
+- Put the unread count directly on the window icon so its upper-right badge does not depend on Windows taskbar overlays. Clear the badge by restoring the packaged icon at zero.
+- Windows runtime verification is pending. The count uses unread DMs and mentions LiteDiscord tracks in the active session.

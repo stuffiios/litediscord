@@ -1476,10 +1476,7 @@ impl App {
             #[cfg(windows)]
             Msg::WindowOpened(id) => {
                 self.window_id = Some(id);
-                return Task::batch([
-                    iced::window::run(id, window_icon::apply).map(|()| Msg::Noop),
-                    self.refresh_taskbar_badge(),
-                ]);
+                return self.refresh_taskbar_badge();
             }
             Msg::WindowFocused => {
                 if self.section == Section::Home && !self.show_friends && !self.settings_open {
