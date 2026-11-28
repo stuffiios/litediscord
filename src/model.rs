@@ -95,6 +95,8 @@ impl Channel {
         }
     }
 
+    /// Name shown in the sidebar and chat header.
+
     pub fn is_dm(&self) -> bool {
         matches!(self.kind, CH_DM | CH_GROUP_DM)
     }
@@ -179,19 +181,6 @@ impl Platforms {
         self.desktop || self.mobile || self.web
     }
 
-    pub fn label(&self) -> String {
-        let mut v = Vec::new();
-        if self.desktop {
-            v.push("Desktop");
-        }
-        if self.mobile {
-            v.push("Mobile");
-        }
-        if self.web {
-            v.push("Web");
-        }
-        v.join(" + ")
-    }
 }
 
 /// What a user is doing right now, from a presence update.
@@ -200,6 +189,8 @@ pub struct PresenceInfo {
     pub status: String,
     pub platforms: Platforms,
     pub activity: Option<String>,
+    /// True when the activity is a game ("Playing ...").
+    pub playing: bool,
 }
 
 impl PresenceInfo {

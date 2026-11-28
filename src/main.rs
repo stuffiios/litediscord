@@ -4,6 +4,7 @@ mod api;
 mod config;
 mod games;
 mod gateway;
+mod icons;
 mod markdown;
 mod model;
 mod nitro;
@@ -63,6 +64,8 @@ enum Section {
 enum HomeTab {
     Online,
     All,
+    Pending,
+    Blocked,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq)]
@@ -102,7 +105,7 @@ enum Msg {
     Gateway(GatewayEvent),
     GameTick(Option<games::Detected>),
     DetectableLoaded(Option<Vec<u8>>),
-    FriendsLoaded(Result<Vec<User>, String>),
+    FriendsLoaded(Result<Vec<(u8, User)>, String>),
     SetHomeTab(HomeTab),
     ShowFriends,
     OpenDm(String),
@@ -179,6 +182,8 @@ struct App {
     owners: HashMap<String, String>,
     presence: HashMap<String, PresenceInfo>,
     friends: Vec<User>,
+    pending: Vec<(u8, User)>,
+    blocked: Vec<User>,
     show_friends: bool,
     home_tab: HomeTab,
     dm_filter: String,
@@ -281,6 +286,8 @@ impl App {
             owners: HashMap::new(),
             presence: HashMap::new(),
             friends: Vec::new(),
+            pending: Vec::new(),
+            blocked: Vec::new(),
             show_friends: true,
             home_tab: HomeTab::Online,
             dm_filter: String::new(),
@@ -357,6 +364,11 @@ impl App {
             .iter()
             .map(|(id, n, g)| serde_json::from_value(user(id, n, g)).unwrap())
             .collect();
+        self.pending = vec![
+            (3, serde_json::from_value(user("20", "newperson", "New Person")).unwrap()),
+            (4, serde_json::from_value(user("21", "waiting", "Waiting")).unwrap()),
+        ];
+        self.blocked = vec![serde_json::from_value(user("22", "spammer", "Spammer")).unwrap()];
         let pres = |status: &str, activity: Option<&str>, desktop: bool| PresenceInfo {
             status: status.into(),
             platforms: model::Platforms {
@@ -365,6 +377,7 @@ impl App {
                 web: false,
             },
             activity: activity.map(String::from),
+            playing: activity.is_some(),
         };
         self.presence.insert("2".into(), pres("dnd", Some("Never leave home. Life is evil."), true));
         self.presence.insert("3".into(), pres("dnd", None, true));
@@ -425,10 +438,18 @@ impl App {
         self.unread_guilds.insert("g2".into());
         match mode {
             "home" => {
+                self.enabled.insert("platform_indicators".into());
                 self.section = Section::Home;
                 self.show_friends = true;
             }
+            "pending" => {
+                self.enabled.insert("platform_indicators".into());
+                self.section = Section::Home;
+                self.show_friends = true;
+                self.home_tab = HomeTab::Pending;
+            }
             "dm" => {
+                self.enabled.insert("platform_indicators".into());
                 self.section = Section::Home;
                 self.show_friends = false;
                 self.current = Some(self.dms[0].clone());
@@ -992,10 +1013,20 @@ impl App {
                 }
             }
             Msg::FriendsLoaded(result) => match result {
-                Ok(mut list) => {
-                    list.sort_by_key(|u| u.display().to_lowercase());
-                    let urls = list.iter().map(|u| u.avatar_url()).collect();
-                    self.friends = list;
+                Ok(list) => {
+                    let urls = list.iter().map(|(_, u)| u.avatar_url()).collect();
+                    let mut friends: Vec<User> = Vec::new();
+                    self.pending.clear();
+                    self.blocked.clear();
+                    for (kind, u) in list {
+                        match kind {
+                            1 => friends.push(u),
+                            2 => self.blocked.push(u),
+                            _ => self.pending.push((kind, u)),
+                        }
+                    }
+                    friends.sort_by_key(|u| u.display().to_lowercase());
+                    self.friends = friends;
                     return self.want_images(urls);
                 }
                 Err(e) => self.chat_error = Some(format!("Couldn't load friends: {e}")),
@@ -1460,7 +1491,18 @@ impl App {
                 ),
             };
 
-        let mut names = Column::new().push(t);
+        let name_row: Element<'_, Msg> = match (
+            self.on("platform_indicators"),
+            c.kind == model::CH_DM,
+            c.recipients.first(),
+        ) {
+            (true, true, Some(u)) => match self.platform_icons(&u.id) {
+                Some(ic) => row![t, ic].spacing(6).align_y(Alignment::Center).into(),
+                None => t.into(),
+            },
+            _ => t.into(),
+        };
+        let mut names = Column::new().push(name_row);
         if let Some(s) = subtitle {
             names = names.push(text(s).size(12).color(p.muted));
         }
@@ -1639,6 +1681,8 @@ impl App {
                 text("Friends").size(16).font(bold()).color(p.header),
                 tab("Online", HomeTab::Online),
                 tab("All", HomeTab::All),
+                tab("Pending", HomeTab::Pending),
+                tab("Blocked", HomeTab::Blocked),
             ]
             .spacing(12)
             .align_y(Alignment::Center),
@@ -1654,78 +1698,229 @@ impl App {
             ..Default::default()
         });
 
-        let shown: Vec<&User> = self
-            .friends
-            .iter()
-            .filter(|u| {
-                self.home_tab == HomeTab::All
-                    || self.presence.get(&u.id).is_some_and(|i| i.online())
-            })
-            .collect();
-
-        let title = match self.home_tab {
-            HomeTab::Online => format!("Online - {}", shown.len()),
-            HomeTab::All => format!("All friends - {}", shown.len()),
+        // A row without status or actions (pending requests and blocked users).
+        let plain_row = |u: &User, sub: &str| -> Element<'_, Msg> {
+            container(
+                row![
+                    self.avatar(u, 36.0),
+                    column![
+                        text(u.display().to_string()).size(16).font(bold()).color(p.header),
+                        text(sub.to_string()).size(13).color(p.muted),
+                    ]
+                    .spacing(1),
+                ]
+                .spacing(12)
+                .align_y(Alignment::Center),
+            )
+            .padding([10, 12])
+            .into()
         };
-        let mut list = Column::new().spacing(2).padding([8, 16]).push(
-            container(text(title).size(13).color(p.muted)).padding([8, 0]),
-        );
 
-        if shown.is_empty() {
-            list = list.push(
-                text(if self.friends.is_empty() {
-                    "No friends to show yet."
+        let mut list = Column::new().spacing(2).padding([8, 16]);
+        match self.home_tab {
+            HomeTab::Pending => {
+                list = list.push(
+                    container(
+                        text(format!("Pending - {}", self.pending.len())).size(13).color(p.muted),
+                    )
+                    .padding([8, 0]),
+                );
+                if self.pending.is_empty() {
+                    list = list.push(
+                        text("There are no pending friend requests.").size(14).color(p.muted),
+                    );
+                }
+                for (kind, u) in &self.pending {
+                    let sub = if *kind == 3 {
+                        "Incoming Friend Request"
+                    } else {
+                        "Outgoing Friend Request"
+                    };
+                    list = list.push(plain_row(u, sub));
+                }
+            }
+            HomeTab::Blocked => {
+                list = list.push(
+                    container(
+                        text(format!("Blocked - {}", self.blocked.len())).size(13).color(p.muted),
+                    )
+                    .padding([8, 0]),
+                );
+                if self.blocked.is_empty() {
+                    list = list.push(text("You haven't blocked anyone.").size(14).color(p.muted));
+                }
+                for u in &self.blocked {
+                    list = list.push(plain_row(u, "Blocked"));
+                }
+            }
+            HomeTab::Online | HomeTab::All => {
+                let shown: Vec<&User> = self
+                    .friends
+                    .iter()
+                    .filter(|u| {
+                        self.home_tab == HomeTab::All
+                            || self.presence.get(&u.id).is_some_and(|i| i.online())
+                    })
+                    .collect();
+                let title = if self.home_tab == HomeTab::Online {
+                    format!("Online - {}", shown.len())
                 } else {
-                    "Nobody is online right now."
-                })
-                .size(14)
-                .color(p.muted),
-            );
-        }
-
-        for u in shown {
-            let info = self.presence.get(&u.id);
-            let status = info.map(|i| i.status.as_str()).unwrap_or("offline");
-            let sub = info
-                .and_then(|i| i.activity.clone())
-                .unwrap_or_else(|| info.map(|i| i.status_text()).unwrap_or("Offline").to_string());
-            let content = row![
-                self.status_avatar(u, 36.0, status, p.chat),
-                column![
-                    row![
+                    format!("All friends - {}", shown.len())
+                };
+                list = list.push(container(text(title).size(13).color(p.muted)).padding([8, 0]));
+                if shown.is_empty() {
+                    list = list.push(
+                        text(if self.friends.is_empty() {
+                            "No friends to show yet."
+                        } else {
+                            "Nobody is online right now."
+                        })
+                        .size(14)
+                        .color(p.muted),
+                    );
+                }
+                for u in shown {
+                    let info = self.presence.get(&u.id);
+                    let status = info.map(|i| i.status.as_str()).unwrap_or("offline");
+                    let sub = info
+                        .and_then(|i| i.activity.clone())
+                        .unwrap_or_else(|| {
+                            info.map(|i| i.status_text()).unwrap_or("Offline").to_string()
+                        });
+                    let mut name_row = row![
                         text(u.display().to_string()).size(16).font(bold()).color(p.header),
                         text(u.username.clone()).size(13).color(p.muted),
                     ]
                     .spacing(8)
-                    .align_y(Alignment::Center),
-                    text(sub).size(13).color(p.muted),
-                ]
-                .spacing(1)
-                .width(Length::Fill),
-                text("Message").size(13).color(p.muted),
-            ]
-            .spacing(12)
-            .align_y(Alignment::Center);
-            list = list.push(
-                button(content)
-                    .width(Length::Fill)
-                    .padding([10, 12])
-                    .on_press(Msg::OpenDm(u.id.clone()))
-                    .style(move |_, st| button::Style {
-                        background: matches!(st, button::Status::Hovered)
-                            .then(|| Background::Color(p.hover)),
-                        text_color: p.text,
-                        border: border::rounded(8),
-                        ..Default::default()
-                    }),
-            );
+                    .align_y(Alignment::Center);
+                    if self.on("platform_indicators") {
+                        if let Some(ic) = self.platform_icons(&u.id) {
+                            name_row = name_row.push(ic);
+                        }
+                    }
+                    let content = row![
+                        self.status_avatar(u, 36.0, status, p.chat),
+                        column![name_row, text(sub).size(13).color(p.muted)]
+                            .spacing(1)
+                            .width(Length::Fill),
+                        text("Message").size(13).color(p.muted),
+                    ]
+                    .spacing(12)
+                    .align_y(Alignment::Center);
+                    list = list.push(
+                        button(content)
+                            .width(Length::Fill)
+                            .padding([10, 12])
+                            .on_press(Msg::OpenDm(u.id.clone()))
+                            .style(move |_, st| button::Style {
+                                background: matches!(st, button::Status::Hovered)
+                                    .then(|| Background::Color(p.hover)),
+                                text_color: p.text,
+                                border: border::rounded(8),
+                                ..Default::default()
+                            }),
+                    );
+                }
+            }
         }
 
-        container(column![header, scrollable(list).height(Length::Fill)])
+        let divider = container(Space::new())
+            .width(Length::Fixed(1.0))
+            .height(Length::Fill)
+            .style(bg(p.rail));
+        let body = row![
+            scrollable(list).width(Length::Fill).height(Length::Fill),
+            divider,
+            self.active_now()
+        ];
+
+        container(column![header, body])
             .width(Length::Fill)
             .height(Length::Fill)
             .style(bg(p.chat))
             .into()
+    }
+
+    /// "Active Now": friends who are doing something right now.
+    fn active_now(&self) -> Element<'_, Msg> {
+        let p = self.palette;
+        let mut col = Column::new()
+            .spacing(12)
+            .push(text("Active Now").size(20).font(bold()).color(p.header));
+
+        let active: Vec<(&User, &PresenceInfo)> = self
+            .friends
+            .iter()
+            .filter_map(|u| {
+                self.presence
+                    .get(&u.id)
+                    .filter(|i| i.online() && i.activity.is_some())
+                    .map(|i| (u, i))
+            })
+            .collect();
+
+        if active.is_empty() {
+            col = col.push(
+                column![
+                    text("It's quiet for now...").size(16).font(bold()).color(p.header),
+                    text("When a friend starts an activity, like playing a game, we'll show it here!")
+                        .size(13)
+                        .color(p.muted),
+                ]
+                .spacing(6),
+            );
+        }
+        for (u, info) in active {
+            col = col.push(
+                container(
+                    row![
+                        self.status_avatar(u, 40.0, &info.status, p.sidebar),
+                        column![
+                            text(u.display().to_string()).size(15).font(bold()).color(p.header),
+                            text(info.activity.clone().unwrap_or_default())
+                                .size(13)
+                                .color(p.muted),
+                        ]
+                        .spacing(2),
+                    ]
+                    .spacing(12)
+                    .align_y(Alignment::Center),
+                )
+                .padding(12)
+                .width(Length::Fill)
+                .style(move |_| container::Style {
+                    background: Some(Background::Color(p.sidebar)),
+                    border: border::rounded(8),
+                    ..Default::default()
+                }),
+            );
+        }
+
+        container(col)
+            .width(Length::Fixed(300.0))
+            .height(Length::Fill)
+            .padding(20)
+            .into()
+    }
+
+    /// Status-colored Desktop / Mobile / Web / game icons, like Vencord's PlatformIndicators.
+    fn platform_icons<'a>(&self, user_id: &str) -> Option<Element<'a, Msg>> {
+        let info = self.presence.get(user_id).filter(|i| i.online())?;
+        let c = status_color(&info.status);
+        let mut r = row![].spacing(4).align_y(Alignment::Center);
+        let mut any = false;
+        for (on, icon) in [
+            (info.platforms.desktop, icons::Icon::Desktop),
+            (info.platforms.mobile, icons::Icon::Mobile),
+            (info.platforms.web, icons::Icon::Web),
+            (info.playing, icons::Icon::Game),
+        ] {
+            if on {
+                r = r.push(icons::icon(icon, 17.0, c));
+                any = true;
+            }
+        }
+        any.then(|| r.into())
     }
 
     fn join_row<'a>(&'a self, m: &'a Message, now: &chrono::DateTime<Local>) -> Element<'a, Msg> {
@@ -2004,40 +2199,16 @@ impl App {
                     Section::Home => false,
                 };
                 if is_owner {
-                    let gold = Color::from_rgb8(250, 166, 26);
-                    head = head.push(
-                        container(text("Owner").size(10).font(bold()).color(gold))
-                            .padding([1, 5])
-                            .style(move |_| container::Style {
-                                border: Border {
-                                    color: gold,
-                                    width: 1.0,
-                                    radius: 4.0.into(),
-                                },
-                                ..Default::default()
-                            }),
-                    );
+                    head = head.push(icons::icon(
+                        icons::Icon::Crown,
+                        19.0,
+                        Color::from_rgb8(250, 166, 26),
+                    ));
                 }
             }
             if self.on("platform_indicators") {
-                if let Some(pl) = self
-                    .presence
-                    .get(&m.author.id)
-                    .map(|i| i.platforms)
-                    .filter(|x| x.any())
-                {
-                    head = head.push(
-                        container(text(pl.label()).size(10).color(p.muted))
-                            .padding([1, 5])
-                            .style(move |_| container::Style {
-                                border: Border {
-                                    color: p.selected,
-                                    width: 1.0,
-                                    radius: 4.0.into(),
-                                },
-                                ..Default::default()
-                            }),
-                    );
+                if let Some(ic) = self.platform_icons(&m.author.id) {
+                    head = head.push(ic);
                 }
             }
             if m.deleted {
@@ -2628,9 +2799,13 @@ fn rail_button<'a>(
         });
 
     let face: Element<'a, Msg> = match icon {
-        RailIcon::Text(label) => container(text(label).size(15).color(Color::WHITE))
-            .center(Length::Fixed(48.0))
-            .into(),
+        RailIcon::Text(label) => container(text(label).size(15).color(if selected {
+            Color::WHITE
+        } else {
+            p.text
+        }))
+        .center(Length::Fixed(48.0))
+        .into(),
         RailIcon::Image(h) => image(h)
             .width(Length::Fixed(48.0))
             .height(Length::Fixed(48.0))

@@ -6,7 +6,7 @@ A lightweight, native Rust client for Discord, built with [iced](https://iced.rs
 
 ## What works
 
-- Home screen like Discord's: a Friends page (Online / All tabs, status dots, click a friend to open a DM), a DM list with a search box, activity text under names, and a floating user card
+- Home screen like Discord's: a Friends page (Online / All / Pending / Blocked tabs, an Active Now panel, status dots, click a friend to open a DM), a DM list with a search box, activity text under names, and a floating user card
 - Collapsible channel categories, "joined the server" rows, Discord-style timestamps
 - Game detection uses Discord's own list of detectable games (thousands, with icons). The icon shows next to "Playing ..." and other people see it too. The list is cached for a week in `%APPDATA%\discord-lite\detectable.json`
 - Default theme "Discord" uses colors sampled from Discord's current dark theme
@@ -15,8 +15,8 @@ A lightweight, native Rust client for Discord, built with [iced](https://iced.rs
 - History loads 50 messages at a time; scroll up and older messages load automatically until the start of the channel
 - Sending, live updates, edits, deletes, typing indicators, unread markers
 - Discord-style messages: avatars, grouped messages, "Today at" stamps, date dividers, reply previews, reactions, inline images, file buttons, markdown (bold, italic, underline, strikethrough, code, code blocks, quotes, links, @mentions, #channels)
-- Themes: 8 built-in (Dark, Ash, Onyx, Light, Nord, Catppuccin Mocha, Dracula, Midnight Blue) plus your own
-- Plugins (Settings > Plugins, all off by default, searchable): MessageLogger, PlatformIndicators, FakeNitro, ForceOwnerCrown, 24HourClock, ShowMeYourName, ClearURLs, TextReplace, CustomRPC. A disabled plugin is skipped entirely. FakeNitro sends emoji as image links and unlocks no real Nitro feature.
+- Themes: 8 built-in (Dark, Ash, Onyx, Light, Nord, Catppuccin Mocha, Dracula, Midnight Blue, Discord Light) plus your own
+- Plugins (Settings > Plugins, all off by default, searchable): MessageLogger, PlatformIndicators, FakeNitro, ForceOwnerCrown (gold crown icon), 24HourClock, ShowMeYourName, ClearURLs, TextReplace, CustomRPC. A disabled plugin is skipped entirely. FakeNitro sends emoji as image links and unlocks no real Nitro feature.
 - Game / app detection: scans running processes every 15s and shows "Playing X" on your account
 
 ## Not built yet
@@ -88,3 +88,7 @@ Process names are matched case-insensitively. The built-in list lives in `src/ga
 2. Upload the contents of this folder (including the hidden `.github` folder) to it.
 3. Open the repository's **Actions** tab. The "Build Windows exe" job starts by itself (about 10 minutes on the first run).
 4. When it finishes, open the run and download `discord-lite-windows` under **Artifacts**. Unzip it to get `discord-lite.exe`.
+
+## Credits
+
+UI layout ideas (Friends tabs, Active Now, quick switcher) are inspired by the MIT-licensed [rediscord](https://github.com/igorm84/rediscord) project. No code or assets were copied. Discord's name and branding belong to Discord Inc.

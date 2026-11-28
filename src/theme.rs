@@ -69,6 +69,24 @@ impl Palette {
         red: c(237, 66, 69),
     };
 
+    /// Light mode colors taken from the user's reference stylesheet.
+    pub const DISCORD_LIGHT: Palette = Palette {
+        rail: c(228, 229, 233),
+        sidebar: c(242, 243, 245),
+        panel: c(236, 237, 239),
+        chat: c(255, 255, 255),
+        input: c(228, 229, 233),
+        hover: c(216, 217, 221),
+        selected: c(216, 217, 221),
+        text: c(46, 51, 56),
+        muted: c(91, 94, 101),
+        header: c(6, 6, 6),
+        accent: c(88, 101, 242),
+        link: c(0, 108, 231),
+        green: c(34, 165, 89),
+        red: c(217, 54, 59),
+    };
+
     pub const ASH: Palette = Palette {
         rail: c(35, 38, 41),
         sidebar: c(46, 49, 54),
@@ -120,6 +138,7 @@ pub fn presets() -> Vec<NamedTheme> {
         mk("Ash", Palette::ASH),
         mk("Onyx", Palette::ONYX),
         mk("Light", Palette::LIGHT),
+        mk("Discord Light", Palette::DISCORD_LIGHT),
         mk(
             "Nord",
             Palette {

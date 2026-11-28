@@ -184,10 +184,14 @@ pub fn parse_presence(d: &Value) -> PresenceInfo {
             })
             .map(String::from)
     });
+    let playing = d["activities"]
+        .as_array()
+        .is_some_and(|l| l.iter().any(|a| a["type"].as_u64() == Some(0)));
     PresenceInfo {
         status,
         platforms,
         activity,
+        playing,
     }
 }
 
@@ -280,11 +284,13 @@ mod tests {
         }));
         assert_eq!(info.status, "dnd");
         assert_eq!(info.activity.as_deref(), Some("Void Stranger"));
+        assert!(info.playing);
         assert!(info.online());
         let only_custom = parse_presence(&json!({
             "status": "idle", "activities": [{"type": 4, "name": "Custom Status", "state": "afk"}]
         }));
         assert_eq!(only_custom.activity.as_deref(), Some("afk"));
+        assert!(!only_custom.playing);
         assert!(!parse_presence(&json!({"status": "offline"})).online());
     }
     use tokio::net::TcpListener;

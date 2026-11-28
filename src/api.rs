@@ -67,8 +67,8 @@ impl Api {
         self.get(&format!("/guilds/{guild_id}/emojis")).await
     }
 
-    /// Accepted friends only.
-    pub async fn friends(&self) -> Result<Vec<User>> {
+    /// Relationships: 1 friend, 2 blocked, 3 incoming request, 4 outgoing request.
+    pub async fn friends(&self) -> Result<Vec<(u8, User)>> {
         #[derive(serde::Deserialize)]
         struct Rel {
             #[serde(rename = "type")]
@@ -76,7 +76,11 @@ impl Api {
             user: User,
         }
         let rels: Vec<Rel> = self.get("/users/@me/relationships").await?;
-        Ok(rels.into_iter().filter(|r| r.kind == 1).map(|r| r.user).collect())
+        Ok(rels
+            .into_iter()
+            .filter(|r| (1..=4).contains(&r.kind))
+            .map(|r| (r.kind, r.user))
+            .collect())
     }
 
     /// Opens (or fetches the existing) DM channel with a user.
