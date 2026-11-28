@@ -9,6 +9,8 @@ A lightweight, native Rust client for Discord, built with [iced](https://iced.rs
 - Home screen like Discord's: a Friends page (Online / All / Pending / Blocked tabs, an Active Now panel, status dots, click a friend to open a DM), a DM list with a search box, activity text under names, and a floating user card
 - Collapsible channel categories, "joined the server" rows, Discord-style timestamps
 - Game detection uses Discord's own list of detectable games (thousands, with icons). The icon shows next to "Playing ..." and other people see it too. The list is cached for a week in `%APPDATA%\discord-lite\detectable.json`
+- Customization (Settings > Appearance): text size and interface size sliders, and draggable panel edges (sidebar and right panel) that you can make wider or narrower. Sizes are saved. "Reset size and layout" restores defaults
+- App icons: any detected app shows its icon next to "Playing ...". Games use Discord's icon; other apps use the icon extracted from the exe (Windows, via PowerShell), and fall back to a lettered tile
 - Default theme "Discord" uses colors sampled from Discord's current dark theme
 
 - Token login (optionally remembered), server rail with icons, channel categories, DMs with avatars
