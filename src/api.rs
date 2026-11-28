@@ -92,6 +92,13 @@ impl Api {
         self.get("/users/@me/guilds").await
     }
 
+    pub async fn channel(&self, id: &str) -> Result<Channel> {
+        if id.is_empty() || !id.bytes().all(|byte| byte.is_ascii_digit()) {
+            return Err(anyhow!("Invalid channel ID"));
+        }
+        self.get(&format!("/channels/{id}")).await
+    }
+
     pub async fn guild_channels(&self, guild_id: &str) -> Result<Vec<Channel>> {
         self.get(&format!("/guilds/{guild_id}/channels")).await
     }

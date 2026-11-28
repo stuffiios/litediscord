@@ -59,6 +59,7 @@ static TASKBAR_COUNT: AtomicU32 = AtomicU32::new(0);
 
 const RAIL_WIDTH: f32 = 62.0;
 const RAIL_ICON_SIZE: f32 = 38.0;
+const DM_POP_DURATION: Duration = Duration::from_millis(190);
 const DIVIDER_WIDTH: f32 = 4.0;
 const CHAT_TEXT_SIZE: f32 = 15.0;
 const CHAT_LINE_HEIGHT: f32 = 1.35;
@@ -101,8 +102,7 @@ fn track_events(
         }
         iced::Event::Window(iced::window::Event::Focused) => {
             FOCUSED.store(true, Ordering::Relaxed);
-            #[cfg(windows)]
-            return Some(Msg::RefreshTaskbarBadge);
+            return Some(Msg::WindowFocused);
         }
         iced::Event::Window(iced::window::Event::Unfocused) => {
             FOCUSED.store(false, Ordering::Relaxed)
@@ -248,8 +248,7 @@ enum Msg {
     WindowResized,
     #[cfg(windows)]
     WindowOpened(iced::window::Id),
-    #[cfg(windows)]
-    RefreshTaskbarBadge,
+    WindowFocused,
     TokenChanged(String),
     RememberToggled(bool),
     Login,
@@ -286,6 +285,7 @@ enum Msg {
     ShowFriends,
     OpenDm(String),
     DmOpened(Result<Channel, String>),
+    UnreadDmLoaded(String, Option<Channel>),
     DmFilter(String),
     ToggleCategory(String),
     ToggleGames(bool),
@@ -389,6 +389,8 @@ struct App {
     guilds: Vec<Guild>,
     channels: HashMap<String, Vec<Channel>>,
     dms: Vec<Channel>,
+    unread_dm_pops: HashMap<String, (User, Instant)>,
+    pending_unread_dms: HashSet<String>,
     section: Section,
     current: Option<Channel>,
     messages: HashMap<String, Vec<Message>>,
@@ -559,6 +561,8 @@ impl App {
             guilds: Vec::new(),
             channels: HashMap::new(),
             dms: Vec::new(),
+            unread_dm_pops: HashMap::new(),
+            pending_unread_dms: HashSet::new(),
             section: Section::Home,
             current: None,
             messages: HashMap::new(),
@@ -1304,7 +1308,10 @@ impl App {
     }
 
     fn push_message(&mut self, m: Message) -> Task<Msg> {
-        let is_current = self.current.as_ref().is_some_and(|c| c.id == m.channel_id);
+        let is_dm = m.guild_id.is_none();
+        let focused = FOCUSED.load(Ordering::Relaxed);
+        let is_current = self.current.as_ref().is_some_and(|c| c.id == m.channel_id)
+            && (!is_dm || (focused && self.section == Section::Home && !self.show_friends && !self.settings_open));
         let own = self.me.as_ref().is_some_and(|u| u.id == m.author.id);
 
         if let Some(users) = self.typing.get_mut(&m.channel_id) {
@@ -1336,13 +1343,36 @@ impl App {
 
         if !is_current && !own {
             self.unread_channels.insert(m.channel_id.clone());
+            if is_dm {
+                if let Some((author, _)) = self.unread_dm_pops.get_mut(&m.channel_id) {
+                    *author = m.author.clone();
+                } else {
+                    self.unread_dm_pops.insert(m.channel_id.clone(), (m.author.clone(), Instant::now()));
+                }
+                let avatar = self.want_images(vec![m.author.avatar_url()]);
+                task = Task::batch([task, avatar]);
+                if !self.dms.iter().any(|dm| dm.id == m.channel_id) {
+                    if let Some(api) = self.api.clone() {
+                        let id = m.channel_id.clone();
+                        if self.pending_unread_dms.insert(id.clone()) {
+                            let load = Task::perform(
+                                async move {
+                                    let result = api.channel(&id).await.ok();
+                                    (id, result)
+                                },
+                                |(id, channel)| Msg::UnreadDmLoaded(id, channel),
+                            );
+                            task = Task::batch([task, load]);
+                        }
+                    }
+                }
+            }
             if let Some(g) = &m.guild_id {
                 self.unread_guilds.insert(g.clone());
             }
         }
 
         if !own {
-            let is_dm = m.guild_id.is_none();
             let mentions_me = m.mention_everyone
                 || self
                     .me
@@ -1355,7 +1385,6 @@ impl App {
                         *self.guild_mentions.entry(g.clone()).or_insert(0) += 1;
                     }
                 }
-                let focused = FOCUSED.load(Ordering::Relaxed);
                 if self.notifications && self.my_status != "dnd" && (!is_current || !focused) {
                     let mut title = m.author.display().to_string();
                     if let Some(c) = self.channels.values().flatten().find(|c| c.id == m.channel_id) {
@@ -1399,6 +1428,7 @@ impl App {
     /// Forget the unread/mention state of a channel.
     fn mark_read(&mut self, channel_id: &str) {
         self.unread_channels.remove(channel_id);
+        self.unread_dm_pops.remove(channel_id);
         let n = self.mentions.remove(channel_id).unwrap_or(0);
         if n > 0 {
             if let Some(g) = self
@@ -1451,8 +1481,15 @@ impl App {
                     self.refresh_taskbar_badge(),
                 ]);
             }
-            #[cfg(windows)]
-            Msg::RefreshTaskbarBadge => return self.refresh_taskbar_badge(),
+            Msg::WindowFocused => {
+                if self.section == Section::Home && !self.show_friends && !self.settings_open {
+                    if let Some(id) = self.current.as_ref().filter(|channel| channel.is_dm()).map(|channel| channel.id.clone()) {
+                        self.mark_read(&id);
+                    }
+                }
+                #[cfg(windows)]
+                return self.refresh_taskbar_badge();
+            }
             Msg::TokenChanged(t) => self.token_input = t,
             Msg::RememberToggled(v) => self.remember = v,
             Msg::Login => {
@@ -1508,6 +1545,8 @@ impl App {
                 self.guilds.clear();
                 self.channels.clear();
                 self.dms.clear();
+                self.unread_dm_pops.clear();
+                self.pending_unread_dms.clear();
                 self.messages.clear();
                 self.exhausted.clear();
                 self.message_search = None;
@@ -2238,6 +2277,22 @@ impl App {
                 return Task::batch([task, self.update(Msg::SelectChannel(ch))]);
             }
             Msg::DmOpened(Err(e)) => self.chat_error = Some(format!("Couldn't open DM: {e}")),
+            Msg::UnreadDmLoaded(id, channel) => {
+                self.pending_unread_dms.remove(&id);
+                if self.phase == Phase::Ready && self.unread_dm_pops.contains_key(&id) {
+                    if let Some(channel) = channel.filter(|channel| channel.is_dm() && channel.id == id) {
+                        if !self.dms.iter().any(|dm| dm.id == id) {
+                            let urls = channel.recipients.iter().map(User::avatar_url).collect();
+                            self.dms.push(channel);
+                            self.dms.sort_by_key(|dm| std::cmp::Reverse(snowflake(&dm.last_message_id)));
+                            if let Some((_, started)) = self.unread_dm_pops.get_mut(&id) {
+                                *started = Instant::now();
+                            }
+                            return self.want_images(urls);
+                        }
+                    }
+                }
+            }
             Msg::Noop => {}
             Msg::EmojiFontFound(r) => match r {
                 Ok((name, bytes)) => {
@@ -2639,6 +2694,9 @@ impl App {
                 );
             }
         }
+        if self.unread_dm_pops.values().any(|(_, started)| started.elapsed() < DM_POP_DURATION) {
+            subs.push(iced::time::every(Duration::from_millis(16)).map(|_| Msg::Noop));
+        }
         if self.drag.is_some() {
             subs.push(iced::event::listen_with(|event, _status, _window| match event {
                 iced::Event::Mouse(iced::mouse::Event::CursorMoved { position }) => {
@@ -2815,6 +2873,28 @@ impl App {
                 .height(Length::Fixed(2.0))
                 .style(bg(p.selected)),
         );
+        for dm in self.dms.iter().filter(|dm| self.unread_channels.contains(&dm.id)) {
+            let pop = self.unread_dm_pops.get(&dm.id);
+            let author = pop.map(|(user, _)| user).or_else(|| dm.recipients.first());
+            let progress = pop.map_or(1.0, |(_, started)| {
+                (started.elapsed().as_secs_f32() / DM_POP_DURATION.as_secs_f32()).min(1.0)
+            });
+            let icon = RailIcon::UnreadDm {
+                image: author.and_then(|user| self.images.get(&user.avatar_url())).cloned(),
+                label: initials(author.map_or_else(|| dm.label(), |user| user.display().to_owned()).as_str()),
+                progress,
+            };
+            list = list.push(rail_button(
+                p,
+                icon,
+                false,
+                true,
+                self.mentions.get(&dm.id).copied().unwrap_or(0),
+                Msg::SwitcherGo(Target::Channel(None, dm.clone())),
+                dm.label(),
+                Some(Msg::Context(Menu::Dm(dm.clone()))),
+            ));
+        }
         for g in &self.guilds {
             let icon = match g.icon_url().and_then(|u| self.images.get(&u)) {
                 Some(h) => RailIcon::Image(h.clone()),
@@ -6213,6 +6293,7 @@ fn letter_avatar<'a>(id: &str, letter: &str, size: f32) -> Element<'a, Msg> {
 
 enum RailIcon {
     Home,
+    UnreadDm { image: Option<Handle>, label: String, progress: f32 },
     Text(String),
     Image(Handle),
 }
@@ -6251,6 +6332,22 @@ fn rail_button<'a>(
             container(icons::icon(icons::Icon::Discord, 22.0, foreground))
                 .center(Length::Fixed(RAIL_ICON_SIZE))
                 .into()
+        }
+        RailIcon::UnreadDm { image: handle, label, progress } => {
+            let ease = 1.0 - (1.0 - progress).powi(3);
+            let size = RAIL_ICON_SIZE * (0.58 + 0.42 * ease);
+            let avatar: Element<'a, Msg> = if let Some(handle) = handle {
+                image(handle)
+                    .width(Length::Fixed(size))
+                    .height(Length::Fixed(size))
+                    .border_radius(size / 2.0)
+                    .opacity(ease)
+                    .into()
+            } else {
+                text(label).size(ts(14.0) * (0.7 + 0.3 * ease))
+                    .color(Color { a: ease, ..p.text }).into()
+            };
+            container(avatar).center(Length::Fixed(RAIL_ICON_SIZE)).into()
         }
         RailIcon::Text(label) => container(text(label).size(ts(15.0)).color(if selected {
             Color::WHITE
@@ -6586,6 +6683,22 @@ mod tests {
         let _ = app.update(ev("9", false));
         let _ = app.update(ev("8", false));
         assert_eq!(count(&app), None); // gone at zero
+    }
+
+    #[test]
+    fn receiving_more_unread_dms_keeps_the_first_animation_and_read_clears_it() {
+        let mut app = app_with_messages(1..=1);
+        app.notifications = false;
+        let mut incoming = msg(50, "hello");
+        incoming.channel_id = "dm1".into();
+        let _ = app.update(Msg::Gateway(GatewayEvent::MessageCreate(incoming.clone())));
+        let first = app.unread_dm_pops["dm1"].1;
+        incoming.id = "51".into();
+        let _ = app.update(Msg::Gateway(GatewayEvent::MessageCreate(incoming)));
+        assert_eq!(app.unread_dm_pops["dm1"].1, first);
+        assert_eq!(app.mentions.get("dm1"), Some(&2));
+        let _ = app.update(Msg::MarkRead("dm1".into()));
+        assert!(!app.unread_dm_pops.contains_key("dm1"));
     }
 
     #[test]

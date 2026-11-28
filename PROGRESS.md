@@ -150,3 +150,10 @@ Voice needs Discord's voice gateway, UDP audio, Opus, and Discord's end-to-end e
 - Respect suppressed previews and keep original links visible when image downloads fail.
 - Member sections use the visible membership as a lower bound for counts, and low-contrast role colors fall back to the theme text color.
 - Windows build and side-by-side checks pending.
+
+
+## Unread DM rail
+
+- Animate unread DM avatars into the server rail. Additional messages update the count, and reading the conversation clears the tile.
+- Load Discord channel details for DMs that were absent from the initial list.
+- Windows visual and live verification pending.
