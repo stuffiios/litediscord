@@ -4,6 +4,12 @@ Discord Lite is a native Rust client (iced) that logs in with your account token
 
 Status key: **Done** = built and checked in screenshots/tests here. **Untested live** = built, but never run against real Discord by me. **Todo** = not built yet.
 
+## HTTP request reliability
+
+- Authenticated reads time out after 15 seconds per attempt. An HTTP 429 with a valid retry delay of at most five seconds triggers one retry. Longer waits are shown as an error. Message sends and other write requests retain their existing behavior.
+- Added a unit test for parsing retry delays. Rust build and live verification are pending.
+- LiteDiscord uses iced and Discord's services. Existing token login is retained by request. The legacy account integration requires a separate compatibility review against Discord's officially supported interfaces.
+
 ## Messaging
 | Feature | Status |
 |---|---|
