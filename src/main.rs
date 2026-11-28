@@ -53,6 +53,10 @@ static WIN_W: AtomicU32 = AtomicU32::new(0x4490_c000); // 1150.0
 static WIN_H: AtomicU32 = AtomicU32::new(0x4434_0000); // 720.0
 static FOCUSED: AtomicBool = AtomicBool::new(true);
 
+const RAIL_WIDTH: f32 = 64.0;
+const DIVIDER_WIDTH: f32 = 5.0;
+const MIN_CHAT_WIDTH: f32 = 460.0;
+
 fn load_f(a: &AtomicU32) -> f32 {
     f32::from_bits(a.load(Ordering::Relaxed))
 }
@@ -79,6 +83,7 @@ fn track_events(
         iced::Event::Window(iced::window::Event::Resized(size)) => {
             WIN_W.store(size.width.to_bits(), Ordering::Relaxed);
             WIN_H.store(size.height.to_bits(), Ordering::Relaxed);
+            return Some(Msg::WindowResized);
         }
         iced::Event::Window(iced::window::Event::FileDropped(path)) => {
             return Some(Msg::FileDropped(path));
@@ -224,6 +229,7 @@ struct Bootstrap {
 
 #[derive(Debug, Clone)]
 enum Msg {
+    WindowResized,
     TokenChanged(String),
     RememberToggled(bool),
     Login,
@@ -1356,6 +1362,7 @@ impl App {
 
     fn update(&mut self, msg: Msg) -> Task<Msg> {
         match msg {
+            Msg::WindowResized => {}
             Msg::TokenChanged(t) => self.token_input = t,
             Msg::RememberToggled(v) => self.remember = v,
             Msg::Login => {
@@ -2524,12 +2531,23 @@ impl App {
         .into()
     }
 
+    fn sidebar_width(&self) -> f32 {
+        let available = load_f(&WIN_W) - RAIL_WIDTH - DIVIDER_WIDTH - MIN_CHAT_WIDTH;
+        self.sidebar_w.min(available.max(180.0))
+    }
+
+    fn room_for_right_panel(&self) -> bool {
+        load_f(&WIN_W)
+            >= RAIL_WIDTH + self.sidebar_width() + 2.0 * DIVIDER_WIDTH
+                + MIN_CHAT_WIDTH + self.right_w
+    }
+
     /// A thin strip you can drag to resize the panel next to it.
     fn divider(&self, panel: Panel) -> Element<'_, Msg> {
         let p = self.palette;
         mouse_area(
             container(Space::new())
-                .width(Length::Fixed(5.0))
+                .width(Length::Fixed(DIVIDER_WIDTH))
                 .height(Length::Fill)
                 .style(bg(p.rail)),
         )
@@ -2594,8 +2612,8 @@ impl App {
             ));
         }
 
-        container(scrollable(list.align_x(Alignment::Center)).width(Length::Fixed(72.0)))
-            .width(Length::Fixed(72.0))
+        container(scrollable(list.align_x(Alignment::Center)).width(Length::Fixed(RAIL_WIDTH)))
+            .width(Length::Fixed(RAIL_WIDTH))
             .height(Length::Fill)
             .style(bg(p.rail))
             .into()
@@ -2608,7 +2626,7 @@ impl App {
             Section::Guild(id) => self.guild_sidebar(id),
         };
         container(column![body, self.voice_panel(), self.user_panel()])
-            .width(Length::Fixed(self.sidebar_w))
+            .width(Length::Fixed(self.sidebar_width()))
             .height(Length::Fill)
             .style(bg(p.sidebar))
             .into()
@@ -3302,12 +3320,10 @@ impl App {
             }
         }
 
-        let divider = self.divider(Panel::Right);
-        let body = row![
-            scrollable(list).width(Length::Fill).height(Length::Fill),
-            divider,
-            self.active_now()
-        ];
+        let mut body = row![scrollable(list).width(Length::Fill).height(Length::Fill)];
+        if self.room_for_right_panel() {
+            body = body.push(self.divider(Panel::Right)).push(self.active_now());
+        }
 
         container(column![header, body])
             .width(Length::Fill)
@@ -3432,7 +3448,7 @@ impl App {
             _ => None,
         };
         match guild {
-            Some(g) if self.show_members => row![
+            Some(g) if self.show_members && self.room_for_right_panel() => row![
                 self.chat_column(),
                 self.divider(Panel::Right),
                 self.members_panel(&g)
@@ -3486,11 +3502,12 @@ impl App {
             head_row = head_row.push(Space::new().width(Length::Fill));
         }
         if in_guild {
-            let on = self.show_members;
+            let room = self.room_for_right_panel();
+            let on = self.show_members && room;
             head_row = head_row.push(
                 button(icons::icon(icons::Icon::Person, 20.0, if on { p.header } else { p.muted }))
                     .padding(4)
-                    .on_press(Msg::ToggleMembers)
+                    .on_press_maybe(room.then_some(Msg::ToggleMembers))
                     .style(move |_, st| button::Style {
                         background: matches!(st, button::Status::Hovered)
                             .then(|| Background::Color(p.hover)),
@@ -3592,6 +3609,27 @@ impl App {
             .padding(14)
             .size(ts(16.0))
             .style(input_style(p));
+        let can_send = self.api.is_some()
+            && !self.uploading
+            && (!self.input.trim().is_empty()
+                || (!self.staged.is_empty() && self.editing.is_none()));
+        let send = button(
+            text(if self.editing.is_some() { "Save" } else { "Send" })
+                .size(ts(13.0))
+                .font(bold()),
+        )
+        .padding([7, 12])
+        .on_press_maybe(can_send.then_some(Msg::Send))
+        .style(move |_, status| {
+            if matches!(status, button::Status::Disabled) {
+                button::Style {
+                    text_color: p.muted,
+                    ..Default::default()
+                }
+            } else {
+                solid_button(p.accent, status)
+            }
+        });
         let mut composer = Column::new();
         if !self.staged.is_empty() {
             let mut chips = iced::widget::Row::new().spacing(8);
@@ -3639,7 +3677,9 @@ impl App {
             );
         }
         composer = composer.push(
-            container(row![plus, field].align_y(Alignment::Center)).style(move |_| container::Style {
+            container(row![plus, field, send].spacing(8).align_y(Alignment::Center))
+                .padding([4, 8])
+                .style(move |_| container::Style {
                 background: Some(Background::Color(p.panel)),
                 border: if self.staged.is_empty() {
                     border::rounded(8)
