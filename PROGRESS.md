@@ -24,7 +24,13 @@ Status key: **Done** = built and checked in screenshots/tests here. **Untested l
 | Embeds (link previews, rich embeds) | Todo |
 | Custom server emoji images | Todo |
 | Threads and forums | Todo |
-| Search | Todo |
+| Search loaded channel and DM history by message text or author | Implemented in the draft PR. Windows build and live checks pending. |
+| Full-history server search and advanced filters | Todo |
+
+## Composer emoji picker
+
+- The composer now opens the shared Unicode emoji picker. Choosing an emoji appends it to the draft without sending it.
+- Added Rust tests for emoji insertion and message search matching. The tests still need to run.
 
 ## People
 | Feature | Status |
