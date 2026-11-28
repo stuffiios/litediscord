@@ -57,8 +57,13 @@ static FOCUSED: AtomicBool = AtomicBool::new(true);
 #[cfg(windows)]
 static TASKBAR_COUNT: AtomicU32 = AtomicU32::new(0);
 
-const RAIL_WIDTH: f32 = 64.0;
-const DIVIDER_WIDTH: f32 = 5.0;
+const RAIL_WIDTH: f32 = 62.0;
+const RAIL_ICON_SIZE: f32 = 38.0;
+const DIVIDER_WIDTH: f32 = 4.0;
+const CHAT_TEXT_SIZE: f32 = 15.0;
+const CHAT_LINE_HEIGHT: f32 = 1.35;
+const MESSAGE_AVATAR_SIZE: f32 = 36.0;
+const MESSAGE_GAP: f32 = 12.0;
 const MIN_CHAT_WIDTH: f32 = 460.0;
 
 fn load_f(a: &AtomicU32) -> f32 {
@@ -2709,7 +2714,7 @@ impl App {
             .map(|c| self.mentions.get(&c.id).copied().unwrap_or(0))
             .sum();
 
-        let mut list = Column::new().spacing(8).padding([8, 0]);
+        let mut list = Column::new().spacing(5).padding([7, 0]);
         list = list.push(rail_button(
             p,
             RailIcon::Text("DM".into()),
@@ -2768,24 +2773,24 @@ impl App {
         let search = container(
             text_input("Find or start a conversation", &self.dm_filter)
                 .on_input(Msg::DmFilter)
-                .padding(8)
+                .padding([6, 8])
                 .size(ts(14.0))
                 .style(input_style(p)),
         )
-        .padding([10, 10]);
+        .padding([8, 8]);
 
         let sel = self.show_friends;
         let color = if sel { p.header } else { p.muted };
         let friends_btn = container(
-            button(text("Friends").size(ts(16.0)).color(color))
+            button(text("Friends").size(ts(14.0)).color(color))
                 .width(Length::Fill)
-                .padding([10, 12])
+                .padding([8, 10])
                 .on_press(Msg::ShowFriends)
                 .style(self.sidebar_button_style(sel, color)),
         )
         .padding([0, 8]);
 
-        let label = container(text("Direct Messages").size(ts(13.0)).color(p.muted)).padding([14, 16]);
+        let label = container(text("Direct Messages").size(ts(13.0)).color(p.muted)).padding([10, 16]);
 
         let f = self.dm_filter.to_lowercase();
         let items: Vec<Element<'_, Msg>> = self
@@ -2946,14 +2951,14 @@ impl App {
         let selected = self.current.as_ref().is_some_and(|cur| cur.id == c.id);
         let unread = self.unread_channels.contains(&c.id);
         let color = if selected || unread { p.header } else { p.muted };
-        let mut t = text(format!("# {}", c.label())).size(ts(16.0)).color(color);
+        let mut t = text(format!("# {}", c.label())).size(ts(14.0)).color(color);
         if unread && !selected {
             t = t.font(bold());
         }
         mouse_area(
             button(t)
                 .width(Length::Fill)
-                .padding([6, 10])
+                .padding([5, 10])
                 .on_press(Msg::SelectChannel(c.clone()))
                 .style(self.sidebar_button_style(selected, color)),
         )
@@ -2966,7 +2971,7 @@ impl App {
         let selected = self.current.as_ref().is_some_and(|cur| cur.id == c.id);
         let unread = self.unread_channels.contains(&c.id);
         let color = if selected || unread { p.header } else { p.muted };
-        let mut t = text(c.label()).size(ts(16.0)).color(color);
+        let mut t = text(c.label()).size(ts(14.0)).color(color);
         if unread && !selected {
             t = t.font(bold());
         }
@@ -2977,12 +2982,12 @@ impl App {
                     let info = self.presence.get(&u.id);
                     let status = info.map(|i| i.status.as_str()).unwrap_or("offline");
                     (
-                        self.status_avatar(u, 32.0, status, p.sidebar),
+                        self.status_avatar(u, 30.0, status, p.sidebar),
                         info.and_then(|i| i.activity.clone()),
                     )
                 }
                 _ => (
-                    letter_avatar("0", "#", 32.0),
+                    letter_avatar("0", "#", 30.0),
                     Some(format!("{} Members", c.recipients.len() + 1)),
                 ),
             };
@@ -3000,11 +3005,11 @@ impl App {
         };
         let mut names = Column::new().push(name_row);
         if let Some(s) = subtitle {
-            names = names.push(text(s).size(ts(12.0)).color(p.muted));
+            names = names.push(text(s).size(ts(11.0)).color(p.muted));
         }
         let main = button(row![face, names].spacing(10).align_y(Alignment::Center))
             .width(Length::Fill)
-            .padding([5, 8])
+            .padding([4, 8])
             .on_press(Msg::SelectChannel(c.clone()))
             .style(self.sidebar_button_style(selected, color));
 
@@ -3665,7 +3670,7 @@ impl App {
                 .style(self.sidebar_button_style(search_open, p.text)),
         );
         let header = container(head_row)
-            .padding([14, 16])
+            .padding([10, 14])
             .width(Length::Fill)
             .style(move |_| container::Style {
                 background: Some(Background::Color(p.chat)),
@@ -3681,7 +3686,7 @@ impl App {
         let filtering = !needle.is_empty();
         let body: Element<'_, Msg> = match self.messages.get(&ch.id) {
             Some(list) => {
-                let mut col = Column::new().spacing(2).padding([8, 16]);
+                let mut col = Column::new().spacing(2).padding([8, 14]);
 
                 if !filtering && self.exhausted.contains(&ch.id) {
                     col = col.push(
@@ -3755,16 +3760,19 @@ impl App {
         };
 
         let placeholder = format!("Message {title}");
-        let plus = button(icons::icon(icons::Icon::Plus, 24.0, p.muted))
+        let plus = button(icons::icon(icons::Icon::Plus, 20.0, p.muted))
             .padding([0, 10])
             .on_press(Msg::PickFiles)
             .style(|_, _| button::Style::default());
         let field = text_input(&placeholder, &self.input)
             .on_input(Msg::InputChanged)
             .on_submit(Msg::Send)
-            .padding(14)
-            .size(ts(16.0))
-            .style(input_style(p));
+            .padding([10, 2])
+            .size(ts(CHAT_TEXT_SIZE))
+            .style(move |theme, state| text_input::Style {
+                background: Background::Color(Color::TRANSPARENT),
+                ..input_style(p)(theme, state)
+            });
         let can_send = self.api.is_some()
             && !self.uploading
             && (!self.input.trim().is_empty()
@@ -3838,16 +3846,20 @@ impl App {
         }
         composer = composer.push(
             container(row![plus, field, emoji_button, send].spacing(8).align_y(Alignment::Center))
-                .padding([4, 8])
+                .padding([3, 7])
                 .style(move |_| container::Style {
-                background: Some(Background::Color(p.panel)),
-                border: if self.staged.is_empty() {
-                    border::rounded(8)
-                } else {
-                    border::rounded(iced::border::Radius::default().bottom(8))
-                },
-                ..Default::default()
-            }),
+                    background: Some(Background::Color(p.input)),
+                    border: Border {
+                        color: p.selected,
+                        width: 1.0,
+                        radius: if self.staged.is_empty() {
+                            8.0.into()
+                        } else {
+                            iced::border::Radius::default().bottom(8)
+                        },
+                    },
+                    ..Default::default()
+                }),
         );
         let input = container(composer).padding([0, 16]);
 
@@ -4093,7 +4105,7 @@ impl App {
         rich_text(items)
             .on_link_click(Msg::OpenLink)
             .size(size)
-            .line_height(1.375)
+            .line_height(CHAT_LINE_HEIGHT)
             .into()
     }
 
@@ -4131,7 +4143,7 @@ impl App {
             },
         );
 
-        let mut body = Column::new().spacing(2).width(Length::Fill);
+        let mut body = Column::new().spacing(1).width(Length::Fill);
 
         if group_start {
             let stamp = m
@@ -4141,8 +4153,8 @@ impl App {
             let mut head = row![
                 mouse_area(
                     text(m.author.display().to_string())
-                        .size(ts(15.0))
-                        .font(bold())
+                        .size(ts(14.0))
+                        .font(Font { weight: Weight::Semibold, ..Font::DEFAULT })
                         .color(p.header)
                 )
                 .on_press(Msg::OpenProfile(m.author.clone()))
@@ -4186,11 +4198,11 @@ impl App {
             match block {
                 Block::Text(spans) => {
                     if !spans.is_empty() {
-                        body = body.push(self.rich(&spans, ts(16.0)));
+                        body = body.push(self.rich(&spans, ts(CHAT_TEXT_SIZE)));
                     }
                 }
                 Block::Blank => {
-                    body = body.push(Space::new().height(Length::Fixed(ts(16.0) * 1.375)));
+                    body = body.push(Space::new().height(Length::Fixed(ts(CHAT_TEXT_SIZE) * CHAT_LINE_HEIGHT)));
                 }
                 Block::Heading(level, mut spans) => {
                     for sp in &mut spans {
@@ -4214,9 +4226,9 @@ impl App {
                         row![
                             Space::new().width(Length::Fixed(8.0 + 18.0 * level as f32)),
                             text(if level % 2 == 0 { "\u{2022}" } else { "\u{25E6}" })
-                                .size(ts(16.0))
+                                .size(ts(CHAT_TEXT_SIZE))
                                 .color(p.text),
-                            self.rich(&spans, ts(16.0)),
+                            self.rich(&spans, ts(CHAT_TEXT_SIZE)),
                         ]
                         .spacing(8),
                     );
@@ -4224,7 +4236,7 @@ impl App {
                 Block::Quote(spans) => {
                     // The bar is an overlay so it takes the quote's height.
                     body = body.push(stack![
-                        container(self.rich(&spans, ts(16.0)))
+                        container(self.rich(&spans, ts(CHAT_TEXT_SIZE)))
                             .padding(iced::Padding::ZERO.left(14.0)),
                         container(Space::new())
                             .width(Length::Fixed(4.0))
@@ -4359,12 +4371,12 @@ impl App {
         }
 
         let gutter: Element<'a, Msg> = if group_start {
-            mouse_area(self.avatar(&m.author, 40.0))
+            mouse_area(self.avatar(&m.author, MESSAGE_AVATAR_SIZE))
                 .on_press(Msg::OpenProfile(m.author.clone()))
                 .interaction(iced::mouse::Interaction::Pointer)
                 .into()
         } else {
-            Space::new().width(Length::Fixed(40.0)).into()
+            Space::new().width(Length::Fixed(MESSAGE_AVATAR_SIZE)).into()
         };
 
         let mut outer = Column::new();
@@ -4385,7 +4397,7 @@ impl App {
                 };
                 outer = outer.push(
                     row![
-                        Space::new().width(Length::Fixed(54.0)),
+                        Space::new().width(Length::Fixed(MESSAGE_AVATAR_SIZE + MESSAGE_GAP)),
                         face,
                         text(format!("@{who}")).size(ts(13.0)).font(bold()).color(p.muted),
                         text(preview).size(ts(13.0)).color(p.muted),
@@ -4395,9 +4407,10 @@ impl App {
                 );
             }
         }
-        let top_pad = if group_start { 10.0 } else { 0.0 };
-        outer = outer.push(row![gutter, body].spacing(14));
+        let top_pad = if group_start { 9.0 } else { 0.0 };
+        outer = outer.push(row![gutter, body].spacing(MESSAGE_GAP));
         let tint = m.deleted;
+        let mentions_me = m.mentions.iter().any(|user| self.is_me(&user.id));
         let hovered = self.hover_msg.as_deref() == Some(m.id.as_str());
         let inner = container(outer)
             .padding(iced::Padding::ZERO.top(top_pad))
@@ -4405,6 +4418,8 @@ impl App {
             .style(move |_| container::Style {
                 background: if tint {
                     Some(Background::Color(Color { a: 0.12, ..p.red }))
+                } else if mentions_me {
+                    Some(Background::Color(Color { a: 0.14, ..p.accent }))
                 } else if hovered {
                     Some(Background::Color(Color { a: 0.06, ..p.text }))
                 } else {
@@ -5813,7 +5828,7 @@ fn rail_button<'a>(
     ctx: Option<Msg>,
 ) -> Element<'a, Msg> {
     let pill_h = if selected {
-        36.0
+        28.0
     } else if unread {
         8.0
     } else {
@@ -5834,18 +5849,18 @@ fn rail_button<'a>(
         } else {
             p.text
         }))
-        .center(Length::Fixed(48.0))
+        .center(Length::Fixed(RAIL_ICON_SIZE))
         .into(),
         RailIcon::Image(h) => image(h)
-            .width(Length::Fixed(48.0))
-            .height(Length::Fixed(48.0))
-            .border_radius(if selected { 16.0 } else { 24.0 })
+            .width(Length::Fixed(RAIL_ICON_SIZE))
+            .height(Length::Fixed(RAIL_ICON_SIZE))
+            .border_radius(if selected { 11.0 } else { 15.0 })
             .into(),
     };
 
     let btn = button(face).padding(0).on_press(msg).style(move |_, status| {
         let hovered = matches!(status, button::Status::Hovered);
-        let radius = if selected || hovered { 16.0 } else { 24.0 };
+        let radius = if selected || hovered { 11.0 } else { 15.0 };
         let color = if selected || hovered { p.accent } else { p.chat };
         button::Style {
             background: Some(Background::Color(color)),
@@ -5859,8 +5874,8 @@ fn rail_button<'a>(
         stack![
             btn,
             container(count_badge(p, badge))
-                .width(Length::Fixed(48.0))
-                .height(Length::Fixed(48.0))
+                .width(Length::Fixed(RAIL_ICON_SIZE))
+                .height(Length::Fixed(RAIL_ICON_SIZE))
                 .align_x(iced::alignment::Horizontal::Right)
                 .align_y(iced::alignment::Vertical::Bottom)
         ]
@@ -5892,7 +5907,7 @@ fn rail_button<'a>(
         None => face,
     };
 
-    row![pill, Space::new().width(Length::Fixed(8.0)), face]
+    row![pill, Space::new().width(Length::Fixed(6.0)), face]
         .align_y(Alignment::Center)
         .into()
 }

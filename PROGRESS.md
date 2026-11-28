@@ -100,3 +100,10 @@ Voice needs Discord's voice gateway, UDP audio, Opus, and Discord's end-to-end e
 - Added a taskbar overlay for unread DMs and mentions, including counts up to 99+ and clearing when those conversations are read or the user logs out.
 - Added a compact layout preset and an active DM call panel with mute, deafen, and disconnect controls.
 - Windows build and live checks pending.
+
+
+## Desktop typography and spacing
+
+- Tightened the server rail, channel and DM rows, chat header, message typography, and composer with the existing theme colors and platform font.
+- Added a theme-colored highlight for messages that mention the signed-in user.
+- Visual verification on Windows is pending.
