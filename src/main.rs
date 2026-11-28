@@ -341,6 +341,13 @@ enum Msg {
     TestNotify,
 }
 
+struct PendingUpload {
+    channel_id: String,
+    content: String,
+    reply_to: Option<String>,
+    guild_id: Option<String>,
+}
+
 struct App {
     phase: Phase,
     token_input: String,
@@ -404,7 +411,7 @@ struct App {
     speaking: HashSet<String>,
     mic_muted: bool,
     deafened: bool,
-    pending_upload: Option<(String, Option<String>, Option<String>)>,
+    pending_upload: Option<PendingUpload>,
     uploading: bool,
     viewer: Option<(String, String)>,
     presence: HashMap<String, PresenceInfo>,
@@ -1611,7 +1618,12 @@ impl App {
                 };
                 if has_files {
                     self.uploading = true;
-                    self.pending_upload = Some((content, reply, guild));
+                    self.pending_upload = Some(PendingUpload {
+                        channel_id: ch.id,
+                        content,
+                        reply_to: reply,
+                        guild_id: guild,
+                    });
                     let paths = std::mem::take(&mut self.staged);
                     return Task::perform(
                         async move { api::read_files(paths).await.map_err(|e| e.to_string()) },
@@ -1629,8 +1641,7 @@ impl App {
             }
             Msg::UploadRead(res) => {
                 let pending = self.pending_upload.take();
-                let (Some((content, reply, guild)), Some(api), Some(ch)) =
-                    (pending, self.api.clone(), self.current.clone())
+                let (Some(upload), Some(api)) = (pending, self.api.clone())
                 else {
                     self.uploading = false;
                     return Task::none();
@@ -1640,9 +1651,9 @@ impl App {
                         return Task::perform(
                             async move {
                                 api.send_files(
-                                    &ch.id,
-                                    &content,
-                                    reply.as_deref().map(|r| (r, guild.as_deref())),
+                                    &upload.channel_id,
+                                    &upload.content,
+                                    upload.reply_to.as_deref().map(|id| (id, upload.guild_id.as_deref())),
                                     files,
                                 )
                                 .await
