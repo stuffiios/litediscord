@@ -295,6 +295,7 @@ enum Msg {
     ToggleMessageSearch,
     MessageSearchChanged(String),
     InsertComposerEmoji(String),
+    InsertUserMention(String),
     LoadMoreSearchHistory,
     OpenSwitcher,
     SwitcherInput(String),
@@ -1596,6 +1597,20 @@ impl App {
                 self.popup = None;
                 if self.current.is_some() {
                     self.input.push_str(&emoji);
+                }
+            }
+            Msg::InsertUserMention(id) => {
+                if let (Some(channel), Some((start, query))) =
+                    (&self.current, trailing_mention_query(&self.input))
+                {
+                    let found = self
+                        .mention_candidates(channel, query)
+                        .iter()
+                        .any(|(user, _)| user.id == id);
+                    if found {
+                        self.input.truncate(start);
+                        self.input.push_str(&format!("<@{id}> "));
+                    }
                 }
             }
             Msg::Send => {
@@ -3791,6 +3806,35 @@ impl App {
         if self.editing.is_some() {
             col = col.push(self.input_bar("Editing message".into(), Msg::CancelEdit));
         }
+        if let Some((_, query)) = trailing_mention_query(&self.input) {
+            let candidates = self.mention_candidates(ch, query);
+            if !candidates.is_empty() {
+                let mut suggestions = Column::new().spacing(2);
+                for (user, label) in candidates {
+                    let name = if label == user.username.as_str() {
+                        format!("@{}", user.username)
+                    } else {
+                        format!("{label}  ·  @{}", user.username)
+                    };
+                    suggestions = suggestions.push(
+                        button(text(name).size(ts(13.0)).color(p.text))
+                            .width(Length::Fill)
+                            .padding([5, 8])
+                            .on_press(Msg::InsertUserMention(user.id.clone()))
+                            .style(self.sidebar_button_style(false, p.text)),
+                    );
+                }
+                col = col.push(
+                    container(
+                        container(suggestions)
+                            .width(Length::Fill)
+                            .padding(4)
+                            .style(bg(p.panel)),
+                    )
+                    .padding([4, 16]),
+                );
+            }
+        }
         col = col.push(input).push(
             container(text(typing_line).size(ts(12.0)).color(p.muted))
                 .padding([2, 16])
@@ -3802,6 +3846,42 @@ impl App {
             .height(Length::Fill)
             .style(bg(p.chat))
             .into()
+    }
+
+    fn mention_candidates<'a>(
+        &'a self,
+        channel: &'a Channel,
+        query: &str,
+    ) -> Vec<(&'a User, &'a str)> {
+        let members = match &self.section {
+            Section::Guild(guild) if !channel.is_dm() => self.member_lists.get(guild),
+            _ => None,
+        };
+        let members = members.into_iter().flatten().flatten().filter_map(|item| {
+            match item {
+                ListItem::Member(member) => {
+                    let user = &member.user;
+                    Some((user, member.nick.as_deref().unwrap_or_else(|| user.display())))
+                }
+                ListItem::Group { .. } => None,
+            }
+        });
+        let recipients = channel.recipients.iter().map(|user| (user, user.display()));
+        let authors = self.messages.get(&channel.id).into_iter().flatten().rev().map(|message| {
+            (&message.author, message.author.display())
+        });
+        let query = query.to_lowercase();
+        let mut seen = HashSet::new();
+        recipients.chain(members).chain(authors)
+            .filter(|(user, label)| {
+                !self.is_me(&user.id)
+                    && (label.to_lowercase().starts_with(query.as_str())
+                        || user.display().to_lowercase().starts_with(query.as_str())
+                        || user.username.to_lowercase().starts_with(query.as_str()))
+                    && seen.insert(user.id.as_str())
+            })
+            .take(4)
+            .collect()
     }
 
     fn typing_text(&self, channel_id: &str) -> String {
@@ -5516,6 +5596,16 @@ fn solid_button(color: Color, status: button::Status) -> button::Style {
     }
 }
 
+fn trailing_mention_query(input: &str) -> Option<(usize, &str)> {
+    let token = input.rsplit(char::is_whitespace).next()?;
+    let start = input.len() - token.len();
+    let query = token.strip_prefix('@')?;
+    query
+        .chars()
+        .all(|c| c.is_alphanumeric() || c == '_' || c == '.')
+        .then_some((start, query))
+}
+
 fn message_matches(message: &Message, needle: &str) -> bool {
     message.content.to_lowercase().contains(needle)
         || message.author.display().to_lowercase().contains(needle)
@@ -5810,6 +5900,29 @@ mod tests {
         assert!(message_matches(&message, "test member"));
         assert!(message_matches(&message, "memberexample"));
         assert!(!message_matches(&message, "unrelated"));
+    }
+
+    #[test]
+    fn mention_completion_is_limited_to_the_trailing_token() {
+        assert_eq!(trailing_mention_query("@"), Some((0, "")));
+        assert_eq!(trailing_mention_query("hi\u{2003}@É"), Some((5, "É")));
+        assert_eq!(trailing_mention_query("mail@example.com"), None);
+        assert_eq!(trailing_mention_query("hi @someone "), None);
+        assert_eq!(trailing_mention_query("<@123>"), None);
+    }
+
+    #[test]
+    fn selecting_a_mention_replaces_the_query_and_keeps_the_draft() {
+        let mut app = app_with_messages(1..=1);
+        let author = &mut app.messages.get_mut("c1").unwrap()[0].author;
+        author.id = "42".into();
+        author.username = "example".into();
+        app.input = "Hello @EXA".into();
+
+        let _ = app.update(Msg::InsertUserMention("7".into()));
+        assert_eq!(app.input, "Hello @EXA");
+        let _ = app.update(Msg::InsertUserMention("42".into()));
+        assert_eq!(app.input, "Hello <@42> ");
     }
 
     #[test]
