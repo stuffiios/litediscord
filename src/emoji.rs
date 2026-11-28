@@ -106,6 +106,19 @@ pub fn split(s: &str) -> Vec<Seg> {
     out
 }
 
+/// Up to three Unicode emoji, with no surrounding text other than whitespace.
+pub fn standalone(text: &str) -> Option<Vec<String>> {
+    let mut glyphs = Vec::new();
+    for segment in split(text) {
+        match segment {
+            Seg::Emoji(emoji) if glyphs.len() < 3 => glyphs.push(emoji),
+            Seg::Text(text) if text.trim().is_empty() => {}
+            _ => return None,
+        }
+    }
+    (!glyphs.is_empty()).then_some(glyphs)
+}
+
 pub fn has_emoji(s: &str) -> bool {
     split(s).iter().any(|g| matches!(g, Seg::Emoji(_)))
 }
@@ -303,6 +316,16 @@ mod tests {
     fn text_symbols_need_selector() {
         assert!(emojis("© ™ ↔ ♥ 1 # *").is_empty());
         assert_eq!(emojis("❤️ ©️"), vec!["❤️", "©️"]);
+    }
+
+    #[test]
+    fn standalone_emoji_accepts_clusters_and_rejects_mixed_content() {
+        assert_eq!(standalone(" 👍🏽 ☠️ "), Some(vec!["👍🏽".into(), "☠️".into()]));
+        assert_eq!(standalone("🇪🇬").unwrap().len(), 1);
+        assert!(standalone("hello ☠️").is_none());
+        assert!(standalone("😂😂😂😂").is_none());
+        assert!(standalone("`☠️`").is_none());
+        assert!(standalone(" ").is_none());
     }
 
     #[test]

@@ -61,12 +61,14 @@ const RAIL_WIDTH: f32 = 62.0;
 const RAIL_ICON_SIZE: f32 = 38.0;
 const DM_POP_DURATION: Duration = Duration::from_millis(190);
 const DIVIDER_WIDTH: f32 = 4.0;
-const CHAT_TEXT_SIZE: f32 = 15.0;
+const CHAT_TEXT_SIZE: f32 = 14.0;
+const LARGE_EMOJI_SIZE: f32 = 52.0;
 const CHAT_LINE_HEIGHT: f32 = 1.35;
 const MESSAGE_AVATAR_SIZE: f32 = 36.0;
 const MESSAGE_GAP: f32 = 12.0;
-const MESSAGE_ACTION_SIZE: f32 = 30.0;
-const MESSAGE_ACTION_INSET: f32 = 2.0;
+const MESSAGE_ACTION_WIDTH: f32 = 30.0;
+const MESSAGE_ACTION_HEIGHT: f32 = 22.0;
+const MESSAGE_ACTION_INSET: f32 = 1.0;
 const MIN_CHAT_WIDTH: f32 = 460.0;
 
 fn load_f(a: &AtomicU32) -> f32 {
@@ -1131,9 +1133,12 @@ impl App {
 
     /// One emoji as text, drawn with the emoji font when there is one.
     fn emoji_el<'a>(&self, e: &str, px: f32) -> Element<'a, Msg> {
-        let mut t = text(e.to_string()).size(px * 0.8).color(self.palette.text);
+        let mut t = text(e.to_string())
+            .size(px * 0.8)
+            .color(self.palette.text)
+            .shaping(iced::widget::text::Shaping::Advanced);
         if let Some(f) = self.emoji_font().filter(|_| emoji::has_emoji(e)) {
-            t = t.font(f).shaping(iced::widget::text::Shaping::Advanced);
+            t = t.font(f);
         }
         t.into()
     }
@@ -3859,7 +3864,7 @@ impl App {
         let filtering = !needle.is_empty();
         let body: Element<'_, Msg> = match self.messages.get(&ch.id) {
             Some(list) => {
-                let mut col = Column::new().spacing(2).padding([8, 14]);
+                let mut col = Column::new().spacing(1).padding([8, 14]);
 
                 if !filtering && self.exhausted.contains(&ch.id) {
                     col = col.push(
@@ -4548,75 +4553,88 @@ impl App {
             body = body.push(head);
         }
 
-        for block in markdown::parse(&content) {
-            match block {
-                Block::Text(spans) => {
-                    if !spans.is_empty() {
-                        body = body.push(self.rich(&spans, ts(CHAT_TEXT_SIZE)));
+        let large_emoji = if m.attachments.is_empty() && m.embeds.is_empty() {
+            emoji::standalone(&content)
+        } else {
+            None
+        };
+        if let Some(emoji) = large_emoji {
+            let mut icons = row![].spacing(5);
+            for glyph in emoji {
+                icons = icons.push(self.emoji_el(&glyph, ts(LARGE_EMOJI_SIZE)));
+            }
+            body = body.push(icons);
+        } else {
+            for block in markdown::parse(&content) {
+                match block {
+                    Block::Text(spans) => {
+                        if !spans.is_empty() {
+                            body = body.push(self.rich(&spans, ts(CHAT_TEXT_SIZE)));
+                        }
                     }
-                }
-                Block::Blank => {
-                    body = body.push(Space::new().height(Length::Fixed(ts(CHAT_TEXT_SIZE) * CHAT_LINE_HEIGHT)));
-                }
-                Block::Heading(level, mut spans) => {
-                    for sp in &mut spans {
-                        sp.style.bold = true;
+                    Block::Blank => {
+                        body = body.push(Space::new().height(Length::Fixed(ts(CHAT_TEXT_SIZE) * CHAT_LINE_HEIGHT)));
                     }
-                    let size = match level {
-                        1 => 28.0,
-                        2 => 22.0,
-                        _ => 18.0,
-                    };
-                    body = body.push(
-                        container(self.rich_colored(&spans, ts(size), Some(p.header)))
-                            .padding(iced::Padding::ZERO.top(6.0).bottom(2.0)),
-                    );
-                }
-                Block::Subtext(spans) => {
-                    body = body.push(self.rich_colored(&spans, ts(12.0), Some(p.muted)));
-                }
-                Block::Bullet(level, spans) => {
-                    body = body.push(
-                        row![
-                            Space::new().width(Length::Fixed(8.0 + 18.0 * level as f32)),
-                            text(if level % 2 == 0 { "\u{2022}" } else { "\u{25E6}" })
-                                .size(ts(CHAT_TEXT_SIZE))
-                                .color(p.text),
-                            self.rich(&spans, ts(CHAT_TEXT_SIZE)),
-                        ]
-                        .spacing(8),
-                    );
-                }
-                Block::Quote(spans) => {
-                    // The bar is an overlay so it takes the quote's height.
-                    body = body.push(stack![
-                        container(self.rich(&spans, ts(CHAT_TEXT_SIZE)))
-                            .padding(iced::Padding::ZERO.left(14.0)),
-                        container(Space::new())
-                            .width(Length::Fixed(4.0))
-                            .height(Length::Fill)
-                            .style(move |_| container::Style {
-                                background: Some(Background::Color(Color { a: 0.6, ..p.muted })),
-                                border: border::rounded(2),
-                                ..Default::default()
-                            }),
-                    ]);
-                }
-                Block::Code(code) => {
-                    body = body.push(
-                        container(text(code).font(Font::MONOSPACE).size(ts(13.0)).color(p.text))
-                            .padding(8)
-                            .width(Length::Fill)
-                            .style(move |_| container::Style {
-                                background: Some(Background::Color(p.panel)),
-                                border: Border {
-                                    color: p.rail,
-                                    width: 1.0,
-                                    radius: 4.0.into(),
-                                },
-                                ..Default::default()
-                            }),
-                    );
+                    Block::Heading(level, mut spans) => {
+                        for sp in &mut spans {
+                            sp.style.bold = true;
+                        }
+                        let size = match level {
+                            1 => 28.0,
+                            2 => 22.0,
+                            _ => 18.0,
+                        };
+                        body = body.push(
+                            container(self.rich_colored(&spans, ts(size), Some(p.header)))
+                                .padding(iced::Padding::ZERO.top(6.0).bottom(2.0)),
+                        );
+                    }
+                    Block::Subtext(spans) => {
+                        body = body.push(self.rich_colored(&spans, ts(12.0), Some(p.muted)));
+                    }
+                    Block::Bullet(level, spans) => {
+                        body = body.push(
+                            row![
+                                Space::new().width(Length::Fixed(8.0 + 18.0 * level as f32)),
+                                text(if level % 2 == 0 { "\u{2022}" } else { "\u{25E6}" })
+                                    .size(ts(CHAT_TEXT_SIZE))
+                                    .color(p.text),
+                                self.rich(&spans, ts(CHAT_TEXT_SIZE)),
+                            ]
+                            .spacing(8),
+                        );
+                    }
+                    Block::Quote(spans) => {
+                        // The bar is an overlay so it takes the quote's height.
+                        body = body.push(stack![
+                            container(self.rich(&spans, ts(CHAT_TEXT_SIZE)))
+                                .padding(iced::Padding::ZERO.left(14.0)),
+                            container(Space::new())
+                                .width(Length::Fixed(4.0))
+                                .height(Length::Fill)
+                                .style(move |_| container::Style {
+                                    background: Some(Background::Color(Color { a: 0.6, ..p.muted })),
+                                    border: border::rounded(2),
+                                    ..Default::default()
+                                }),
+                        ]);
+                    }
+                    Block::Code(code) => {
+                        body = body.push(
+                            container(text(code).font(Font::MONOSPACE).size(ts(13.0)).color(p.text))
+                                .padding(8)
+                                .width(Length::Fill)
+                                .style(move |_| container::Style {
+                                    background: Some(Background::Color(p.panel)),
+                                    border: Border {
+                                        color: p.rail,
+                                        width: 1.0,
+                                        radius: 4.0.into(),
+                                    },
+                                    ..Default::default()
+                                }),
+                        );
+                    }
                 }
             }
         }
@@ -4815,7 +4833,7 @@ impl App {
         // Reserve the same room before hover so single-line messages don't jump.
         let base = row![
             inner,
-            Space::new().height(Length::Fixed(MESSAGE_ACTION_SIZE + 2.0 * MESSAGE_ACTION_INSET)),
+            Space::new().height(Length::Fixed(MESSAGE_ACTION_HEIGHT + 2.0 * MESSAGE_ACTION_INSET)),
         ];
         let shown: Element<'a, Msg> = if hovered {
             stack![
@@ -5839,9 +5857,9 @@ impl App {
         };
         let ic = |icon: I, color: Color, msg: Msg| {
             button(icons::icon(icon, 18.0, color))
-                .width(Length::Fixed(MESSAGE_ACTION_SIZE))
-                .height(Length::Fixed(MESSAGE_ACTION_SIZE))
-                .padding(5)
+                .width(Length::Fixed(MESSAGE_ACTION_WIDTH))
+                .height(Length::Fixed(MESSAGE_ACTION_HEIGHT))
+                .padding([2, 5])
                 .on_press(msg)
                 .style(move |_, st| flat(st))
         };
@@ -5849,9 +5867,9 @@ impl App {
         for e in QUICK_EMOJI.iter().take(3) {
             r = r.push(
                 button(self.emoji_el(e, ts(20.0)))
-                    .width(Length::Fixed(MESSAGE_ACTION_SIZE))
-                    .height(Length::Fixed(MESSAGE_ACTION_SIZE))
-                    .padding(4)
+                    .width(Length::Fixed(MESSAGE_ACTION_WIDTH))
+                    .height(Length::Fixed(MESSAGE_ACTION_HEIGHT))
+                    .padding([1, 4])
                     .on_press(Msg::React(ch.clone(), id.clone(), model::Emoji::unicode(e), true))
                     .style(move |_, st| flat(st)),
             );

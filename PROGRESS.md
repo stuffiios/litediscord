@@ -163,3 +163,10 @@ Voice needs Discord's voice gateway, UDP audio, Opus, and Discord's end-to-end e
 
 - Put the unread count directly on the window icon so its upper-right badge does not depend on Windows taskbar overlays. Clear the badge by restoring the packaged icon at zero.
 - Windows runtime verification is pending. The count uses unread DMs and mentions LiteDiscord tracks in the active session.
+
+
+## Message scale and density
+
+- Display standalone messages of up to three Unicode emoji at a larger size. Keep emoji inside regular messages at the text size.
+- Reduce vertical space between short messages and retain visible hover toolbar controls.
+- Added Rust coverage for standalone emoji detection. Windows visual verification is pending.
