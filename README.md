@@ -16,6 +16,7 @@ A lightweight, native Rust client for Discord, built with [iced](https://iced.rs
 - Message actions: hover a message for the toolbar (quick reactions, add reaction, reply, edit and delete on your own messages, more), or right click for Reply, Edit, Copy Text, Pin, Copy Link, Copy ID, Profile, Delete. Click a reaction to add or remove yours
 - DM list: hover a DM for the X to close it, right click for Mark As Read, Profile, Copy ID, Remove Friend, Block, Close DM. Friends rows have the same right click menu
 - Profiles: click any avatar or name to see About Me, member since, mutual servers and friends, connections
+- AppleEmoji plugin (off by default): shows iPhone-style emoji pictures in messages, reactions and pickers. Images download from the public iamcal/emoji-data set the first time they are seen and are cached in `%APPDATA%\discord-lite\emoji`. The emoji artwork belongs to Apple
 - Default theme "Discord" uses colors sampled from Discord's current dark theme
 
 - Token login (optionally remembered), server rail with icons, channel categories, DMs with avatars
