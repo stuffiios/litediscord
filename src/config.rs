@@ -67,7 +67,7 @@ fn yes() -> bool {
 }
 
 fn default_theme() -> String {
-    "Discord".into()
+    "Lite".into()
 }
 
 pub fn dir() -> PathBuf {
