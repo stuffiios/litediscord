@@ -128,3 +128,10 @@ Voice needs Discord's voice gateway, UDP audio, Opus, and Discord's end-to-end e
 - The account menu shows the current detected app with a larger icon and elapsed time. The account strip uses the same icon lookup.
 - Use Discord application artwork when available, then locally extracted executable artwork, then a letter tile. Extraction works even when the app has a CDN icon URL that fails to load.
 - Windows activity card verification is pending.
+
+
+## Voice setup and DM controls
+
+- Separate waiting for a participant from stalled voice transport and stalled DAVE negotiation. Wait for keys before sending microphone audio.
+- Add Join voice in the DM and group DM header using the existing voice connection flow. Open in Discord opens the conversation to ring a recipient from Discord.
+- Windows compilation and a two-client Discord call still need verification.

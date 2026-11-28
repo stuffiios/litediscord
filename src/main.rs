@@ -322,7 +322,8 @@ enum Msg {
     EmojisLoaded(String, Result<Vec<GuildEmoji>, String>),
 
     Noop,
-    VoiceEvent(voice::VoiceEvent),
+    VoiceEvent(u64, voice::VoiceEvent),
+    VoiceJoinTimeout(u64),
     DismissVoiceError,
     JoinVoice(Channel),
     LeaveVoice,
@@ -430,6 +431,7 @@ struct App {
     voice_users: HashMap<String, gateway::VoiceUserState>,
     voice: Option<VoiceSession>,
     voice_conn: Option<voice::VoiceHandle>,
+    voice_attempt: u64,
     voice_server: Option<(String, String, String)>,
     voice_session_id: Option<String>,
     voice_status: String,
@@ -591,6 +593,7 @@ impl App {
             voice_users: HashMap::new(),
             voice: None,
             voice_conn: None,
+            voice_attempt: 0,
             voice_server: None,
             voice_session_id: None,
             voice_status: String::new(),
@@ -1149,6 +1152,7 @@ impl App {
     }
 
     fn reset_voice(&mut self) {
+        self.voice_attempt = self.voice_attempt.wrapping_add(1);
         self.voice = None;
         self.voice_conn = None;
         self.voice_server = None;
@@ -1185,7 +1189,9 @@ impl App {
         });
         self.voice_conn = Some(handle);
         self.sync_voice_flags();
-        Task::run(rx, Msg::VoiceEvent)
+        self.voice_attempt = self.voice_attempt.wrapping_add(1);
+        let attempt = self.voice_attempt;
+        Task::run(rx, move |event| Msg::VoiceEvent(attempt, event))
     }
 
     fn send_voice_state(&self) {
@@ -1484,6 +1490,8 @@ impl App {
                 self.error = Some(e);
             }
             Msg::Logout => {
+                self.send_voice_state_leave();
+                self.reset_voice();
                 self.phase = Phase::Login;
                 self.settings_open = false;
                 self.remember = false;
@@ -1804,27 +1812,54 @@ impl App {
                 return task;
             }
             Msg::CloseViewer => self.viewer = None,
-            Msg::JoinVoice(c) => {
-                let guild = match &self.section {
-                    Section::Guild(g) => Some(g.clone()),
-                    Section::Home => None,
+            Msg::JoinVoice(channel) => {
+                if self.voice.as_ref().is_some_and(|call| call.channel.id == channel.id) {
+                    return Task::none();
+                }
+                let guild_id = if channel.is_dm() {
+                    None
+                } else if let Section::Guild(guild) = &self.section {
+                    Some(guild.clone())
+                } else {
+                    return Task::none();
                 };
-                self.voice_conn = None;
-                self.voice_server = None;
-                self.voice_session_id = None;
-                self.voice_ready = false;
+                if self.gw.is_none() {
+                    self.voice_error = Some("Connect to Discord before joining voice.".into());
+                    return Task::none();
+                }
+                self.reset_voice();
                 self.voice_error = None;
-                self.voice_status = "Connecting...".into();
-                self.voice = Some(VoiceSession { guild_id: guild, channel: c });
+                self.voice_status = "Waiting for Discord voice server…".into();
+                self.voice = Some(VoiceSession { guild_id, channel });
                 self.send_voice_state();
+                let attempt = self.voice_attempt;
+                return Task::perform(
+                    async move {
+                        tokio::time::sleep(Duration::from_secs(15)).await;
+                        attempt
+                    },
+                    Msg::VoiceJoinTimeout,
+                );
+            }
+            Msg::VoiceJoinTimeout(attempt) => {
+                if attempt == self.voice_attempt && self.voice.is_some() && self.voice_conn.is_none() {
+                    self.send_voice_state_leave();
+                    self.reset_voice();
+                    self.voice_error = Some("Discord did not provide a voice server for this conversation.".into());
+                }
             }
             Msg::LeaveVoice => {
                 self.send_voice_state_leave();
                 self.reset_voice();
             }
             Msg::DismissVoiceError => self.voice_error = None,
-            Msg::VoiceEvent(e) => match e {
+            Msg::VoiceEvent(attempt, _) if attempt != self.voice_attempt => {}
+            Msg::VoiceEvent(_, e) => match e {
                 voice::VoiceEvent::Status(s) => self.voice_status = s,
+                voice::VoiceEvent::SettingUp(status) => {
+                    self.voice_ready = false;
+                    self.voice_status = status.into();
+                }
                 voice::VoiceEvent::Ready => self.voice_ready = true,
                 voice::VoiceEvent::Speaking { user_id, speaking } => {
                     if speaking {
@@ -1960,7 +1995,9 @@ impl App {
                             self.reset_voice();
                         }
                     } else {
-                        if mine && self.voice.is_some() {
+                        if mine && self.voice.as_ref().is_some_and(|call| {
+                            v.channel_id.as_deref() == Some(call.channel.id.as_str())
+                        }) {
                             self.voice_session_id = v.session_id.clone();
                         }
                         self.voice_users.insert(v.user_id.clone(), v);
@@ -1968,11 +2005,17 @@ impl App {
                     }
                 }
                 GatewayEvent::VoiceServer { id, token, endpoint } => {
-                    if let (Some(endpoint), true) = (endpoint, self.voice.is_some()) {
-                        self.voice_conn = None;
-                        self.voice_ready = false;
-                        self.voice_server = Some((id, token, endpoint));
-                        return self.maybe_start_voice();
+                    let matches_call = self.voice.as_ref().is_some_and(|call| {
+                        call.guild_id.as_deref().unwrap_or(&call.channel.id) == id.as_str()
+                    });
+                    if let (Some(endpoint), true) = (endpoint, matches_call) {
+                        let server = (id, token, endpoint);
+                        if self.voice_server.as_ref() != Some(&server) {
+                            self.voice_conn = None;
+                            self.voice_ready = false;
+                            self.voice_server = Some(server);
+                            return self.maybe_start_voice();
+                        }
                     }
                 }
                 GatewayEvent::MemberList { guild_id, ops } => self.apply_list_ops(&guild_id, ops),
@@ -3668,6 +3711,20 @@ impl App {
                     }),
             );
         }
+        if ch.is_dm() && !self.voice.as_ref().is_some_and(|call| call.channel.id == ch.id) {
+            let join = button(text("Join voice").size(ts(13.0)))
+                .padding([5, 8])
+                .on_press_maybe(self.gw.is_some().then(|| Msg::JoinVoice(ch.clone())))
+                .style(self.sidebar_button_style(false, p.text));
+            head_row = head_row.push(join);
+            if !ch.id.is_empty() && ch.id.bytes().all(|byte| byte.is_ascii_digit()) {
+                let open = button(text("Open in Discord").size(ts(13.0)))
+                    .padding([5, 8])
+                    .on_press(Msg::OpenLink(format!("https://discord.com/channels/@me/{}", ch.id)))
+                    .style(self.sidebar_button_style(false, p.text));
+                head_row = head_row.push(open);
+            }
+        }
         let search_open = self.message_search.is_some();
         head_row = head_row.push(
             button(text(if search_open { "Close search" } else { "Search" }).size(ts(13.0)))
@@ -3968,7 +4025,13 @@ impl App {
                 });
             participants = participants.push(frame);
         }
-        let status = if self.voice_ready { "Voice connected" } else { "Connecting to voice…" };
+        let status = if self.voice_ready {
+            "Voice connected"
+        } else if self.voice_status.is_empty() {
+            "Connecting to voice…"
+        } else {
+            self.voice_status.as_str()
+        };
         let control = |label, msg| {
             button(text(label).size(ts(13.0)).color(p.text))
                 .padding([7, 11])

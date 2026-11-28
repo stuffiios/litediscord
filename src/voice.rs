@@ -42,6 +42,7 @@ pub fn voice_url(endpoint: &str) -> String {
 #[derive(Debug, Clone)]
 pub enum VoiceEvent {
     Status(String),
+    SettingUp(&'static str),
     Ready,
     Speaking { user_id: String, speaking: bool },
     Failed(String),
@@ -155,6 +156,36 @@ pub fn close_reason(code: u16) -> String {
 
 // ---- the connection ----------------------------------------------------------------
 
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum SetupPhase {
+    Transport,
+    WaitingForPeer,
+    Encryption,
+    Ready,
+}
+
+impl SetupPhase {
+    fn for_call(has_transport: bool, has_peer: bool, media_ready: bool) -> Self {
+        if !has_transport {
+            Self::Transport
+        } else if media_ready {
+            Self::Ready
+        } else if has_peer {
+            Self::Encryption
+        } else {
+            Self::WaitingForPeer
+        }
+    }
+
+    fn timeout(self) -> Option<Duration> {
+        match self {
+            Self::Transport => Some(Duration::from_secs(20)),
+            Self::Encryption => Some(Duration::from_secs(30)),
+            Self::WaitingForPeer | Self::Ready => None,
+        }
+    }
+}
+
 /// Runs until the connection ends. Errors are returned (and reported by the caller).
 pub async fn run(
     p: VoiceParams,
@@ -167,7 +198,13 @@ pub async fn run(
         let _ = ev.unbounded_send(VoiceEvent::Status(s.to_string()));
     };
     say("Connecting to voice server...");
-    let (ws, _) = tokio_tungstenite::connect_async(p.url.as_str()).await.context("voice server unreachable")?;
+    let (ws, _) = tokio::time::timeout(
+        Duration::from_secs(12),
+        tokio_tungstenite::connect_async(p.url.as_str()),
+    )
+    .await
+    .context("Timed out connecting to the voice server")?
+    .context("Voice server unreachable")?;
     let (mut write, mut read) = ws.split();
 
     let mut last_seq: i64 = -1;
@@ -182,10 +219,9 @@ pub async fn run(
     let mut udp: Option<Arc<UdpSocket>> = None;
     let mut key: Option<[u8; 32]> = None;
     let mut encryption = dave::Encryption::default();
-    let mut ready_reported = false;
     let mut transport_only = false;
-    let handshake_timeout = tokio::time::sleep(Duration::from_secs(20));
-    tokio::pin!(handshake_timeout);
+    let mut phase = SetupPhase::Transport;
+    let mut deadline = phase.timeout().map(|timeout| tokio::time::Instant::now() + timeout);
 
     let mut encoder = opus::Encoder::new(48_000, opus::Channels::Mono, opus::Application::Voip)
         .map_err(|e| anyhow!("opus encoder: {e}"))?;
@@ -199,14 +235,38 @@ pub async fn run(
     let mut out = vec![0u8; 1500];
 
     loop {
-        if key.is_some() && !ready_reported && (transport_only || encryption.ready()) {
-            ready_reported = true;
-            say("Voice connected");
-            let _ = ev.unbounded_send(VoiceEvent::Ready);
+        let next = SetupPhase::for_call(
+            key.is_some(),
+            encryption.has_peer(),
+            transport_only || encryption.ready(),
+        );
+        if phase != next {
+            phase = next;
+            deadline = phase.timeout().map(|timeout| tokio::time::Instant::now() + timeout);
+            match phase {
+                SetupPhase::Transport => {}
+                SetupPhase::WaitingForPeer => {
+                    let _ = ev.unbounded_send(VoiceEvent::SettingUp("Waiting for someone to join…"));
+                }
+                SetupPhase::Encryption => {
+                    let _ = ev.unbounded_send(VoiceEvent::SettingUp("Setting up end-to-end encryption…"));
+                }
+                SetupPhase::Ready => {
+                    let _ = ev.unbounded_send(VoiceEvent::Ready);
+                }
+            }
         }
         tokio::select! {
-            _ = &mut handshake_timeout, if !ready_reported => {
-                bail!("Timed out while setting up encrypted voice");
+            _ = async {
+                match deadline {
+                    Some(at) => tokio::time::sleep_until(at).await,
+                    None => std::future::pending::<()>().await,
+                }
+            } => {
+                match phase {
+                    SetupPhase::Transport => bail!("Voice server did not finish transport setup"),
+                    _ => bail!("Discord did not finish establishing encrypted audio with the other participant"),
+                }
             }
             _ = async {
                 match heartbeat.as_mut() { Some(h) => { h.tick().await; } None => std::future::pending::<()>().await }
@@ -276,7 +336,6 @@ pub async fn run(
                             let user = p.user_id.parse().context("invalid voice user ID")?;
                             let channel = p.channel_id.parse().context("invalid voice channel ID")?;
                             write.send(encryption.start(version, user, channel)?).await?;
-                            say("Setting up end-to-end encryption...");
                         }
                     }
                     Some(5) => {
@@ -290,6 +349,18 @@ pub async fn run(
                     Some(13) => {
                         if let Some(user) = dave::user_id(&d["user_id"]) {
                             encryption.remove_participant(user);
+                            ssrc_users.retain(|ssrc, id| {
+                                if id.parse::<u64>().ok() == Some(user) {
+                                    decoders.remove(ssrc);
+                                    false
+                                } else {
+                                    true
+                                }
+                            });
+                            let _ = ev.unbounded_send(VoiceEvent::Speaking {
+                                user_id: user.to_string(),
+                                speaking: false,
+                            });
                         }
                     }
                     Some(21) => {
@@ -494,6 +565,14 @@ mod tests {
         assert_eq!(parse_discovery(&reply), Some(("1.2.3.4".into(), 5555)));
         let d = discovery_packet(0xAABBCCDD);
         assert_eq!(&d[..8], &[0, 1, 0, 70, 0xAA, 0xBB, 0xCC, 0xDD]);
+    }
+
+    #[test]
+    fn solo_call_does_not_start_an_encryption_timeout() {
+        assert!(SetupPhase::for_call(false, false, false).timeout().is_some());
+        assert!(SetupPhase::for_call(true, false, false).timeout().is_none());
+        assert!(SetupPhase::for_call(true, true, false).timeout().is_some());
+        assert!(SetupPhase::for_call(true, true, true).timeout().is_none());
     }
 
     #[test]

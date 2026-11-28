@@ -32,6 +32,12 @@ impl Encryption {
         Ok(binary(26, &session.create_key_package()?))
     }
 
+    pub fn has_peer(&self) -> bool {
+        self.session.as_ref().is_some_and(|session| {
+            self.roster.iter().any(|&user| user != session.user_id())
+        })
+    }
+
     pub fn add_participants(&mut self, data: &Value) {
         if let Some(users) = data["user_ids"].as_array() {
             self.roster.extend(users.iter().filter_map(user_id));
