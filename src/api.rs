@@ -1,9 +1,19 @@
 use crate::model::{Channel, Guild, Message, User};
 use anyhow::{Context, Result, anyhow};
 use serde::de::DeserializeOwned;
+use std::time::Duration;
 
 const BASE: &str = "https://discord.com/api/v9";
 pub const PAGE_SIZE: usize = 50;
+
+#[derive(serde::Deserialize)]
+struct RateLimit {
+    retry_after: f64,
+}
+
+fn retry_delay(seconds: f64) -> Option<Duration> {
+    Duration::try_from_secs_f64(seconds).ok()
+}
 
 #[derive(Clone)]
 pub struct Api {
@@ -21,14 +31,43 @@ impl Api {
     }
 
     async fn get<T: DeserializeOwned>(&self, path: &str) -> Result<T> {
-        let resp = self
-            .client
-            .get(format!("{BASE}{path}"))
-            .header("Authorization", &self.token)
-            .send()
-            .await
-            .context("network error")?;
-        Self::decode(resp).await
+        let request = || {
+            self.client
+                .get(format!("{BASE}{path}"))
+                .header("Authorization", &self.token)
+                .timeout(Duration::from_secs(15))
+        };
+        let response = request().send().await.context("network error")?;
+        if response.status() != reqwest::StatusCode::TOO_MANY_REQUESTS {
+            return Self::decode(response).await;
+        }
+
+        let header_delay = response
+            .headers()
+            .get(reqwest::header::RETRY_AFTER)
+            .and_then(|value| value.to_str().ok())
+            .and_then(|value| value.parse::<f64>().ok())
+            .and_then(retry_delay);
+        let delay = match header_delay {
+            Some(delay) => Some(delay),
+            None => response
+                .json::<RateLimit>()
+                .await
+                .ok()
+                .and_then(|limit| retry_delay(limit.retry_after)),
+        };
+        match delay {
+            Some(delay) if delay <= Duration::from_secs(5) => {
+                tokio::time::sleep(delay).await;
+                let response = request().send().await.context("network error")?;
+                Self::decode(response).await
+            }
+            Some(delay) => Err(anyhow!(
+                "Rate limited (429). Try again in {:.1} seconds.",
+                delay.as_secs_f64()
+            )),
+            None => Err(anyhow!("Rate limited, slow down (429)")),
+        }
     }
 
     async fn decode<T: DeserializeOwned>(resp: reqwest::Response) -> Result<T> {
@@ -264,4 +303,18 @@ pub async fn fetch_bytes(url: &str) -> Option<Vec<u8>> {
         return None;
     }
     resp.bytes().await.ok().map(|b| b.to_vec())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn validates_discord_retry_delay() {
+        assert_eq!(retry_delay(0.25), Some(Duration::from_millis(250)));
+        assert_eq!(retry_delay(0.0), Some(Duration::ZERO));
+        assert_eq!(retry_delay(-1.0), None);
+        assert_eq!(retry_delay(f64::NAN), None);
+        assert_eq!(retry_delay(f64::INFINITY), None);
+    }
 }
