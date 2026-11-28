@@ -1096,6 +1096,7 @@ impl App {
         let mut media = Vec::new();
         for m in list {
             avatars.push(m.author.avatar_url());
+            avatars.extend(m.reactions.iter().filter_map(|reaction| reaction_image_url(&reaction.emoji)));
             if let Some(r) = m.referenced_message.as_ref().and_then(|r| r.author.as_ref()) {
                 avatars.push(r.avatar_url());
             }
@@ -1923,6 +1924,7 @@ impl App {
                         .get_mut(&channel_id)
                         .and_then(|l| l.iter_mut().find(|m| m.id == message_id))
                     {
+                        let image = if add { reaction_image_url(&emoji) } else { None };
                         match m.reactions.iter_mut().find(|r| r.emoji == emoji) {
                             Some(r) if add => {
                                 r.count += 1;
@@ -1942,6 +1944,9 @@ impl App {
                             None => {}
                         }
                         m.reactions.retain(|r| r.count > 0);
+                        if let Some(url) = image {
+                            return self.want_images(vec![url]);
+                        }
                     }
                 }
                 GatewayEvent::Voice(v) => {
@@ -2035,7 +2040,7 @@ impl App {
             }
             Msg::DragStart(panel) => {
                 let start = match panel {
-                    Panel::Sidebar => self.sidebar_w,
+                    Panel::Sidebar => self.sidebar_width(),
                     Panel::Right => self.right_w,
                 };
                 self.drag = Some(Drag {
@@ -2659,8 +2664,7 @@ impl App {
     }
 
     fn sidebar_width(&self) -> f32 {
-        let available = load_f(&WIN_W) - RAIL_WIDTH - DIVIDER_WIDTH - MIN_CHAT_WIDTH;
-        self.sidebar_w.min(available.max(180.0))
+        responsive_sidebar_width(self.sidebar_w, load_f(&WIN_W))
     }
 
     fn room_for_right_panel(&self) -> bool {
@@ -4137,10 +4141,19 @@ impl App {
         let mut body = Column::new().spacing(1).width(Length::Fill);
 
         if group_start {
-            let stamp = m
-                .local_time()
-                .map(|t| model::group_stamp(&t, now, self.on("clock24")))
-                .unwrap_or_default();
+            let use_24h = self.on("clock24");
+            let timestamp: Element<'a, Msg> = if let Some(time) = m.local_time() {
+                let short = text(model::clock(&time, use_24h)).size(ts(11.0)).color(p.muted);
+                let full = format!("{} · {}", model::day_label(&time), model::clock(&time, use_24h));
+                iced::widget::tooltip(
+                    short,
+                    container(text(full).size(ts(12.0)).color(p.text)).padding([5, 8]).style(bg(p.panel)),
+                    iced::widget::tooltip::Position::Top,
+                )
+                .into()
+            } else {
+                Space::new().into()
+            };
             let mut head = row![
                 mouse_area(
                     text(m.author.display().to_string())
@@ -4150,7 +4163,7 @@ impl App {
                 )
                 .on_press(Msg::OpenProfile(m.author.clone()))
                 .interaction(iced::mouse::Interaction::Pointer),
-                text(stamp).size(ts(11.0)).color(p.muted),
+                timestamp,
             ]
             .spacing(8)
             .align_y(Alignment::Center);
@@ -4313,52 +4326,69 @@ impl App {
         }
 
         if !m.reactions.is_empty() {
-            let mut chips = row![].spacing(6);
-            for r in &m.reactions {
-                let label = match (&r.emoji.id, &r.emoji.name) {
-                    (Some(_), Some(n)) => format!(":{n}:"),
-                    (_, Some(n)) => n.clone(),
-                    _ => "?".into(),
-                };
-                let face: Element<'a, Msg> = if r.emoji.id.is_none() {
-                    self.emoji_el(&label, 20.0)
+            let mut chips = row![].spacing(4);
+            for reaction in &m.reactions {
+                let label = reaction.emoji.name.as_deref().unwrap_or("?");
+                let face: Element<'a, Msg> = if reaction.emoji.id.is_none() {
+                    self.emoji_el(label, ts(20.0))
+                } else if let Some(handle) = reaction_image_url(&reaction.emoji)
+                    .and_then(|url| self.images.get(&url))
+                {
+                    image(handle.clone())
+                        .width(Length::Fixed(ts(16.0)))
+                        .height(Length::Fixed(ts(16.0)))
+                        .into()
                 } else {
-                    text(label).size(ts(14.0)).color(p.text).into()
+                    text(format!(":{label}:")).size(ts(12.0)).color(p.text).into()
                 };
-                let mine = r.me;
-                let (rc, rid, remoji) = (m.channel_id.clone(), m.id.clone(), r.emoji.clone());
+                let mine = reaction.me;
                 chips = chips.push(
                     button(
                         row![
                             face,
-                            text(r.count.to_string()).size(ts(13.0)).color(if mine {
-                                lighten(p.accent)
-                            } else {
-                                p.muted
-                            }),
+                            text(reaction.count.to_string()).size(ts(12.0))
+                                .color(if mine { p.header } else { p.muted }),
                         ]
-                        .spacing(6)
+                        .spacing(5)
                         .align_y(Alignment::Center),
                     )
-                    .padding([2, 8])
-                    .on_press(Msg::React(rc, rid, remoji, !mine))
-                    .style(move |_, _| button::Style {
-                        background: Some(Background::Color(if mine {
-                            Color { a: 0.25, ..p.accent }
-                        } else {
-                            p.input
-                        })),
-                        text_color: p.text,
-                        border: Border {
-                            color: if mine { p.accent } else { Color::TRANSPARENT },
-                            width: 1.0,
-                            radius: 8.0.into(),
-                        },
-                        ..Default::default()
+                    .padding([3, 7])
+                    .on_press(Msg::React(
+                        m.channel_id.clone(), m.id.clone(), reaction.emoji.clone(), !mine,
+                    ))
+                    .style(move |_, state| {
+                        let hovered = matches!(state, button::Status::Hovered | button::Status::Pressed);
+                        let background = match (mine, hovered) {
+                            (true, true) => Color { a: 0.30, ..p.accent },
+                            (true, false) => Color { a: 0.19, ..p.accent },
+                            (false, true) => p.selected,
+                            (false, false) => p.input,
+                        };
+                        button::Style {
+                            background: Some(Background::Color(background)),
+                            text_color: p.text,
+                            border: Border {
+                                color: if mine { p.accent } else { p.hover },
+                                width: 1.0,
+                                radius: 7.0.into(),
+                            },
+                            ..Default::default()
+                        }
                     }),
                 );
             }
-            body = body.push(container(chips).padding([4, 0]));
+            let add_reaction = button(icons::icon(icons::Icon::Smile, ts(16.0), p.muted))
+                .padding([4, 7])
+                .on_press(Msg::Context(Menu::Emoji(m.channel_id.clone(), m.id.clone())))
+                .style(self.sidebar_button_style(false, p.text));
+            chips = chips.push(iced::widget::tooltip(
+                add_reaction,
+                container(text("Add reaction").size(ts(12.0)).color(p.text))
+                    .padding([5, 8])
+                    .style(bg(p.panel)),
+                iced::widget::tooltip::Position::Top,
+            ));
+            body = body.push(container(chips.wrap()).padding([3, 0]));
         }
 
         let gutter: Element<'a, Msg> = if group_start {
@@ -5753,6 +5783,20 @@ fn solid_button(color: Color, status: button::Status) -> button::Style {
     }
 }
 
+fn responsive_sidebar_width(preferred: f32, window: f32) -> f32 {
+    let chat_budget = window - RAIL_WIDTH - DIVIDER_WIDTH - MIN_CHAT_WIDTH;
+    let sidebar_budget = (window * 0.26).max(244.0);
+    preferred.min(chat_budget.min(sidebar_budget).max(180.0))
+}
+
+fn reaction_image_url(emoji: &model::Emoji) -> Option<String> {
+    let id = emoji.id.as_deref()?;
+    if id.is_empty() || !id.bytes().all(|byte| byte.is_ascii_digit()) {
+        return None;
+    }
+    Some(format!("https://cdn.discordapp.com/emojis/{id}.png?size=32"))
+}
+
 fn trailing_mention_query(input: &str) -> Option<(usize, &str)> {
     let token = input.rsplit(char::is_whitespace).next()?;
     let start = input.len() - token.len();
@@ -6207,6 +6251,20 @@ mod tests {
         assert_eq!(app.dms.len(), n - 1);
         let _ = app.update(Msg::SetStatus("dnd".into()));
         assert_eq!(app.my_status, "dnd");
+    }
+
+    #[test]
+    fn narrow_window_keeps_chat_wider_than_the_sidebar() {
+        assert_eq!(responsive_sidebar_width(350.0, 960.0), 960.0 * 0.26);
+        assert_eq!(responsive_sidebar_width(350.0, 1920.0), 350.0);
+    }
+
+    #[test]
+    fn custom_reaction_image_requires_a_numeric_id() {
+        let mut emoji = model::Emoji { id: Some("123".into()), name: Some("party".into()) };
+        assert_eq!(reaction_image_url(&emoji).as_deref(), Some("https://cdn.discordapp.com/emojis/123.png?size=32"));
+        emoji.id = Some("../other".into());
+        assert!(reaction_image_url(&emoji).is_none());
     }
 
     #[test]

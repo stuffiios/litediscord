@@ -113,3 +113,11 @@ Voice needs Discord's voice gateway, UDP audio, Opus, and Discord's end-to-end e
 
 - Download the standalone Apple Color Emoji font build with a distinct family name. Validate color font tables, skip broken local font candidates, and discard incomplete downloads.
 - Show a preview for skin tones, combined emoji, and flags after the font loads. Windows visual verification is pending.
+
+
+## Narrow chat layout and reactions
+
+- Keep the sidebar compact at half-screen width while retaining the saved width for wider windows.
+- Show short group timestamps and the full date and time on hover.
+- Wrap reaction chips on narrow chats, add a reaction picker button, and render custom reactions as static emoji images with a text fallback.
+- Added unit tests for sidebar sizing and reaction URL generation. Windows visual verification is pending.
