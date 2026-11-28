@@ -107,3 +107,9 @@ Voice needs Discord's voice gateway, UDP audio, Opus, and Discord's end-to-end e
 - Tightened the server rail, channel and DM rows, chat header, message typography, and composer with the existing theme colors and platform font.
 - Added a theme-colored highlight for messages that mention the signed-in user.
 - Visual verification on Windows is pending.
+
+
+## AppleEmoji plugin repair
+
+- Download the standalone Apple Color Emoji font build with a distinct family name. Validate color font tables, skip broken local font candidates, and discard incomplete downloads.
+- Show a preview for skin tones, combined emoji, and flags after the font loads. Windows visual verification is pending.

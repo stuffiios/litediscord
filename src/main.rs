@@ -294,7 +294,6 @@ enum Msg {
     EmojiFontFound(Result<(String, Vec<u8>), String>),
     EmojiFontLoaded(String, bool),
     DownloadEmojiFont,
-    EmojiFontDownloaded(Result<(), String>),
     OpenAppFolder,
     OpenLink(String),
 
@@ -1119,7 +1118,7 @@ impl App {
     fn emoji_el<'a>(&self, e: &str, px: f32) -> Element<'a, Msg> {
         let mut t = text(e.to_string()).size(px * 0.8).color(self.palette.text);
         if let Some(f) = self.emoji_font().filter(|_| emoji::has_emoji(e)) {
-            t = t.font(f);
+            t = t.font(f).shaping(iced::widget::text::Shaping::Advanced);
         }
         t.into()
     }
@@ -2172,20 +2171,12 @@ impl App {
                 }
             }
             Msg::DownloadEmojiFont => {
-                self.emoji_font_status = "Downloading the emoji font (large file, please wait)...".into();
-                self.emoji_font_busy = true;
-                return Task::perform(emoji::download_font(), Msg::EmojiFontDownloaded);
-            }
-            Msg::EmojiFontDownloaded(r) => {
-                self.emoji_font_busy = false;
-                match r {
-                    Ok(()) => return self.load_emoji_font(),
-                    Err(e) => {
-                        self.emoji_font_status = format!(
-                            "Couldn't download it ({e}). Put an Apple emoji font file (.ttf) in the app folder instead."
-                        )
-                    }
+                if !self.on("apple_emoji") || self.emoji_font_busy || self.emoji_font.is_some() {
+                    return Task::none();
                 }
+                self.emoji_font_status = "Downloading the color emoji font (about 111 MB)…".into();
+                self.emoji_font_busy = true;
+                return Task::perform(emoji::download_font(), Msg::EmojiFontFound);
             }
             Msg::OpenAppFolder => {
                 let dir = config::dir();
@@ -4718,16 +4709,26 @@ impl App {
                     self.emoji_font_status.clone()
                 };
                 card = card.push(text(status).size(ts(12.0)).color(p.text));
+                if self.emoji_font().is_some() {
+                    let preview = row![
+                        text("Preview").size(ts(12.0)).color(p.muted),
+                        self.emoji_el("😂 ❤️ 👍🏽 👩‍💻 🇺🇸", ts(30.0)),
+                    ]
+                    .spacing(10)
+                    .align_y(Alignment::Center);
+                    card = card.push(preview);
+                }
+                let can_load = !self.emoji_font_busy && self.emoji_font.is_none();
                 card = card.push(
                     row![
-                        small("Download font", (!self.emoji_font_busy).then_some(Msg::DownloadEmojiFont)),
+                        small("Download font", can_load.then_some(Msg::DownloadEmojiFont)),
                         small("Open app folder", Some(Msg::OpenAppFolder)),
-                        small("Search again", (!self.emoji_font_busy).then_some(Msg::TogglePlugin("apple_emoji".into(), true))),
+                        small("Find local font", can_load.then_some(Msg::TogglePlugin("apple_emoji".into(), true))),
                     ]
                     .spacing(8),
                 );
                 card = card.push(
-                    text("The font is large and is kept in memory while the app runs. Turn the plugin off and restart to free it.")
+                    text("Uses an app-local font for Unicode emoji. Put a compatible font with emoji in its filename in the app folder to load it manually.")
                         .size(ts(11.0))
                         .color(p.muted),
                 );
