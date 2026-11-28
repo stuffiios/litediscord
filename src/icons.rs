@@ -31,6 +31,7 @@ pub enum Icon {
     HeadsetOff,
     Hangup,
     Gear,
+    Discord,
 }
 
 const DESKTOP: &str = r##"<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 24 24"><path fill="#fff" fill-rule="evenodd" d="M3 4h18a1 1 0 0 1 1 1v11a1 1 0 0 1-1 1h-7v2h3v2H7v-2h3v-2H3a1 1 0 0 1-1-1V5a1 1 0 0 1 1-1zM4 6v9h16V6z"/></svg>"##;
@@ -68,6 +69,9 @@ fn shapes() -> [String; 19] {
     ]
 }
 
+// Foreground from the app's packaged Discord mark. The rail draws the themed tile.
+const DISCORD: &str = r##"<svg xmlns="http://www.w3.org/2000/svg" viewBox="49 66 158 124"><path fill="#fff" fill-rule="evenodd" d="M74 78Q89 72 105 69L110 78Q127 75 142 78L147 69Q164 72 178 78Q204 118 202 166Q185 179 164 186L154 173Q163 170 168 166L165 163Q127 182 91 163L87 166Q92 170 101 173L92 186Q71 180 52 166Q49 121 74 78ZM115 133a13 15 0 1 0-26 0 13 15 0 1 0 26 0Zm50 0a13 15 0 1 0-26 0 13 15 0 1 0 26 0Z"/></svg>"##;
+
 fn handles() -> &'static Vec<Handle> {
     static CELL: OnceLock<Vec<Handle>> = OnceLock::new();
     CELL.get_or_init(|| {
@@ -76,6 +80,7 @@ fn handles() -> &'static Vec<Handle> {
             .map(|s| Handle::from_memory(s.as_bytes().to_vec()))
             .collect();
         v.extend(shapes().into_iter().map(|s| Handle::from_memory(s.into_bytes())));
+        v.push(Handle::from_memory(DISCORD.as_bytes().to_vec()));
         v
     })
 }

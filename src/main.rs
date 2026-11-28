@@ -2801,7 +2801,7 @@ impl App {
         let mut list = Column::new().spacing(5).padding([7, 0]);
         list = list.push(rail_button(
             p,
-            RailIcon::Text("DM".into()),
+            RailIcon::Home,
             self.section == Section::Home,
             home_unread,
             home_badge,
@@ -6212,6 +6212,7 @@ fn letter_avatar<'a>(id: &str, letter: &str, size: f32) -> Element<'a, Msg> {
 }
 
 enum RailIcon {
+    Home,
     Text(String),
     Image(Handle),
 }
@@ -6242,7 +6243,15 @@ fn rail_button<'a>(
             ..Default::default()
         });
 
+    let home = matches!(&icon, RailIcon::Home);
     let face: Element<'a, Msg> = match icon {
+        RailIcon::Home => {
+            let brightness = 0.299 * p.accent.r + 0.587 * p.accent.g + 0.114 * p.accent.b;
+            let foreground = if brightness > 0.64 { Color::BLACK } else { Color::WHITE };
+            container(icons::icon(icons::Icon::Discord, 22.0, foreground))
+                .center(Length::Fixed(RAIL_ICON_SIZE))
+                .into()
+        }
         RailIcon::Text(label) => container(text(label).size(ts(15.0)).color(if selected {
             Color::WHITE
         } else {
@@ -6260,7 +6269,7 @@ fn rail_button<'a>(
     let btn = button(face).padding(0).on_press(msg).style(move |_, status| {
         let hovered = matches!(status, button::Status::Hovered);
         let radius = if selected || hovered { 11.0 } else { 15.0 };
-        let color = if selected || hovered { p.accent } else { p.chat };
+        let color = if home || selected || hovered { p.accent } else { p.chat };
         button::Style {
             background: Some(Background::Color(color)),
             text_color: Color::WHITE,
