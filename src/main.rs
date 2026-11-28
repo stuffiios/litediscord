@@ -120,7 +120,7 @@ const EMOJI_GRID: [&str; 40] = [
 ];
 
 const MAX_CACHED_MESSAGES: usize = 2000;
-const MAX_MEDIA_CACHED: usize = 40;
+const MAX_MEDIA_CACHED: usize = 96;
 const TYPING_TTL: Duration = Duration::from_secs(8);
 const GROUP_GAP_MINUTES: i64 = 7;
 
@@ -1115,6 +1115,7 @@ impl App {
             for a in m.attachments.iter().filter(|a| a.is_image()) {
                 media.push(a.thumb_url());
             }
+            media.extend(message_preview_urls(m));
         }
         Task::batch([self.want_images(avatars), self.want_media(media)])
     }
@@ -1935,12 +1936,29 @@ impl App {
                 GatewayEvent::MessageUpdate(u) => {
                     if let Some(list) = self.messages.get_mut(&u.channel_id) {
                         if let Some(m) = list.iter_mut().find(|m| m.id == u.id) {
+                            let content_changed = u.content.is_some();
                             if let Some(content) = u.content {
                                 m.content = content;
                                 m.edited_timestamp = u.edited_timestamp;
                             }
                             if let Some(r) = u.reactions {
                                 m.reactions = r;
+                            }
+                            let refresh_previews = content_changed || u.embeds.is_some()
+                                || u.attachments.is_some()
+                                || u.flags.is_some();
+                            if let Some(embeds) = u.embeds {
+                                m.embeds = embeds;
+                            }
+                            if let Some(attachments) = u.attachments {
+                                m.attachments = attachments;
+                            }
+                            if let Some(flags) = u.flags {
+                                m.flags = flags;
+                            }
+                            if refresh_previews {
+                                let message = m.clone();
+                                return self.images_for(std::slice::from_ref(&message));
                             }
                         }
                     }
@@ -4217,6 +4235,124 @@ impl App {
             .into()
     }
 
+    fn inline_preview(&self, url: &str, width: f32, height: f32) -> Option<Element<'_, Msg>> {
+        let handle = self.media.get(url)?.clone();
+        Some(
+            mouse_area(
+                image(handle)
+                    .width(Length::Fixed(width))
+                    .height(Length::Fixed(height))
+                    .content_fit(iced::ContentFit::Contain)
+                    .border_radius(6.0),
+            )
+            .on_press(Msg::ViewImage(url.to_owned(), "Image preview".into()))
+            .interaction(iced::mouse::Interaction::Pointer)
+            .into(),
+        )
+    }
+
+    fn embed_image(&self, image: &model::EmbedImage, width: f32, height: f32) -> Option<Element<'_, Msg>> {
+        let url = image.trusted_url()?;
+        let (width, height) = image.display_size(width, height);
+        self.inline_preview(url, width, height)
+    }
+
+    fn embed_markdown(&self, content: &str, message: &Message) -> Element<'static, Msg> {
+        let p = self.palette;
+        let content = markdown::resolve_tokens(
+            content,
+            |id| message.mentions.iter().find(|user| user.id == id)
+                .map(|user| user.display().to_owned()),
+            |id| self.channels.values().flatten().find(|channel| channel.id == id)
+                .and_then(|channel| channel.name.clone()),
+        );
+        let mut lines = Column::new().spacing(3).width(Length::Fill);
+        for block in markdown::parse(&content) {
+            let size = ts(14.0);
+            lines = lines.push(match block {
+                Block::Text(spans) => self.rich(&spans, size),
+                Block::Blank => Space::new().height(Length::Fixed(size * 0.65)).into(),
+                Block::Heading(_, spans) => self.rich_colored(&spans, ts(16.0), Some(p.header)),
+                Block::Subtext(spans) => self.rich_colored(&spans, ts(12.0), Some(p.muted)),
+                Block::Bullet(_, spans) => row![text("•").color(p.muted), self.rich(&spans, size)].spacing(7).into(),
+                Block::Quote(spans) => container(self.rich_colored(&spans, size, Some(p.muted)))
+                    .padding([5, 8]).style(bg(p.input)).into(),
+                Block::Code(code) => container(text(code).font(Font::MONOSPACE).size(ts(13.0)).color(p.text))
+                    .padding(8).style(bg(p.input)).into(),
+            });
+        }
+        lines.into()
+    }
+
+    fn embed_card(&self, embed: &model::Embed, message: &Message) -> Option<Element<'_, Msg>> {
+        let p = self.palette;
+        if embed.kind == "image" && embed.title.is_none() && embed.description.is_none() {
+            let image = embed.image.as_ref().or(embed.thumbnail.as_ref())?;
+            return self.embed_image(image, 400.0, 300.0);
+        }
+        let mut content = Column::new().spacing(6).width(Length::Fill);
+        if let Some(author) = &embed.author {
+            content = content.push(text(author.name.clone()).size(ts(12.0)).color(p.muted));
+        }
+        if let Some(title) = &embed.title {
+            if let Some(url) = embed.url.as_ref().filter(|url| url.starts_with("https://") || url.starts_with("http://")) {
+                content = content.push(
+                    button(text(title.clone()).size(ts(15.0)).font(bold()).color(p.link))
+                        .padding(0)
+                        .on_press(Msg::OpenLink(url.clone()))
+                        .style(|_, _| button::Style::default()),
+                );
+            } else {
+                content = content.push(text(title.clone()).size(ts(15.0)).font(bold()).color(p.header));
+            }
+        }
+        if let Some(description) = &embed.description {
+            content = content.push(self.embed_markdown(description, message));
+        }
+        for field in &embed.fields {
+            if !field.name.trim().is_empty() {
+                content = content.push(text(field.name.clone()).size(ts(13.0)).font(bold()).color(p.header));
+            }
+            content = content.push(self.embed_markdown(&field.value, message));
+        }
+        if let Some(image) = &embed.image {
+            if let Some(view) = self.embed_image(image, 400.0, 300.0) {
+                content = content.push(view);
+            }
+        }
+        if let Some(footer) = &embed.footer {
+            content = content.push(text(footer.text.clone()).size(ts(11.0)).color(p.muted));
+        }
+        let mut card = row![content].spacing(10);
+        if let Some(thumbnail) = &embed.thumbnail {
+            if let Some(view) = self.embed_image(thumbnail, 72.0, 72.0) {
+                card = card.push(view);
+            }
+        }
+        if embed.title.is_none() && embed.description.is_none() && embed.author.is_none()
+            && embed.footer.is_none() && embed.fields.is_empty()
+            && embed.image.as_ref().and_then(|image| image.trusted_url()).is_none_or(|url| !self.media.contains_key(url))
+            && embed.thumbnail.as_ref().and_then(|image| image.trusted_url()).is_none_or(|url| !self.media.contains_key(url))
+        {
+            return None;
+        }
+        let accent = embed.color
+            .map(|color| Color::from_rgb8((color >> 16) as u8, (color >> 8) as u8, color as u8))
+            .unwrap_or(p.selected);
+        Some(
+            container(card)
+                .padding(12)
+                .width(Length::Fill)
+                .max_width(460.0)
+                .style(move |_| container::Style {
+                    background: Some(Background::Color(p.panel)),
+                    border: Border { color: accent, width: 1.0, radius: 8.0.into() },
+                    ..Default::default()
+                })
+                .into(),
+        )
+    }
+
     fn message_view<'a>(
         &'a self,
         m: &'a Message,
@@ -4227,9 +4363,33 @@ impl App {
         if m.kind == 7 {
             return self.join_row(m, now);
         }
+        let embedded_images: HashSet<_> = m.embeds.iter()
+            .filter(|embed| embed.kind == "image")
+            .filter_map(|embed| {
+                let image = embed.image.as_ref().or(embed.thumbnail.as_ref())?;
+                (!m.previews_suppressed() && image.trusted_url().is_some_and(|url| self.media.contains_key(url)))
+                    .then(|| embed.url.as_deref().unwrap_or(&image.url).split('?').next().unwrap_or(""))
+            })
+            .collect();
+        let mut direct_images = Vec::new();
+        let mut content_lines = Vec::new();
+        for line in m.content.lines() {
+            let value = line.trim();
+            if model::discord_image_link(value) && !m.previews_suppressed() {
+                if embedded_images.contains(value.split('?').next().unwrap_or("")) {
+                    continue;
+                }
+                if self.media.contains_key(value) {
+                    direct_images.push(value);
+                    continue;
+                }
+            }
+            content_lines.push(line);
+        }
+
         let mentioned = &m.mentions;
         let content = markdown::resolve_tokens(
-            &m.content,
+            &content_lines.join("\n"),
             |id| {
                 mentioned
                     .iter()
@@ -4435,6 +4595,19 @@ impl App {
                             ..Default::default()
                         }),
                 );
+            }
+        }
+
+        if !m.previews_suppressed() {
+            for url in direct_images {
+                if let Some(preview) = self.inline_preview(url, 400.0, 240.0) {
+                    body = body.push(preview);
+                }
+            }
+            for embed in &m.embeds {
+                if let Some(card) = self.embed_card(embed, m) {
+                    body = body.push(card);
+                }
             }
         }
 
@@ -4974,9 +5147,14 @@ impl App {
                 );
             }
             Some(list) => {
-                for item in list.iter().flatten() {
+                let mut items = list.iter().flatten().peekable();
+                while let Some(item) = items.next() {
                     match item {
                         ListItem::Group { id, count } => {
+                            let visible_members = items.clone()
+                                .take_while(|item| matches!(item, ListItem::Member(_)))
+                                .count();
+                            let count = (*count as usize).max(visible_members);
                             let name = match id.as_str() {
                                 "online" => "Online".to_string(),
                                 "offline" => "Offline".to_string(),
@@ -5024,7 +5202,10 @@ impl App {
         let role_color = info
             .and_then(|i| i.name_color(&m.roles))
             .map(|c| Color::from_rgb8((c >> 16) as u8, (c >> 8) as u8, c as u8));
-        let mut name_color = role_color.unwrap_or(p.text);
+        let luminance = |color: Color| 0.213 * color.r + 0.715 * color.g + 0.072 * color.b;
+        let mut name_color = role_color
+            .filter(|color| (luminance(*color) - luminance(p.sidebar)).abs() >= 0.24)
+            .unwrap_or(p.text);
         if offline {
             name_color = Color { a: 0.45, ..name_color };
         }
@@ -5942,6 +6123,20 @@ fn solid_button(color: Color, status: button::Status) -> button::Style {
     }
 }
 
+fn message_preview_urls(message: &Message) -> Vec<String> {
+    if message.previews_suppressed() {
+        return Vec::new();
+    }
+    let mut urls: Vec<_> = message.embeds.iter()
+        .flat_map(|embed| [embed.image.as_ref(), embed.thumbnail.as_ref()])
+        .flatten()
+        .filter_map(|image| image.trusted_url())
+        .map(str::to_owned)
+        .collect();
+    urls.extend(message.content.lines().map(str::trim).filter(|line| model::discord_image_link(line)).take(10).map(str::to_owned));
+    urls
+}
+
 fn responsive_sidebar_width(preferred: f32, window: f32) -> f32 {
     let chat_budget = window - RAIL_WIDTH - DIVIDER_WIDTH - MIN_CHAT_WIDTH;
     let sidebar_budget = (window * 0.26).max(244.0);
@@ -6425,6 +6620,35 @@ mod tests {
     fn narrow_window_keeps_chat_wider_than_the_sidebar() {
         assert_eq!(responsive_sidebar_width(350.0, 960.0), 960.0 * 0.26);
         assert_eq!(responsive_sidebar_width(350.0, 1920.0), 350.0);
+    }
+
+    #[test]
+    fn message_update_can_add_an_embed_without_replacing_chat_text() {
+        let mut app = app_with_messages(1..=1);
+        let update = serde_json::from_value(serde_json::json!({
+            "id": "1",
+            "channel_id": "c1",
+            "embeds": [{"type": "rich", "title": "Rules", "description": "**Welcome**"}]
+        })).unwrap();
+        let _ = app.update(Msg::Gateway(GatewayEvent::MessageUpdate(update)));
+        let message = &app.messages["c1"][0];
+        assert_eq!(message.content, "m1");
+        assert_eq!(message.embeds[0].title.as_deref(), Some("Rules"));
+    }
+
+    #[test]
+    fn preview_requests_use_discord_media_and_respect_suppression() {
+        let mut message = msg(1, "https://cdn.discordapp.com/attachments/1/2/rules.png?ex=signed");
+        message.embeds = serde_json::from_value(serde_json::json!([
+            {"image": {"url": "https://example.test/image.png", "proxy_url": "https://media.discordapp.net/image.png"}},
+            {"thumbnail": {"url": "https://example.test/private.png"}}
+        ])).unwrap();
+        assert_eq!(message_preview_urls(&message), vec![
+            "https://media.discordapp.net/image.png",
+            "https://cdn.discordapp.com/attachments/1/2/rules.png?ex=signed",
+        ]);
+        message.flags = 1 << 2;
+        assert!(message_preview_urls(&message).is_empty());
     }
 
     #[test]

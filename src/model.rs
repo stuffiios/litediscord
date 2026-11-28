@@ -245,6 +245,10 @@ pub struct Message {
     #[serde(default)]
     pub attachments: Vec<Attachment>,
     #[serde(default)]
+    pub embeds: Vec<Embed>,
+    #[serde(default)]
+    pub flags: u64,
+    #[serde(default)]
     pub mentions: Vec<User>,
     #[serde(default)]
     pub mention_everyone: bool,
@@ -258,6 +262,10 @@ pub struct Message {
 }
 
 impl Message {
+    pub fn previews_suppressed(&self) -> bool {
+        self.flags & (1 << 2) != 0
+    }
+
     pub fn local_time(&self) -> Option<DateTime<Local>> {
         DateTime::parse_from_rfc3339(&self.timestamp)
             .ok()
@@ -270,11 +278,87 @@ pub struct MessageUpdate {
     pub id: String,
     pub channel_id: String,
     #[serde(default)]
+    pub embeds: Option<Vec<Embed>>,
+    #[serde(default)]
+    pub attachments: Option<Vec<Attachment>>,
+    #[serde(default)]
+    pub flags: Option<u64>,
+    #[serde(default)]
     pub content: Option<String>,
     #[serde(default)]
     pub edited_timestamp: Option<String>,
     #[serde(default)]
     pub reactions: Option<Vec<Reaction>>,
+}
+
+#[derive(Debug, Clone, Default, Deserialize)]
+#[serde(default)]
+pub struct Embed {
+    #[serde(rename = "type")]
+    pub kind: String,
+    pub title: Option<String>,
+    pub description: Option<String>,
+    pub url: Option<String>,
+    pub color: Option<u32>,
+    pub author: Option<EmbedAuthor>,
+    pub footer: Option<EmbedFooter>,
+    pub fields: Vec<EmbedField>,
+    pub image: Option<EmbedImage>,
+    pub thumbnail: Option<EmbedImage>,
+}
+
+#[derive(Debug, Clone, Deserialize)]
+pub struct EmbedAuthor {
+    pub name: String,
+}
+
+#[derive(Debug, Clone, Deserialize)]
+pub struct EmbedFooter {
+    pub text: String,
+}
+
+#[derive(Debug, Clone, Deserialize)]
+pub struct EmbedField {
+    pub name: String,
+    pub value: String,
+}
+
+#[derive(Debug, Clone, Deserialize)]
+pub struct EmbedImage {
+    pub url: String,
+    pub proxy_url: Option<String>,
+    pub width: Option<u32>,
+    pub height: Option<u32>,
+}
+
+impl EmbedImage {
+    pub fn trusted_url(&self) -> Option<&str> {
+        self.proxy_url.as_deref().filter(|url| discord_media_url(url).is_some())
+            .or_else(|| discord_media_url(&self.url).map(|_| self.url.as_str()))
+    }
+
+    pub fn display_size(&self, max_width: f32, max_height: f32) -> (f32, f32) {
+        let width = self.width.unwrap_or(max_width as u32).max(1) as f32;
+        let height = self.height.unwrap_or(max_height as u32).max(1) as f32;
+        let scale = (max_width / width).min(max_height / height).min(1.0);
+        ((width * scale).max(1.0), (height * scale).max(1.0))
+    }
+}
+
+fn discord_media_url(value: &str) -> Option<reqwest::Url> {
+    let url = reqwest::Url::parse(value).ok()?;
+    (url.scheme() == "https"
+        && url.username().is_empty()
+        && url.password().is_none()
+        && url.port().is_none()
+        && matches!(url.host_str(), Some("cdn.discordapp.com" | "media.discordapp.net")))
+        .then_some(url)
+}
+
+pub fn discord_image_link(value: &str) -> bool {
+    let Some(url) = discord_media_url(value) else { return false };
+    let Some((_, extension)) = url.path().rsplit_once('.') else { return false };
+    matches!(extension.to_ascii_lowercase().as_str(), "png" | "jpg" | "jpeg" | "gif" | "webp" | "avif")
 }
 
 /// Parses a snowflake id for ordering; unknown ids sort last.

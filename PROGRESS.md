@@ -142,3 +142,11 @@ Voice needs Discord's voice gateway, UDP audio, Opus, and Discord's end-to-end e
 - Populate DM call participants from voice gateway joins and departures, with the conversation's avatars and names when available.
 - Give the message action bar full-size click targets on short and long messages. Keep row height stable when hovering.
 - Windows build and live checks pending.
+
+
+## Rich channel messages
+
+- Decode Discord embed data from history and live message updates. Show embed title, markdown description, fields, footer, and image previews. Signed Discord image links also get a preview when the media loads.
+- Respect suppressed previews and keep original links visible when image downloads fail.
+- Member sections use the visible membership as a lower bound for counts, and low-contrast role colors fall back to the theme text color.
+- Windows build and side-by-side checks pending.
