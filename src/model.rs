@@ -253,6 +253,8 @@ pub struct Message {
     #[serde(default)]
     pub mention_everyone: bool,
     #[serde(default)]
+    pub pinned: bool,
+    #[serde(default)]
     pub reactions: Vec<Reaction>,
     #[serde(default)]
     pub referenced_message: Option<Box<RefMessage>>,
@@ -287,6 +289,8 @@ pub struct MessageUpdate {
     pub content: Option<String>,
     #[serde(default)]
     pub edited_timestamp: Option<String>,
+    #[serde(default)]
+    pub pinned: Option<bool>,
     #[serde(default)]
     pub reactions: Option<Vec<Reaction>>,
 }

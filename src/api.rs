@@ -4,6 +4,7 @@ use serde::de::DeserializeOwned;
 use std::time::Duration;
 
 const BASE: &str = "https://discord.com/api/v9";
+const PINS_BASE: &str = "https://discord.com/api/v10";
 pub const PAGE_SIZE: usize = 50;
 
 #[derive(serde::Deserialize)]
@@ -13,6 +14,18 @@ struct RateLimit {
 
 fn retry_delay(seconds: f64) -> Option<Duration> {
     Duration::try_from_secs_f64(seconds).ok()
+}
+
+#[derive(Debug, Clone, serde::Deserialize)]
+pub struct Pin {
+    pub message: Message,
+    pub pinned_at: String,
+}
+
+#[derive(Debug, Clone, serde::Deserialize)]
+pub struct PinsPage {
+    pub items: Vec<Pin>,
+    pub has_more: bool,
 }
 
 #[derive(Clone)]
@@ -31,9 +44,13 @@ impl Api {
     }
 
     async fn get<T: DeserializeOwned>(&self, path: &str) -> Result<T> {
+        self.get_url(format!("{BASE}{path}")).await
+    }
+
+    async fn get_url<T: DeserializeOwned>(&self, url: impl reqwest::IntoUrl + Clone) -> Result<T> {
         let request = || {
             self.client
-                .get(format!("{BASE}{path}"))
+                .get(url.clone())
                 .header("Authorization", &self.token)
                 .timeout(Duration::from_secs(15))
         };
@@ -163,9 +180,18 @@ impl Api {
 
     /// Send a request that returns no useful body.
     async fn call(&self, method: reqwest::Method, path: &str, body: Option<serde_json::Value>) -> Result<()> {
+        self.call_url(method, format!("{BASE}{path}"), body).await
+    }
+
+    async fn call_url(
+        &self,
+        method: reqwest::Method,
+        url: String,
+        body: Option<serde_json::Value>,
+    ) -> Result<()> {
         let mut req = self
             .client
-            .request(method, format!("{BASE}{path}"))
+            .request(method, url)
             .header("Authorization", &self.token);
         if let Some(b) = body {
             req = req.json(&b);
@@ -197,8 +223,18 @@ impl Api {
         self.call(reqwest::Method::PATCH, &format!("/channels/{channel}/messages/{msg}"), Some(serde_json::json!({ "content": content }))).await
     }
 
-    pub async fn pin(&self, channel: &str, msg: &str) -> Result<()> {
-        self.call(reqwest::Method::PUT, &format!("/channels/{channel}/pins/{msg}"), None).await
+    pub async fn pins(&self, channel: &str, before: Option<&str>) -> Result<PinsPage> {
+        let mut url = reqwest::Url::parse(&format!("{PINS_BASE}/channels/{channel}/messages/pins"))?;
+        if let Some(before) = before {
+            url.query_pairs_mut().append_pair("before", before);
+        }
+        self.get_url(url).await
+    }
+
+    pub async fn set_pin(&self, channel: &str, message: &str, pinned: bool) -> Result<()> {
+        let method = if pinned { reqwest::Method::PUT } else { reqwest::Method::DELETE };
+        let url = format!("{PINS_BASE}/channels/{channel}/messages/pins/{message}");
+        self.call_url(method, url, None).await
     }
 
     pub async fn close_dm(&self, channel: &str) -> Result<()> {

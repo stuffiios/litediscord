@@ -16,7 +16,8 @@ Status key: **Done** = built and checked in screenshots/tests here. **Untested l
 | Servers, channels, categories, DMs, group DMs | Done (live use confirmed by you early on) |
 | Message history, loads older when you scroll up | Done |
 | Send, live updates, edits, deletes, typing indicator | Done |
-| Reply, edit, delete, pin, copy text/link/ID | Untested live |
+| Reply, edit, delete, pin/unpin, copy text/link/ID | Implemented. Live Discord checks pending. |
+| Browse and page through pinned messages in channels and DMs | Implemented in the draft PR. Live Discord checks pending. |
 | Reactions: add/remove, live counts, picker | Untested live |
 | Mentions, channel links, markdown, code blocks, quotes | Done |
 | Inline images, file buttons | Done |
@@ -31,8 +32,8 @@ Status key: **Done** = built and checked in screenshots/tests here. **Untested l
 
 - The composer opens the shared Unicode emoji picker. Choosing an emoji inserts it at the cursor without sending the draft.
 - Press Shift+Enter to add a line and Enter to send. Draft text, reply targets, and staged files stay with the channel while the app is open. Cancelling an edit restores the unsent draft.
-- Typing `@` in the draft suggests people from the current conversation’s loaded data. Selecting a person inserts a Discord user mention.
-- The Windows workflow runs the Rust test suite after uploading the build artifact. The composer tests cover draft switching, edit cancellation, emoji insertion, and mention insertion.
+- Typing `@` suggests people from the current conversation at the cursor. Use Up and Down to highlight a person, Tab or Enter to insert the mention, and Esc to dismiss the list.
+- The Windows workflow runs the Rust test suite after uploading the build artifact. Composer tests cover draft switching, edit cancellation, emoji insertion, mention insertion, and keyboard selection.
 
 ## People
 | Feature | Status |
@@ -187,8 +188,8 @@ Voice needs Discord's voice gateway, UDP audio, Opus, and Discord's end-to-end e
 | 1 | Voice reliability | Verify Windows device tests, two-way guild and DM audio, mute and deafen, and changing devices during a call. |
 | 2 | Push-to-talk | Implemented in this draft with F7, F8, or F9 while focused. Verify release and focus loss. Global hotkeys are still pending. |
 | 3 | Voice controls and recovery | Per-participant gain and receive diagnostics are implemented. Verify them in a live call and add reconnect handling. Evaluate local noise suppression and echo cancellation. |
-| 4 | Composer | Add multiline input, Shift+Enter, per-channel drafts, and keyboard navigation for mentions. |
-| 5 | Chat tools | Add a pinned-message panel, search filters and full-history search where authorized, and thread navigation. |
+| 4 | Composer | Multiline input, per-channel drafts, and keyboard mention selection are implemented. Verify the Windows interaction. |
+| 5 | Chat tools | Verify the pinned-message panel with a DM and a server channel. Add search filters, full-history search where supported, and thread navigation. |
 | 6 | Accessibility and testing | Improve keyboard focus and reduced motion, and add Rust tests to Windows CI alongside the EXE build. |
 | 7 | Video and screen sharing | Verify supported capture and Discord transport options before adding controls. |
 

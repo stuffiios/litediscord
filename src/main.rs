@@ -288,6 +288,8 @@ enum Msg {
     OlderLoaded(String, Result<Vec<Message>, String>),
 
     ComposerAction(text_editor::Action),
+    MoveComposerMention(i32),
+    DismissComposerMentions,
     Send,
     Sent(Result<Message, String>),
 
@@ -391,7 +393,11 @@ enum Msg {
     CancelEdit,
     DeleteMsg(String, String),
     Deleted(String, String, Result<(), String>),
-    PinMsg(String, String),
+    SetPin(String, String, bool),
+    PinChanged(String, String, bool, Result<(), String>),
+    TogglePins,
+    LoadPins(bool),
+    PinsLoaded(String, u64, bool, Result<api::PinsPage, String>),
     CopyText(String),
     CloseDm(String),
     DmClosed(String, Result<(), String>),
@@ -404,6 +410,32 @@ enum Msg {
     FriendRemoved(String, Result<(), String>),
     ToggleNotify(bool),
     TestNotify,
+}
+
+#[derive(Default)]
+struct PinsView {
+    items: Vec<api::Pin>,
+    before: Option<String>,
+    request: Option<u64>,
+    error: Option<String>,
+}
+
+#[derive(Default)]
+enum ComposerMentions {
+    #[default]
+    Automatic,
+    Selected(usize),
+    Dismissed,
+}
+
+impl ComposerMentions {
+    fn selected(&self, count: usize) -> Option<usize> {
+        match self {
+            Self::Selected(index) if count > 0 => Some((*index).min(count - 1)),
+            Self::Automatic if count > 0 => Some(0),
+            _ => None,
+        }
+    }
 }
 
 #[derive(Default)]
@@ -444,9 +476,12 @@ struct App {
     exhausted: HashSet<String>,
 
     input: text_editor::Content,
+    composer_mentions: ComposerMentions,
     drafts: HashMap<String, Draft>,
     chat_error: Option<String>,
     message_search: Option<String>,
+    pins: Option<PinsView>,
+    pins_request: u64,
 
     gw: Option<mpsc::Sender<GatewayCommand>>,
     gw_status: String,
@@ -623,9 +658,12 @@ impl App {
             loading_older: HashSet::new(),
             exhausted: HashSet::new(),
             input: text_editor::Content::new(),
+            composer_mentions: ComposerMentions::default(),
             drafts: HashMap::new(),
             chat_error: None,
             message_search: None,
+            pins: None,
+            pins_request: 0,
             gw: None,
             gw_status: "Connecting...".into(),
             game: None,
@@ -1080,6 +1118,7 @@ impl App {
     // ---- loading -------------------------------------------------------------------
 
     fn set_composer_text(&mut self, text: &str) {
+        self.composer_mentions = ComposerMentions::default();
         self.input = text_editor::Content::with_text(text);
         self.input.perform(text_editor::Action::Move(text_editor::Motion::End.widen()));
     }
@@ -1098,6 +1137,7 @@ impl App {
     }
 
     fn restore_draft(&mut self, channel_id: &str) {
+        self.composer_mentions = ComposerMentions::default();
         if let Some(draft) = self.drafts.remove(channel_id) {
             self.input = draft.content;
             self.reply_to = draft.reply_to;
@@ -1187,6 +1227,35 @@ impl App {
             })
             .collect();
         Task::batch(tasks)
+    }
+
+    fn load_pins(&mut self, older: bool) -> Task<Msg> {
+        let (Some(api), Some(channel), Some(pins)) =
+            (self.api.clone(), self.current.as_ref(), self.pins.as_mut())
+        else {
+            return Task::none();
+        };
+        let before = if older {
+            if pins.request.is_some() || pins.before.is_none() {
+                return Task::none();
+            }
+            pins.before.clone()
+        } else {
+            None
+        };
+
+        self.pins_request = self.pins_request.wrapping_add(1);
+        let request = self.pins_request;
+        pins.request = Some(request);
+        pins.error = None;
+        let channel_id = channel.id.clone();
+        Task::perform(
+            async move {
+                let result = api.pins(&channel_id, before.as_deref()).await.map_err(|e| e.to_string());
+                (channel_id, result)
+            },
+            move |(channel_id, result)| Msg::PinsLoaded(channel_id, request, older, result),
+        )
     }
 
     fn stage(&mut self, path: std::path::PathBuf) {
@@ -1731,6 +1800,7 @@ impl App {
                 self.messages.clear();
                 self.exhausted.clear();
                 self.message_search = None;
+                self.pins = None;
                 self.loading_older.clear();
                 self.current = None;
                 self.gw = None;
@@ -1805,6 +1875,7 @@ impl App {
                 self.mark_read(&ch.id);
                 if self.current.as_ref().is_none_or(|current| current.id != ch.id) {
                     self.message_search = None;
+                    self.pins = None;
                     if self.editing.take().is_none() {
                         self.stash_draft();
                     }
@@ -1891,28 +1962,52 @@ impl App {
                 }
             }
 
-            Msg::ComposerAction(action) => self.input.perform(action),
+            Msg::ComposerAction(action) => {
+                if !matches!(action, text_editor::Action::Scroll { .. }) {
+                    self.composer_mentions = ComposerMentions::default();
+                }
+                self.input.perform(action);
+            }
+            Msg::MoveComposerMention(delta) => {
+                let Some(channel) = &self.current else { return Task::none() };
+                let Some((_, _, _, query)) = composer_mention(&self.input) else {
+                    return Task::none();
+                };
+                let count = self.mention_candidates(channel, &query).len();
+                if let Some(selected) = self.composer_mentions.selected(count) {
+                    let index = (selected as i32 + delta).rem_euclid(count as i32);
+                    self.composer_mentions = ComposerMentions::Selected(index as usize);
+                }
+            }
+            Msg::DismissComposerMentions => self.composer_mentions = ComposerMentions::Dismissed,
             Msg::InsertComposerEmoji(emoji) => {
                 self.popup = None;
                 if self.current.is_some() {
+                    self.composer_mentions = ComposerMentions::default();
                     self.input.perform(text_editor::Action::Edit(text_editor::Edit::Paste(
                         std::sync::Arc::new(emoji),
                     )));
                 }
             }
             Msg::InsertUserMention(id) => {
-                let mut draft = self.input.text();
-                if let (Some(channel), Some((start, query))) =
-                    (&self.current, trailing_mention_query(&draft))
+                if let (Some(channel), Some((line, start, end, query))) =
+                    (&self.current, composer_mention(&self.input))
                 {
                     let found = self
-                        .mention_candidates(channel, query)
+                        .mention_candidates(channel, &query)
                         .iter()
                         .any(|(user, _)| user.id == id);
                     if found {
-                        draft.truncate(start);
-                        draft.push_str(&format!("<@{id}> "));
-                        self.set_composer_text(&draft);
+                        self.input.move_to(text_editor::Cursor {
+                            position: text_editor::Position { line, column: end },
+                            selection: Some(text_editor::Position { line, column: start }),
+                        });
+                        let at_line_end = self.input.line(line).is_some_and(|text| end == text.text.len());
+                        let separator = if at_line_end { " " } else { "" };
+                        self.input.perform(text_editor::Action::Edit(text_editor::Edit::Paste(
+                            std::sync::Arc::new(format!("<@{id}>{separator}")),
+                        )));
+                        self.composer_mentions = ComposerMentions::default();
                     }
                 }
             }
@@ -2206,11 +2301,19 @@ impl App {
                             if let Some(flags) = u.flags {
                                 m.flags = flags;
                             }
+                            if let Some(pinned) = u.pinned {
+                                m.pinned = pinned;
+                            }
                             if refresh_previews {
                                 let message = m.clone();
                                 return self.images_for(std::slice::from_ref(&message));
                             }
                         }
+                    }
+                }
+                GatewayEvent::ChannelPinsUpdated(channel_id) => {
+                    if self.current.as_ref().is_some_and(|channel| channel.id == channel_id) {
+                        return self.load_pins(false);
                     }
                 }
                 GatewayEvent::MessageDelete { channel_id, id } => {
@@ -2623,13 +2726,88 @@ impl App {
                 }
                 Err(e) => self.chat_error = Some(format!("Couldn't delete: {e}")),
             },
-            Msg::PinMsg(ch, id) => {
+            Msg::SetPin(channel_id, message_id, pinned) => {
                 self.popup = None;
                 if let Some(api) = self.api.clone() {
                     return Task::perform(
-                        async move { api.pin(&ch, &id).await.map_err(|e| e.to_string()) },
-                        Msg::ActionDone,
+                        async move {
+                            let result = api.set_pin(&channel_id, &message_id, pinned)
+                                .await.map_err(|e| e.to_string());
+                            (channel_id, message_id, result)
+                        },
+                        move |(channel_id, message_id, result)| {
+                            Msg::PinChanged(channel_id, message_id, pinned, result)
+                        },
                     );
+                }
+            }
+            Msg::PinChanged(channel_id, message_id, pinned, result) => {
+                let current = self.current.as_ref().is_some_and(|channel| channel.id == channel_id);
+                match result {
+                    Ok(()) => {
+                        if let Some(message) = self.messages.get_mut(&channel_id)
+                            .and_then(|list| list.iter_mut().find(|message| message.id == message_id))
+                        {
+                            message.pinned = pinned;
+                        }
+                        if current {
+                            return self.load_pins(false);
+                        }
+                    }
+                    Err(error) if current => {
+                        let action = if pinned { "pin" } else { "unpin" };
+                        let error = format!("Couldn't {action} the message. {error}");
+                        if let Some(pins) = &mut self.pins {
+                            pins.error = Some(error);
+                        } else {
+                            self.chat_error = Some(error);
+                        }
+                    }
+                    Err(_) => {}
+                }
+            }
+            Msg::TogglePins => {
+                if self.pins.take().is_none() && self.api.is_some() && self.current.is_some() {
+                    self.pins = Some(PinsView::default());
+                    self.message_search = None;
+                    return self.load_pins(false);
+                }
+            }
+            Msg::LoadPins(older) => return self.load_pins(older),
+            Msg::PinsLoaded(channel_id, request, older, result) => {
+                let Some(pins) = &mut self.pins else {
+                    return Task::none();
+                };
+                if pins.request != Some(request)
+                    || self.current.as_ref().is_none_or(|channel| channel.id != channel_id)
+                {
+                    return Task::none();
+                }
+                pins.request = None;
+                match result {
+                    Ok(page) => {
+                        let before = page.items.last().filter(|_| page.has_more)
+                            .map(|pin| pin.pinned_at.clone());
+                        if page.has_more && (before.is_none() || (older && before == pins.before)) {
+                            pins.before = None;
+                            pins.error = Some("Discord returned an invalid cursor for older pins.".into());
+                        } else {
+                            pins.before = before;
+                        }
+                        if !older {
+                            pins.items.clear();
+                        }
+                        let mut seen: HashSet<String> = pins.items.iter().map(|pin| pin.message.id.clone()).collect();
+                        let added = page.items.into_iter().filter(|pin| {
+                            pin.message.channel_id == channel_id && seen.insert(pin.message.id.clone())
+                        });
+                        let previous_count = pins.items.len();
+                        pins.items.extend(added);
+                        let avatars = pins.items[previous_count..].iter()
+                            .map(|pin| pin.message.author.avatar_url()).collect();
+                        return self.want_images(avatars);
+                    }
+                    Err(error) => pins.error = Some(format!("Couldn't load pinned messages. {error}")),
                 }
             }
             Msg::CopyText(t) => {
@@ -2658,6 +2836,7 @@ impl App {
                         self.editing = None;
                         self.restore_draft(&id);
                         self.message_search = None;
+                        self.pins = None;
                         self.show_friends = true;
                     }
                 }
@@ -2897,6 +3076,7 @@ impl App {
             }
             Msg::ToggleMembers => self.show_members = !self.show_members,
             Msg::ToggleMessageSearch => {
+                self.pins = None;
                 self.message_search = if self.message_search.is_some() {
                     None
                 } else {
@@ -4159,6 +4339,13 @@ impl App {
                 head_row = head_row.push(open);
             }
         }
+        let pins_open = self.pins.is_some();
+        head_row = head_row.push(
+            button(text(if pins_open { "Close pins" } else { "Pins" }).size(ts(13.0)))
+                .padding([5, 8])
+                .on_press_maybe(self.api.is_some().then_some(Msg::TogglePins))
+                .style(self.sidebar_button_style(pins_open, p.text)),
+        );
         let search_open = self.message_search.is_some();
         head_row = head_row.push(
             button(text(if search_open { "Close search" } else { "Search" }).size(ts(13.0)))
@@ -4262,16 +4449,32 @@ impl App {
             .on_press(Msg::PickFiles)
             .style(|_, _| button::Style::default());
         let draft_text = self.input.text();
+        let candidates = composer_mention(&self.input)
+            .map(|(_, _, _, query)| self.mention_candidates(ch, &query))
+            .unwrap_or_default();
+        let selected_index = self.composer_mentions.selected(candidates.len());
+        let selected_user = selected_index.map(|index| candidates[index].0.id.clone());
         let field = text_editor(&self.input)
             .placeholder(placeholder)
             .on_action(Msg::ComposerAction)
-            .key_binding(|press| {
+            .key_binding(move |press| {
                 use iced::keyboard::{Key, key::Named};
-                if matches!(&press.key, Key::Named(Named::Enter)) && press.modifiers.is_empty() {
-                    Some(text_editor::Binding::Custom(Msg::Send))
-                } else {
-                    text_editor::Binding::from_key_press(press)
+                if press.modifiers.is_empty() {
+                    let message = match (&press.key, &selected_user) {
+                        (Key::Named(Named::ArrowUp), Some(_)) => Some(Msg::MoveComposerMention(-1)),
+                        (Key::Named(Named::ArrowDown), Some(_)) => Some(Msg::MoveComposerMention(1)),
+                        (Key::Named(Named::Tab | Named::Enter), Some(id)) => {
+                            Some(Msg::InsertUserMention(id.clone()))
+                        }
+                        (Key::Named(Named::Escape), Some(_)) => Some(Msg::DismissComposerMentions),
+                        (Key::Named(Named::Enter), None) => Some(Msg::Send),
+                        _ => None,
+                    };
+                    if let Some(message) = message {
+                        return Some(text_editor::Binding::Custom(message));
+                    }
                 }
+                text_editor::Binding::from_key_press(press)
             })
             .min_height(32.0)
             .max_height(160.0)
@@ -4399,6 +4602,9 @@ impl App {
             }
             col = col.push(container(controls).padding([8, 16]));
         }
+        if let Some(pins) = &self.pins {
+            col = col.push(self.pins_panel(ch, pins));
+        }
         col = col.push(body);
         if let Some(e) = &self.chat_error {
             col = col.push(container(text(e.clone()).size(ts(13.0)).color(p.red)).padding([4, 16]));
@@ -4409,34 +4615,31 @@ impl App {
         if self.editing.is_some() {
             col = col.push(self.input_bar("Editing message".into(), Msg::CancelEdit));
         }
-        if let Some((_, query)) = trailing_mention_query(&draft_text) {
-            let candidates = self.mention_candidates(ch, query);
-            if !candidates.is_empty() {
-                let mut suggestions = Column::new().spacing(2);
-                for (user, label) in candidates {
-                    let name = if label == user.username.as_str() {
-                        format!("@{}", user.username)
-                    } else {
-                        format!("{label}  ·  @{}", user.username)
-                    };
-                    suggestions = suggestions.push(
-                        button(text(name).size(ts(13.0)).color(p.text))
-                            .width(Length::Fill)
-                            .padding([5, 8])
-                            .on_press(Msg::InsertUserMention(user.id.clone()))
-                            .style(self.sidebar_button_style(false, p.text)),
-                    );
-                }
-                col = col.push(
-                    container(
-                        container(suggestions)
-                            .width(Length::Fill)
-                            .padding(4)
-                            .style(bg(p.panel)),
-                    )
-                    .padding([4, 16]),
+        if let Some(selected) = selected_index {
+            let mut suggestions = Column::new().spacing(2);
+            for (index, (user, label)) in candidates.into_iter().enumerate() {
+                let name = if label == user.username.as_str() {
+                    format!("@{}", user.username)
+                } else {
+                    format!("{label}  ·  @{}", user.username)
+                };
+                suggestions = suggestions.push(
+                    button(text(name).size(ts(13.0)).color(p.text))
+                        .width(Length::Fill)
+                        .padding([5, 8])
+                        .on_press(Msg::InsertUserMention(user.id.clone()))
+                        .style(self.sidebar_button_style(index == selected, p.text)),
                 );
             }
+            col = col.push(
+                container(
+                    container(suggestions)
+                        .width(Length::Fill)
+                        .padding(4)
+                        .style(bg(p.panel)),
+                )
+                .padding([4, 16]),
+            );
         }
         col = col.push(input).push(
             container(text(typing_line).size(ts(12.0)).color(p.muted))
@@ -6010,7 +6213,11 @@ impl App {
                 if !m.content.is_empty() {
                     v.push(item(I::Copy, "Copy Text", Msg::CopyText(m.content.clone())));
                 }
-                v.push(item(I::Pin, "Pin Message", Msg::PinMsg(ch.clone(), id.clone())));
+                v.push(item(
+                    I::Pin,
+                    if m.pinned { "Unpin Message" } else { "Pin Message" },
+                    Msg::SetPin(ch.clone(), id.clone(), !m.pinned),
+                ));
                 v.push(item(I::Link, "Copy Message Link", Msg::CopyText(link)));
                 v.push(item(I::Copy, "Copy Message ID", Msg::CopyText(id.clone())));
                 v.push(item(I::Person, "Profile", Msg::OpenProfile(m.author.clone())));
@@ -6376,6 +6583,87 @@ impl App {
     }
 
     /// "Replying to X" / "Editing message" strip above the input box.
+    fn pins_panel(&self, channel: &Channel, pins: &PinsView) -> Element<'_, Msg> {
+        let p = self.palette;
+        let loading = pins.request.is_some();
+        let refresh = button(text(if loading { "Loading…" } else { "Refresh" }).size(ts(13.0)))
+            .padding([4, 8])
+            .on_press_maybe((!loading).then_some(Msg::LoadPins(false)))
+            .style(self.sidebar_button_style(false, p.text));
+        let mut panel = column![row![
+            text("Pinned messages").font(bold()).size(ts(15.0)).color(p.header),
+            Space::new().width(Length::Fill),
+            refresh,
+        ].align_y(Alignment::Center)]
+        .spacing(6);
+
+        if let Some(error) = &pins.error {
+            panel = panel.push(text(error.as_str()).size(ts(13.0)).color(p.red));
+        }
+        if pins.items.is_empty() && pins.error.is_none() && !loading {
+            panel = panel.push(text("There are no pinned messages here yet.").size(ts(13.0)).color(p.muted));
+        }
+
+        if !pins.items.is_empty() {
+            let mut list = Column::new().spacing(6);
+            let guild = match &self.section {
+                Section::Guild(id) if !channel.is_dm() => id.as_str(),
+                _ => "@me",
+            };
+            for pin in &pins.items {
+                let message = &pin.message;
+                let preview = if !message.content.trim().is_empty() {
+                    let mut chars = message.content.chars();
+                    let body: String = chars.by_ref().take(400).collect();
+                    if chars.next().is_some() { format!("{body}…") } else { body }
+                } else if !message.attachments.is_empty() {
+                    message.attachments.iter().map(|file| file.filename.as_str())
+                        .take(3).collect::<Vec<_>>().join(", ")
+                } else {
+                    message.embeds.first().and_then(|embed| embed.title.as_deref())
+                        .unwrap_or("Message has no text").to_owned()
+                };
+
+                let link = format!("https://discord.com/channels/{}/{}/{}",
+                    message.guild_id.as_deref().unwrap_or(guild), channel.id, message.id);
+                let copy = button(text("Copy link").size(ts(12.0)))
+                    .padding([4, 7])
+                    .on_press(Msg::CopyText(link.clone()))
+                    .style(self.sidebar_button_style(false, p.text));
+                let open = button(text("Open in Discord").size(ts(12.0)))
+                    .padding([4, 7])
+                    .on_press(Msg::OpenLink(link))
+                    .style(self.sidebar_button_style(false, p.text));
+                let unpin = button(text("Unpin").size(ts(12.0)))
+                    .padding([4, 7])
+                    .on_press(Msg::SetPin(channel.id.clone(), message.id.clone(), false))
+                    .style(self.sidebar_button_style(false, p.red));
+                let author = row![
+                    self.avatar(&message.author, 22.0),
+                    text(message.author.display()).size(ts(13.0)).font(bold()).color(p.header),
+                ].spacing(6).align_y(Alignment::Center);
+                let card = column![
+                    author,
+                    text(preview).size(ts(13.0)).color(p.text),
+                    row![copy, open, unpin].spacing(4),
+                ].spacing(4);
+                list = list.push(container(card).width(Length::Fill).padding([6, 8]).style(bg(p.input)));
+            }
+            let list = scrollable(list).height(Length::Shrink);
+            panel = panel.push(container(list).width(Length::Fill).max_height(224.0));
+        }
+
+        if pins.before.is_some() {
+            panel = panel.push(
+                button(text("Load older pins").size(ts(13.0)))
+                    .padding([4, 8])
+                    .on_press_maybe((!loading).then_some(Msg::LoadPins(true)))
+                    .style(self.sidebar_button_style(false, p.text)),
+            );
+        }
+        container(panel).padding([8, 16]).width(Length::Fill).style(bg(p.panel)).into()
+    }
+
     fn input_bar(&self, label: String, cancel: Msg) -> Element<'_, Msg> {
         let p = self.palette;
         container(
@@ -6726,13 +7014,30 @@ fn reaction_image_url(emoji: &model::Emoji) -> Option<String> {
     Some(format!("https://cdn.discordapp.com/emojis/{id}.png?size=32"))
 }
 
+fn mention_query_char(ch: char) -> bool {
+    ch.is_alphanumeric() || ch == '_' || ch == '.'
+}
+
+fn composer_mention(input: &text_editor::Content) -> Option<(usize, usize, usize, String)> {
+    let cursor = input.cursor();
+    if cursor.selection.is_some() {
+        return None;
+    }
+    let text_editor::Position { line, column } = cursor.position;
+    let text = input.line(line)?.text;
+    let (start, query) = trailing_mention_query(text.get(..column)?)?;
+    let rest = text.get(column..)?;
+    let suffix = rest.chars().take_while(|ch| mention_query_char(*ch)).map(char::len_utf8).sum::<usize>();
+    Some((line, start, column + suffix, query.to_owned()))
+}
+
 fn trailing_mention_query(input: &str) -> Option<(usize, &str)> {
     let token = input.rsplit(char::is_whitespace).next()?;
     let start = input.len() - token.len();
     let query = token.strip_prefix('@')?;
     query
         .chars()
-        .all(|c| c.is_alphanumeric() || c == '_' || c == '.')
+        .all(mention_query_char)
         .then_some((start, query))
 }
 
@@ -7079,6 +7384,69 @@ mod tests {
         assert_eq!(app.input.text(), "Hello @EXA");
         let _ = app.update(Msg::InsertUserMention("42".into()));
         assert_eq!(app.input.text(), "Hello <@42> ");
+    }
+
+    #[test]
+    fn mention_replacement_uses_the_caret_in_a_multiline_unicode_draft() {
+        let mut app = app_with_messages(1..=1);
+        let author = &mut app.messages.get_mut("c1").unwrap()[0].author;
+        author.id = "42".into();
+        author.username = "example".into();
+        app.set_composer_text("First line\n👋 @example, keep this\nLast line");
+        app.input.move_to(text_editor::Cursor {
+            position: text_editor::Position { line: 1, column: "👋 @exa".len() },
+            selection: None,
+        });
+
+        let _ = app.update(Msg::InsertUserMention("42".into()));
+        assert_eq!(app.input.text(), "First line\n👋 <@42>, keep this\nLast line");
+    }
+
+    #[test]
+    fn mention_selection_wraps_and_dismisses_until_the_editor_changes() {
+        let mut app = app_with_messages(1..=2);
+        let authors = &mut app.messages.get_mut("c1").unwrap();
+        authors[0].author.id = "41".into();
+        authors[0].author.username = "erin".into();
+        authors[1].author.id = "42".into();
+        authors[1].author.username = "ella".into();
+        app.set_composer_text("@e");
+
+        let _ = app.update(Msg::MoveComposerMention(-1));
+        assert_eq!(app.composer_mentions.selected(2), Some(1));
+        let _ = app.update(Msg::MoveComposerMention(1));
+        assert_eq!(app.composer_mentions.selected(2), Some(0));
+        let _ = app.update(Msg::DismissComposerMentions);
+        assert_eq!(app.composer_mentions.selected(2), None);
+        let _ = app.update(Msg::ComposerAction(text_editor::Action::Edit(
+            text_editor::Edit::Insert('l'),
+        )));
+        assert_eq!(app.composer_mentions.selected(1), Some(0));
+    }
+
+    #[test]
+    fn pin_pages_ignore_stale_results_and_keep_unique_messages() {
+        let mut app = app_with_messages(1..=2);
+        app.pins = Some(PinsView { request: Some(2), ..PinsView::default() });
+        let page = |id, date: &str| api::PinsPage {
+            items: vec![api::Pin { message: msg(id, "Pinned"), pinned_at: date.into() }],
+            has_more: true,
+        };
+        let _ = app.update(Msg::PinsLoaded("c1".into(), 1, false, Ok(page(1, "date-1"))));
+        let _ = app.update(Msg::PinsLoaded("c2".into(), 2, false, Ok(page(1, "date-1"))));
+        assert!(app.pins.as_ref().unwrap().items.is_empty());
+        let _ = app.update(Msg::PinsLoaded("c1".into(), 2, false, Ok(page(1, "date-1"))));
+        let pins = app.pins.as_mut().unwrap();
+        assert_eq!(pins.items[0].message.id, "1");
+        assert_eq!(pins.before.as_deref(), Some("date-1"));
+        pins.request = Some(3);
+        let mut second = page(1, "date-1");
+        second.items.extend(page(2, "date-2").items);
+        let _ = app.update(Msg::PinsLoaded("c1".into(), 3, true, Ok(second)));
+        let pins = app.pins.as_ref().unwrap();
+        assert_eq!(pins.items.len(), 2);
+        assert_eq!(pins.items[1].message.id, "2");
+        assert_eq!(pins.before.as_deref(), Some("date-2"));
     }
 
     #[test]

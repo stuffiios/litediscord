@@ -94,6 +94,7 @@ pub enum GatewayEvent {
     MessageCreate(Message),
     MessageUpdate(MessageUpdate),
     MessageDelete { channel_id: String, id: String },
+    ChannelPinsUpdated(String),
     Reaction {
         channel_id: String,
         message_id: String,
@@ -383,6 +384,9 @@ async fn dispatch(payload: &Value, out: &mut futures::channel::mpsc::Sender<Gate
             .map(GatewayEvent::Ready),
         Some("MESSAGE_CREATE") => serde_json::from_value(d).ok().map(GatewayEvent::MessageCreate),
         Some("MESSAGE_UPDATE") => serde_json::from_value(d).ok().map(GatewayEvent::MessageUpdate),
+        Some("CHANNEL_PINS_UPDATE") => d["channel_id"]
+            .as_str()
+            .map(|id| GatewayEvent::ChannelPinsUpdated(id.to_owned())),
         Some("MESSAGE_DELETE") => Some(GatewayEvent::MessageDelete {
             channel_id: d["channel_id"].as_str().unwrap_or_default().to_string(),
             id: d["id"].as_str().unwrap_or_default().to_string(),
