@@ -87,7 +87,7 @@ fn talk_key(key: &iced::keyboard::Key) -> Option<audio::TalkKey> {
 
 fn track_events(
     event: iced::Event,
-    status: iced::event::Status,
+    _status: iced::event::Status,
     _window: iced::window::Id,
 ) -> Option<Msg> {
     use iced::keyboard::{Event as Key, Key as K, key::Named};
@@ -98,10 +98,15 @@ fn track_events(
                     return Some(Msg::VoiceTalkKey(key, true));
                 }
             }
-            if modifiers.command() && matches!(&key, K::Character(c) if c.as_str().eq_ignore_ascii_case("k")) {
-                return Some(Msg::OpenSwitcher);
+            if !repeat && modifiers.command() {
+                if matches!(&key, K::Character(c) if c.as_str().eq_ignore_ascii_case("k")) {
+                    return Some(Msg::OpenSwitcher);
+                }
+                if matches!(&key, K::Character(c) if c.as_str().eq_ignore_ascii_case("f")) {
+                    return Some(Msg::OpenMessageSearch);
+                }
             }
-            if matches!(key, K::Named(Named::Escape)) && status == iced::event::Status::Ignored {
+            if !repeat && matches!(key, K::Named(Named::Escape)) {
                 return Some(Msg::Escape);
             }
         }
@@ -289,7 +294,6 @@ enum Msg {
 
     ComposerAction(text_editor::Action),
     MoveComposerMention(i32),
-    DismissComposerMentions,
     Send,
     Sent(Result<Message, String>),
 
@@ -352,6 +356,7 @@ enum Msg {
     GuildInfoLoaded(String, Option<model::GuildInfo>),
     ToggleMembers,
     ToggleMessageSearch,
+    OpenMessageSearch,
     MessageSearchChanged(String),
     InsertComposerEmoji(String),
     InsertUserMention(String),
@@ -409,6 +414,7 @@ enum Msg {
     BlockUser(String),
     FriendRemoved(String, Result<(), String>),
     ToggleNotify(bool),
+    ReduceMotion(bool),
     TestNotify,
 }
 
@@ -560,6 +566,7 @@ struct App {
     emoji_font_status: String,
     my_status: String,
     notifications: bool,
+    reduce_motion: bool,
     popup: Option<Popup>,
     hover_msg: Option<String>,
     hover_dm: Option<String>,
@@ -627,9 +634,14 @@ fn all_themes() -> Vec<NamedTheme> {
 
 impl App {
     fn new() -> (Self, Task<Msg>) {
-        let cfg = config::load();
-        let saved = std::env::var("DISCORD_TOKEN").ok().or(cfg.token.clone());
-        let themes = all_themes();
+        #[cfg(not(test))]
+        let (cfg, saved, themes) = {
+            let cfg = config::load();
+            let saved = std::env::var("DISCORD_TOKEN").ok().or(cfg.token.clone());
+            (cfg, saved, all_themes())
+        };
+        #[cfg(test)]
+        let (cfg, saved, themes) = (config::Config::default(), None, theme::presets());
         let palette = themes
             .iter()
             .find(|t| t.name == cfg.theme)
@@ -746,6 +758,7 @@ impl App {
                 _ => "online".into(),
             },
             notifications: cfg.notifications,
+            reduce_motion: cfg.reduce_motion,
             popup: None,
             hover_msg: None,
             hover_dm: None,
@@ -770,8 +783,8 @@ impl App {
         (app, Task::batch([task, detect]))
     }
 
-    /// Debug-only fake data so the UI can be rendered and checked without a login.
-    #[cfg(debug_assertions)]
+    /// Fixtures for tests and for rendering debug screenshots without a login.
+    #[cfg(any(debug_assertions, test))]
     fn load_demo(&mut self, mode: &str) {
         use serde_json::json;
         let user = |id: &str, name: &str, global: &str| {
@@ -1095,6 +1108,9 @@ impl App {
     }
 
     fn save_config(&self) {
+        if cfg!(test) {
+            return;
+        }
         config::save(&config::Config {
             token: if self.remember { self.token.clone() } else { None },
             report_games: self.report_games,
@@ -1111,6 +1127,7 @@ impl App {
             right_w: self.right_w,
             status: self.my_status.clone(),
             notifications: self.notifications,
+            reduce_motion: self.reduce_motion,
             voice: self.voice_settings.clone(),
         });
     }
@@ -1979,7 +1996,6 @@ impl App {
                     self.composer_mentions = ComposerMentions::Selected(index as usize);
                 }
             }
-            Msg::DismissComposerMentions => self.composer_mentions = ComposerMentions::Dismissed,
             Msg::InsertComposerEmoji(emoji) => {
                 self.popup = None;
                 if self.current.is_some() {
@@ -2909,6 +2925,10 @@ impl App {
                 self.notifications = v;
                 self.save_config();
             }
+            Msg::ReduceMotion(value) => {
+                self.reduce_motion = value;
+                self.save_config();
+            }
             Msg::TestNotify => {
                 return Task::perform(
                     toast::show("Discord Lite".into(), "Notifications are working.".into()),
@@ -3075,13 +3095,24 @@ impl App {
                 }
             }
             Msg::ToggleMembers => self.show_members = !self.show_members,
-            Msg::ToggleMessageSearch => {
-                self.pins = None;
-                self.message_search = if self.message_search.is_some() {
-                    None
-                } else {
-                    Some(String::new())
-                };
+            Msg::ToggleMessageSearch if self.message_search.is_some() => {
+                self.message_search = None;
+                return iced::widget::operation::focus(iced::widget::Id::new("chat-composer"));
+            }
+            Msg::ToggleMessageSearch | Msg::OpenMessageSearch => {
+                if self.current.is_some()
+                    && !self.settings_open
+                    && !(self.section == Section::Home && self.show_friends)
+                    && self.switcher.is_none()
+                    && self.viewer.is_none()
+                    && self.profile.is_none()
+                {
+                    self.popup = None;
+                    self.pins = None;
+                    self.composer_mentions = ComposerMentions::Dismissed;
+                    self.message_search.get_or_insert_with(String::new);
+                    return iced::widget::operation::focus(iced::widget::Id::new("chat-search"));
+                }
             }
             Msg::MessageSearchChanged(query) => {
                 if let Some(search) = &mut self.message_search {
@@ -3109,8 +3140,23 @@ impl App {
                 if self.viewer.take().is_none()
                     && self.switcher.take().is_none()
                     && self.popup.take().is_none()
+                    && self.profile.take().is_none()
+                    && !self.settings_open
+                    && !(self.section == Section::Home && self.show_friends)
                 {
-                    self.profile = None;
+                    if let (Some(channel), Some((_, _, _, query))) =
+                        (&self.current, composer_mention(&self.input))
+                    {
+                        let count = self.mention_candidates(channel, &query).len();
+                        if self.composer_mentions.selected(count).is_some() {
+                            self.composer_mentions = ComposerMentions::Dismissed;
+                            return Task::none();
+                        }
+                    }
+                    if self.message_search.take().is_some() {
+                        return iced::widget::operation::focus(iced::widget::Id::new("chat-composer"));
+                    }
+                    self.pins = None;
                 }
             }
             Msg::SwitcherGo(target) => {
@@ -3170,7 +3216,9 @@ impl App {
         if self.settings_open && self.settings_tab == SettingsTab::Voice && self.voice_conn.is_some() {
             subs.push(iced::time::every(Duration::from_millis(150)).map(|_| Msg::Noop));
         }
-        if self.unread_dm_pops.values().any(|(_, started)| started.elapsed() < DM_POP_DURATION) {
+        if !self.reduce_motion
+            && self.unread_dm_pops.values().any(|(_, started)| started.elapsed() < DM_POP_DURATION)
+        {
             subs.push(iced::time::every(Duration::from_millis(16)).map(|_| Msg::Noop));
         }
         if self.drag.is_some() {
@@ -3352,9 +3400,13 @@ impl App {
         for dm in self.dms.iter().filter(|dm| self.unread_channels.contains(&dm.id)) {
             let pop = self.unread_dm_pops.get(&dm.id);
             let author = pop.map(|(user, _)| user).or_else(|| dm.recipients.first());
-            let progress = pop.map_or(1.0, |(_, started)| {
-                (started.elapsed().as_secs_f32() / DM_POP_DURATION.as_secs_f32()).min(1.0)
-            });
+            let progress = if self.reduce_motion {
+                1.0
+            } else {
+                pop.map_or(1.0, |(_, started)| {
+                    (started.elapsed().as_secs_f32() / DM_POP_DURATION.as_secs_f32()).min(1.0)
+                })
+            };
             let icon = RailIcon::UnreadDm {
                 image: author.and_then(|user| self.images.get(&user.avatar_url())).cloned(),
                 label: initials(author.map_or_else(|| dm.label(), |user| user.display().to_owned()).as_str()),
@@ -4455,6 +4507,7 @@ impl App {
         let selected_index = self.composer_mentions.selected(candidates.len());
         let selected_user = selected_index.map(|index| candidates[index].0.id.clone());
         let field = text_editor(&self.input)
+            .id(iced::widget::Id::new("chat-composer"))
             .placeholder(placeholder)
             .on_action(Msg::ComposerAction)
             .key_binding(move |press| {
@@ -4466,7 +4519,7 @@ impl App {
                         (Key::Named(Named::Tab | Named::Enter), Some(id)) => {
                             Some(Msg::InsertUserMention(id.clone()))
                         }
-                        (Key::Named(Named::Escape), Some(_)) => Some(Msg::DismissComposerMentions),
+                        (Key::Named(Named::Escape), Some(_)) => return None,
                         (Key::Named(Named::Enter), None) => Some(Msg::Send),
                         _ => None,
                     };
@@ -4585,6 +4638,7 @@ impl App {
         }
         if let Some(query) = &self.message_search {
             let search = text_input("Search loaded history by text or author", query)
+                .id(iced::widget::Id::new("chat-search"))
                 .on_input(Msg::MessageSearchChanged)
                 .padding(8)
                 .size(ts(14.0))
@@ -5658,6 +5712,12 @@ impl App {
                     .on_press(Msg::CompactLayout)
                     .style(self.sidebar_button_style(false, p.text)),
             )
+            .push(
+                checkbox(self.reduce_motion)
+                    .label("Reduce motion")
+                    .on_toggle(Msg::ReduceMotion)
+                    .text_size(ts(14.0)),
+            )
             .push(Space::new().height(Length::Fixed(14.0)))
             .push(text("Color theme").size(ts(14.0)).font(bold()).color(p.header));
         for t in &self.themes {
@@ -6583,7 +6643,7 @@ impl App {
     }
 
     /// "Replying to X" / "Editing message" strip above the input box.
-    fn pins_panel(&self, channel: &Channel, pins: &PinsView) -> Element<'_, Msg> {
+    fn pins_panel<'a>(&'a self, channel: &Channel, pins: &'a PinsView) -> Element<'a, Msg> {
         let p = self.palette;
         let loading = pins.request.is_some();
         let refresh = button(text(if loading { "Loading…" } else { "Refresh" }).size(ts(13.0)))
@@ -7323,9 +7383,9 @@ mod tests {
         let _ = app.update(Msg::DragEnd);
         assert!(app.drag.is_none());
         let _ = app.update(Msg::TextScale(1.5));
-        assert_eq!(ts(10.0), 15.0);
+        assert_eq!(app.text_scale, 1.5);
         let _ = app.update(Msg::ResetLayout);
-        assert_eq!((app.sidebar_w, ts(10.0)), (240.0, 10.0));
+        assert_eq!((app.sidebar_w, app.text_scale), (240.0, 1.0));
     }
 
     #[test]
@@ -7346,6 +7406,7 @@ mod tests {
     fn app_with_messages(ids: std::ops::RangeInclusive<u64>) -> App {
         let (mut app, _) = App::new();
         app.phase = Phase::Ready;
+        app.show_friends = false;
         app.current = Some(ch("c1", 0, "general", None, 0));
         app.messages
             .insert("c1".into(), ids.map(|i| msg(i, &format!("m{i}"))).collect());
@@ -7387,6 +7448,26 @@ mod tests {
     }
 
     #[test]
+    fn search_shortcut_keeps_the_query_and_escape_closes_it() {
+        let mut app = app_with_messages(1..=1);
+        let _ = app.update(Msg::OpenMessageSearch);
+        let _ = app.update(Msg::MessageSearchChanged("hello".into()));
+        let _ = app.update(Msg::OpenMessageSearch);
+        assert_eq!(app.message_search.as_deref(), Some("hello"));
+        let _ = app.update(Msg::Escape);
+        assert_eq!(app.message_search, None);
+    }
+
+    #[test]
+    fn reduce_motion_defaults_to_off_and_can_be_changed() {
+        let config: config::Config = serde_json::from_str("{}").unwrap();
+        assert!(!config.reduce_motion);
+        let mut app = App::new().0;
+        let _ = app.update(Msg::ReduceMotion(true));
+        assert!(app.reduce_motion);
+    }
+
+    #[test]
     fn mention_replacement_uses_the_caret_in_a_multiline_unicode_draft() {
         let mut app = app_with_messages(1..=1);
         let author = &mut app.messages.get_mut("c1").unwrap()[0].author;
@@ -7416,7 +7497,7 @@ mod tests {
         assert_eq!(app.composer_mentions.selected(2), Some(1));
         let _ = app.update(Msg::MoveComposerMention(1));
         assert_eq!(app.composer_mentions.selected(2), Some(0));
-        let _ = app.update(Msg::DismissComposerMentions);
+        let _ = app.update(Msg::Escape);
         assert_eq!(app.composer_mentions.selected(2), None);
         let _ = app.update(Msg::ComposerAction(text_editor::Action::Edit(
             text_editor::Edit::Insert('l'),

@@ -27,6 +27,8 @@ pub struct Config {
     #[serde(default = "yes")]
     pub notifications: bool,
     #[serde(default)]
+    pub reduce_motion: bool,
+    #[serde(default)]
     pub voice: crate::audio::Settings,
 }
 
@@ -60,6 +62,7 @@ impl Default for Config {
             right_w: 300.0,
             status: online(),
             notifications: true,
+            reduce_motion: false,
             voice: crate::audio::Settings::default(),
         }
     }

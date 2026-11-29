@@ -33,6 +33,8 @@ Status key: **Done** = built and checked in screenshots/tests here. **Untested l
 - The composer opens the shared Unicode emoji picker. Choosing an emoji inserts it at the cursor without sending the draft.
 - Press Shift+Enter to add a line and Enter to send. Draft text, reply targets, and staged files stay with the channel while the app is open. Cancelling an edit restores the unsent draft.
 - Typing `@` suggests people from the current conversation at the cursor. Use Up and Down to highlight a person, Tab or Enter to insert the mention, and Esc to dismiss the list.
+- Ctrl+F (Command+F on macOS) opens and focuses loaded-history search. Esc closes chat search and returns focus to the composer when no other control is open.
+- Settings → Appearance offers Reduce motion, which keeps unread DMs visible and disables their rail animation.
 - The Windows workflow runs the Rust test suite after uploading the build artifact. Composer tests cover draft switching, edit cancellation, emoji insertion, mention insertion, and keyboard selection.
 
 ## People
@@ -190,7 +192,7 @@ Voice needs Discord's voice gateway, UDP audio, Opus, and Discord's end-to-end e
 | 3 | Voice controls and recovery | Per-participant gain and receive diagnostics are implemented. Verify them in a live call and add reconnect handling. Evaluate local noise suppression and echo cancellation. |
 | 4 | Composer | Multiline input, per-channel drafts, and keyboard mention selection are implemented. Verify the Windows interaction. |
 | 5 | Chat tools | Verify the pinned-message panel with a DM and a server channel. Add search filters, full-history search where supported, and thread navigation. |
-| 6 | Accessibility and testing | Improve keyboard focus and reduced motion, and add Rust tests to Windows CI alongside the EXE build. |
+| 6 | Accessibility and testing | Reduced motion and keyboard focus for message search are implemented. Confirm the complete Windows test suite and test the shortcuts in the app. |
 | 7 | Video and screen sharing | Verify supported capture and Discord transport options before adding controls. |
 
 Settings → Voice offers push-to-talk with F8 as the default. Releasing the key or leaving the window closes the microphone gate. Mute and deafen take precedence. Windows call testing is pending.
