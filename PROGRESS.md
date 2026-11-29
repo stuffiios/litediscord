@@ -35,6 +35,7 @@ Status key: **Done** = built and checked in screenshots/tests here. **Untested l
 - Typing `@` suggests people from the current conversation at the cursor. Use Up and Down to highlight a person, Tab or Enter to insert the mention, and Esc to dismiss the list.
 - Ctrl+F (Command+F on macOS) opens and focuses loaded-history search. Esc closes chat search and returns focus to the composer when no other control is open.
 - Settings → Appearance offers Reduce motion, which keeps unread DMs visible and disables their rail animation.
+- Failed sends keep the original text, reply, and file list in the source channel. Restore the failed draft after clearing the composer, copy its text, or discard it. A send proceeds only on user confirmation.
 - The Windows workflow runs the Rust test suite after uploading the build artifact. Composer tests cover draft switching, edit cancellation, emoji insertion, mention insertion, and keyboard selection.
 
 ## People

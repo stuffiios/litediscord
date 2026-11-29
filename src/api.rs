@@ -265,6 +265,7 @@ impl Api {
             .client
             .post(format!("{BASE}/channels/{channel_id}/messages"))
             .header("Authorization", &self.token)
+            .timeout(Duration::from_secs(30))
             .json(&{
                 let mut body = serde_json::json!({ "content": content, "nonce": nonce });
                 if let Some((id, guild)) = reply_to {
@@ -309,6 +310,7 @@ impl Api {
             .client
             .post(format!("{BASE}/channels/{channel_id}/messages"))
             .header("Authorization", &self.token)
+            .timeout(Duration::from_secs(120))
             .multipart(form)
             .send()
             .await

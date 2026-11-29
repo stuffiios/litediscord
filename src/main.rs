@@ -295,7 +295,9 @@ enum Msg {
     ComposerAction(text_editor::Action),
     MoveComposerMention(i32),
     Send,
-    Sent(Result<Message, String>),
+    SendFinished(String, u64, Result<Message, String>),
+    RestoreFailedSend,
+    DismissFailedSend,
 
     Gateway(GatewayEvent),
     GameTick(Option<games::Detected>),
@@ -384,7 +386,6 @@ enum Msg {
     RemoveStaged(usize),
     ViewImage(String, String),
     CloseViewer,
-    UploadRead(Result<Vec<(String, Vec<u8>)>, String>),
     Context(Menu),
     ClosePopup,
     SetStatus(String),
@@ -451,11 +452,14 @@ struct Draft {
     staged: Vec<PathBuf>,
 }
 
-struct PendingUpload {
-    channel_id: String,
-    content: String,
-    reply_to: Option<String>,
-    guild_id: Option<String>,
+struct PendingSend {
+    id: u64,
+    draft: Draft,
+}
+
+struct FailedSend {
+    draft: Draft,
+    error: String,
 }
 
 struct App {
@@ -540,8 +544,9 @@ struct App {
     speaking: HashSet<String>,
     mic_muted: bool,
     deafened: bool,
-    pending_upload: Option<PendingUpload>,
-    uploading: bool,
+    send_id: u64,
+    pending_sends: HashMap<String, PendingSend>,
+    failed_sends: HashMap<String, FailedSend>,
     viewer: Option<(String, String)>,
     presence: HashMap<String, PresenceInfo>,
     ui_scale: f32,
@@ -729,8 +734,9 @@ impl App {
             speaking: HashSet::new(),
             mic_muted: false,
             deafened: false,
-            pending_upload: None,
-            uploading: false,
+            send_id: 0,
+            pending_sends: HashMap::new(),
+            failed_sends: HashMap::new(),
             viewer: None,
             presence: HashMap::new(),
             ui_scale: cfg.ui_scale.clamp(0.6, 2.0),
@@ -1140,30 +1146,39 @@ impl App {
         self.input.perform(text_editor::Action::Move(text_editor::Motion::End.widen()));
     }
 
+    fn composer_is_empty(&self) -> bool {
+        self.input.is_empty() && self.reply_to.is_none() && self.staged.is_empty()
+    }
+
+    fn take_draft(&mut self) -> Draft {
+        self.composer_mentions = ComposerMentions::default();
+        Draft {
+            content: std::mem::take(&mut self.input),
+            reply_to: self.reply_to.take(),
+            staged: std::mem::take(&mut self.staged),
+        }
+    }
+
+    fn apply_draft(&mut self, draft: Draft) {
+        self.composer_mentions = ComposerMentions::default();
+        self.input = draft.content;
+        self.reply_to = draft.reply_to;
+        self.staged = draft.staged;
+    }
+
     fn stash_draft(&mut self) {
         if let Some(channel) = &self.current {
-            if !self.input.is_empty() || self.reply_to.is_some() || !self.staged.is_empty() {
-                let draft = Draft {
-                    content: std::mem::replace(&mut self.input, text_editor::Content::new()),
-                    reply_to: self.reply_to.take(),
-                    staged: std::mem::take(&mut self.staged),
-                };
-                self.drafts.insert(channel.id.clone(), draft);
+            if !self.composer_is_empty() {
+                let id = channel.id.clone();
+                let draft = self.take_draft();
+                self.drafts.insert(id, draft);
             }
         }
     }
 
     fn restore_draft(&mut self, channel_id: &str) {
-        self.composer_mentions = ComposerMentions::default();
-        if let Some(draft) = self.drafts.remove(channel_id) {
-            self.input = draft.content;
-            self.reply_to = draft.reply_to;
-            self.staged = draft.staged;
-        } else {
-            self.input = text_editor::Content::new();
-            self.reply_to = None;
-            self.staged.clear();
-        }
+        let draft = self.drafts.remove(channel_id).unwrap_or_default();
+        self.apply_draft(draft);
     }
 
     fn cancel_edit(&mut self) {
@@ -1809,6 +1824,8 @@ impl App {
                 self.dms.clear();
                 self.input = text_editor::Content::new();
                 self.drafts.clear();
+                self.pending_sends.clear();
+                self.failed_sends.clear();
                 self.reply_to = None;
                 self.staged.clear();
                 self.editing = None;
@@ -2030,13 +2047,17 @@ impl App {
             Msg::Send => {
                 let content = self.input.text().trim().to_string();
                 let has_files = !self.staged.is_empty() && self.editing.is_none();
-                if (content.is_empty() && !has_files) || self.uploading {
+                if content.is_empty() && !has_files {
                     return Task::none();
                 }
                 let (Some(api), Some(ch)) = (self.api.clone(), self.current.clone()) else {
                     return Task::none();
                 };
-                self.input = text_editor::Content::new();
+                if self.editing.is_none()
+                    && (self.pending_sends.contains_key(&ch.id) || self.failed_sends.contains_key(&ch.id))
+                {
+                    return Task::none();
+                }
                 let mut content = content;
                 if self.on("text_replace") {
                     content = plugins::text_replace(&content, self.setting("text_replace"));
@@ -2058,62 +2079,32 @@ impl App {
                         Msg::ActionDone,
                     );
                 }
-                let reply = self.reply_to.take().map(|(id, _)| id);
+                let draft = self.take_draft();
+                let reply = draft.reply_to.as_ref().map(|(id, _)| id.clone());
                 let guild = match &self.section {
-                    Section::Guild(g) => Some(g.clone()),
-                    Section::Home => None,
+                    Section::Guild(g) if !ch.is_dm() => Some(g.clone()),
+                    _ => None,
                 };
-                if has_files {
-                    self.uploading = true;
-                    self.pending_upload = Some(PendingUpload {
-                        channel_id: ch.id,
-                        content,
-                        reply_to: reply,
-                        guild_id: guild,
-                    });
-                    let paths = std::mem::take(&mut self.staged);
-                    return Task::perform(
-                        async move { api::read_files(paths).await.map_err(|e| e.to_string()) },
-                        Msg::UploadRead,
-                    );
-                }
+                let paths = draft.staged.clone();
+                self.send_id = self.send_id.wrapping_add(1);
+                let attempt = self.send_id;
+                self.pending_sends.insert(ch.id.clone(), PendingSend { id: attempt, draft });
                 return Task::perform(
                     async move {
-                        api.send_reply(&ch.id, &content, reply.as_deref().map(|r| (r, guild.as_deref())))
-                            .await
-                            .map_err(|e| e.to_string())
+                        let reference = reply.as_deref().map(|id| (id, guild.as_deref()));
+                        let result = if paths.is_empty() {
+                            api.send_reply(&ch.id, &content, reference).await.map_err(|e| e.to_string())
+                        } else {
+                            match api::read_files(paths).await {
+                                Ok(files) => api.send_files(&ch.id, &content, reference, files)
+                                    .await.map_err(|e| e.to_string()),
+                                Err(e) => Err(e.to_string()),
+                            }
+                        };
+                        (ch.id, result)
                     },
-                    Msg::Sent,
+                    move |(id, result)| Msg::SendFinished(id, attempt, result),
                 );
-            }
-            Msg::UploadRead(res) => {
-                let pending = self.pending_upload.take();
-                let (Some(upload), Some(api)) = (pending, self.api.clone())
-                else {
-                    self.uploading = false;
-                    return Task::none();
-                };
-                match res {
-                    Ok(files) => {
-                        return Task::perform(
-                            async move {
-                                api.send_files(
-                                    &upload.channel_id,
-                                    &upload.content,
-                                    upload.reply_to.as_deref().map(|id| (id, upload.guild_id.as_deref())),
-                                    files,
-                                )
-                                .await
-                                .map_err(|e| e.to_string())
-                            },
-                            Msg::Sent,
-                        );
-                    }
-                    Err(e) => {
-                        self.uploading = false;
-                        self.chat_error = Some(format!("Upload failed: {e}"));
-                    }
-                }
             }
             Msg::PickFiles => {
                 #[cfg(windows)]
@@ -2157,9 +2148,16 @@ impl App {
                     Self::stage_in(files, path);
                 }
             }
-            Msg::FileDropped(p) => {
-                if self.phase == Phase::Ready && self.current.is_some() {
-                    self.stage(p);
+            Msg::FileDropped(path) => {
+                if self.phase == Phase::Ready {
+                    if let Some(channel) = &self.current {
+                        if self.editing.is_some() {
+                            let draft = self.drafts.entry(channel.id.clone()).or_default();
+                            Self::stage_in(&mut draft.staged, path);
+                        } else {
+                            self.stage(path);
+                        }
+                    }
                 }
             }
             Msg::RemoveStaged(i) => {
@@ -2262,14 +2260,32 @@ impl App {
                 self.sync_voice_flags();
                 self.send_voice_state();
             }
-            Msg::Sent(Ok(m)) => {
-                self.uploading = false;
-                self.chat_error = None;
-                return self.push_message(m);
+            Msg::SendFinished(channel_id, attempt, result) => {
+                if self.pending_sends.get(&channel_id).is_none_or(|send| send.id != attempt) {
+                    return Task::none();
+                }
+                let pending = self.pending_sends.remove(&channel_id).unwrap();
+                match result {
+                    Ok(message) => return self.push_message(message),
+                    Err(error) => {
+                        self.failed_sends.insert(channel_id, FailedSend { draft: pending.draft, error });
+                    }
+                }
             }
-            Msg::Sent(Err(e)) => {
-                self.uploading = false;
-                self.chat_error = Some(format!("Message not sent: {e}"));
+            Msg::RestoreFailedSend => {
+                if self.composer_is_empty() && self.editing.is_none() {
+                    if let Some(id) = self.current.as_ref().map(|channel| channel.id.as_str()) {
+                        if let Some(failed) = self.failed_sends.remove(id) {
+                            self.apply_draft(failed.draft);
+                            return iced::widget::operation::focus(iced::widget::Id::new("chat-composer"));
+                        }
+                    }
+                }
+            }
+            Msg::DismissFailedSend => {
+                if let Some(channel) = &self.current {
+                    self.failed_sends.remove(&channel.id);
+                }
             }
 
             Msg::Gateway(event) => match event {
@@ -2847,6 +2863,8 @@ impl App {
                     self.dms.retain(|c| c.id != id);
                     self.mark_read(&id);
                     self.drafts.remove(&id);
+                    self.pending_sends.remove(&id);
+                    self.failed_sends.remove(&id);
                     if self.current.as_ref().is_some_and(|c| c.id == id) {
                         self.current = None;
                         self.editing = None;
@@ -4498,7 +4516,7 @@ impl App {
         let placeholder = format!("Message {title}");
         let plus = button(icons::icon(icons::Icon::Plus, 20.0, p.muted))
             .padding([0, 10])
-            .on_press(Msg::PickFiles)
+            .on_press_maybe(self.editing.is_none().then_some(Msg::PickFiles))
             .style(|_, _| button::Style::default());
         let draft_text = self.input.text();
         let candidates = composer_mention(&self.input)
@@ -4540,8 +4558,10 @@ impl App {
                 value: p.text,
                 selection: Color { a: 0.4, ..p.accent },
             });
+        let pending = self.pending_sends.get(&ch.id);
+        let failed = self.failed_sends.get(&ch.id);
         let can_send = self.api.is_some()
-            && !self.uploading
+            && (self.editing.is_some() || (pending.is_none() && failed.is_none()))
             && (!draft_text.trim().is_empty()
                 || (!self.staged.is_empty() && self.editing.is_none()));
         let send = button(
@@ -4595,13 +4615,8 @@ impl App {
                     }),
                 );
             }
-            let label = if self.uploading { "Uploading..." } else { "" };
             composer = composer.push(
-                container(
-                    row![chips.wrap(), text(label).size(ts(12.0)).color(p.muted)]
-                        .spacing(10)
-                        .align_y(Alignment::Center),
-                )
+                container(chips.wrap())
                 .padding([8, 12])
                 .width(Length::Fill)
                 .style(move |_| container::Style {
@@ -4660,6 +4675,13 @@ impl App {
             col = col.push(self.pins_panel(ch, pins));
         }
         col = col.push(body);
+        if let Some(pending) = pending {
+            let label = if pending.draft.staged.is_empty() { "Sending…" } else { "Uploading…" };
+            col = col.push(container(text(label).size(ts(13.0)).color(p.muted)).padding([4, 16]));
+        }
+        if let Some(failed) = failed {
+            col = col.push(self.failed_send_panel(failed));
+        }
         if let Some(e) = &self.chat_error {
             col = col.push(container(text(e.clone()).size(ts(13.0)).color(p.red)).padding([4, 16]));
         }
@@ -6643,6 +6665,41 @@ impl App {
     }
 
     /// "Replying to X" / "Editing message" strip above the input box.
+    fn failed_send_panel<'a>(&'a self, failed: &'a FailedSend) -> Element<'a, Msg> {
+        let p = self.palette;
+        let restore = self.composer_is_empty() && self.editing.is_none();
+        let saved = failed.draft.content.text();
+        let mut controls = row![
+            button(text("Restore draft").size(ts(13.0)))
+                .padding([4, 8])
+                .on_press_maybe(restore.then_some(Msg::RestoreFailedSend))
+                .style(self.sidebar_button_style(false, p.text)),
+        ].spacing(5);
+        if !saved.is_empty() {
+            controls = controls.push(
+                button(text("Copy text").size(ts(13.0)))
+                    .padding([4, 8])
+                    .on_press(Msg::CopyText(saved))
+                    .style(self.sidebar_button_style(false, p.text)),
+            );
+        }
+        controls = controls.push(
+            button(text("Discard failed draft").size(ts(13.0)))
+                .padding([4, 8])
+                .on_press(Msg::DismissFailedSend)
+                .style(self.sidebar_button_style(false, p.text)),
+        );
+        let mut panel = column![
+            text(format!("Send couldn’t be confirmed. {}", failed.error)).size(ts(13.0)).color(p.red),
+            controls,
+        ].spacing(5);
+        if !restore {
+            panel = panel.push(text("Clear the composer to restore the failed draft.")
+                .size(ts(12.0)).color(p.muted));
+        }
+        container(panel).padding([6, 16]).width(Length::Fill).style(bg(p.panel)).into()
+    }
+
     fn pins_panel<'a>(&'a self, channel: &Channel, pins: &'a PinsView) -> Element<'a, Msg> {
         let p = self.palette;
         let loading = pins.request.is_some();
@@ -7445,6 +7502,38 @@ mod tests {
         assert_eq!(app.input.text(), "Hello @EXA");
         let _ = app.update(Msg::InsertUserMention("42".into()));
         assert_eq!(app.input.text(), "Hello <@42> ");
+    }
+
+    #[test]
+    fn a_failed_background_send_can_be_restored_without_overwriting_a_new_draft() {
+        let mut app = app_with_messages(1..=1);
+        app.set_composer_text("Original message\nSecond line");
+        app.reply_to = Some(("1".into(), "Test".into()));
+        let path = std::path::PathBuf::from("attachment.txt");
+        app.staged.push(path.clone());
+        let draft = app.take_draft();
+        app.pending_sends.insert("c1".into(), PendingSend { id: 7, draft });
+        app.set_composer_text("New draft");
+
+        let _ = app.update(Msg::SelectChannel(ch("c2", 0, "other", None, 0)));
+        app.set_composer_text("Other channel");
+        let _ = app.update(Msg::SendFinished("c1".into(), 6, Err("Old request".into())));
+        assert!(!app.failed_sends.contains_key("c1"));
+        let _ = app.update(Msg::SendFinished("c1".into(), 7, Err("Network error".into())));
+        let _ = app.update(Msg::RestoreFailedSend);
+        assert_eq!(app.input.text(), "Other channel");
+
+        let _ = app.update(Msg::SelectChannel(ch("c1", 0, "general", None, 0)));
+        let _ = app.update(Msg::RestoreFailedSend);
+        assert_eq!(app.input.text(), "New draft");
+        assert!(app.failed_sends.contains_key("c1"));
+
+        app.set_composer_text("");
+        let _ = app.update(Msg::RestoreFailedSend);
+        assert_eq!(app.input.text(), "Original message\nSecond line");
+        assert_eq!(app.reply_to.as_ref().map(|reply| reply.0.as_str()), Some("1"));
+        assert_eq!(app.staged, vec![path]);
+        assert!(!app.failed_sends.contains_key("c1"));
     }
 
     #[test]
