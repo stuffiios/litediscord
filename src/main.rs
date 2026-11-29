@@ -646,7 +646,7 @@ impl App {
             (cfg, saved, all_themes())
         };
         #[cfg(test)]
-        let (cfg, saved, themes) = (config::Config::default(), None, theme::presets());
+        let (cfg, saved, themes) = (config::Config::default(), None::<String>, theme::presets());
         let palette = themes
             .iter()
             .find(|t| t.name == cfg.theme)
