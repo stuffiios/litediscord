@@ -32,6 +32,8 @@ pub enum Icon {
     Hangup,
     Gear,
     Discord,
+    Search,
+    Phone,
 }
 
 const DESKTOP: &str = r##"<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 24 24"><path fill="#fff" fill-rule="evenodd" d="M3 4h18a1 1 0 0 1 1 1v11a1 1 0 0 1-1 1h-7v2h3v2H7v-2h3v-2H3a1 1 0 0 1-1-1V5a1 1 0 0 1 1-1zM4 6v9h16V6z"/></svg>"##;
@@ -81,6 +83,10 @@ fn handles() -> &'static Vec<Handle> {
             .collect();
         v.extend(shapes().into_iter().map(|s| Handle::from_memory(s.into_bytes())));
         v.push(Handle::from_memory(DISCORD.as_bytes().to_vec()));
+        v.push(Handle::from_memory(br#"<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 24 24"><g fill="none" stroke="white" stroke-width="2" stroke-linecap="round"><circle cx="10.5" cy="10.5" r="6"/><path d="m15 15 5 5"/></g></svg>"#.to_vec()));
+        v.push(Handle::from_memory(
+            path("M5 3h4l2 5-2.6 2a14.3 14.3 0 0 0 5.7 5.7l2-2.6 5 2v4c0 1.1-.9 2-2 2C10.2 20.5 3.5 13.8 3 5c0-1.1.9-2 2-2z").into_bytes()
+        ));
         v
     })
 }

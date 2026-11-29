@@ -21,6 +21,13 @@ pub struct Span {
     /// Where a masked link points (`[text](url)`); plain links use their own text.
     pub url: Option<String>,
     pub mention: bool,
+    pub custom_emoji: Option<CustomEmoji>,
+}
+
+#[derive(Debug, Clone, PartialEq)]
+pub struct CustomEmoji {
+    pub name: String,
+    pub id: String,
 }
 
 #[derive(Debug, Clone, PartialEq)]
@@ -36,6 +43,8 @@ pub enum Block {
     Bullet(usize, Vec<Span>),
     /// An empty line: Discord keeps the gap.
     Blank,
+    /// An underscore-only spacer intentionally occupies a blank line.
+    Spacer,
 }
 
 pub fn parse(src: &str) -> Vec<Block> {
@@ -94,6 +103,10 @@ pub fn parse(src: &str) -> Vec<Block> {
             blocks.push(Block::Quote(spans_of(q)));
             continue;
         }
+        if is_underscore_spacer(line) {
+            blocks.push(Block::Spacer);
+            continue;
+        }
         if line.trim().is_empty() {
             blocks.push(Block::Blank);
             continue;
@@ -124,6 +137,34 @@ pub fn parse(src: &str) -> Vec<Block> {
     blocks
 }
 
+fn is_underscore_spacer(line: &str) -> bool {
+    let mut parts = line.split_whitespace();
+    let is_marker = |part: &str| matches!(part, "_" | r"\_");
+    parts.next().is_some_and(is_marker)
+        && parts.next().is_some_and(is_marker)
+        && parts.all(is_marker)
+}
+
+fn custom_emoji_at(text: &str) -> Option<(usize, CustomEmoji)> {
+    let body = text.strip_prefix("<:").or_else(|| text.strip_prefix("<a:"))?;
+    let (token, _) = body.split_once('>')?;
+    let (name, id) = token.split_once(':')?;
+    if name.is_empty() || name.len() > 32 || id.is_empty() || id.len() > 20
+        || !name.bytes().all(|byte| byte.is_ascii_alphanumeric() || byte == b'_')
+        || !id.bytes().all(|byte| byte.is_ascii_digit())
+    {
+        return None;
+    }
+    Some((text.len() - body.len() + token.len() + 1, CustomEmoji {
+        name: name.to_owned(),
+        id: id.to_owned(),
+    }))
+}
+
+pub fn custom_emojis(text: &str) -> impl Iterator<Item = CustomEmoji> + '_ {
+    text.match_indices('<').filter_map(|(index, _)| custom_emoji_at(&text[index..]).map(|(_, token)| token))
+}
+
 /// `- item` / `* item` with optional leading spaces; returns (level, item text).
 fn bullet(line: &str) -> Option<(usize, &str)> {
     let t = line.trim_start_matches(' ');
@@ -141,6 +182,7 @@ fn push(buf: &mut String, st: Style, out: &mut Vec<Span>) {
             link: false,
             url: None,
             mention: false,
+            custom_emoji: None,
         });
     }
 }
@@ -163,6 +205,22 @@ fn inline(s: &str, st: Style, out: &mut Vec<Span>) {
             }
         }
 
+        if let Some((length, emoji)) = custom_emoji_at(rest) {
+            push(&mut buf, st, out);
+            out.push(Span {
+                text: format!(":{}:", emoji.name),
+                style: st,
+                code: false,
+                link: false,
+                url: None,
+                mention: false,
+                custom_emoji: Some(emoji),
+            });
+            i += length;
+            prev = Some('>');
+            continue;
+        }
+
         // Masked link: [text](https://...)
         if rest.starts_with('[') {
             if let Some(mid) = rest.find("](") {
@@ -177,6 +235,7 @@ fn inline(s: &str, st: Style, out: &mut Vec<Span>) {
                             link: true,
                             url: Some(url.to_string()),
                             mention: false,
+                            custom_emoji: None,
                         });
                         i += mid + 2 + close + 1;
                         prev = Some(')');
@@ -199,6 +258,7 @@ fn inline(s: &str, st: Style, out: &mut Vec<Span>) {
                         link: true,
                         url: None,
                         mention: false,
+                        custom_emoji: None,
                     });
                     i += end + 1;
                     prev = Some('>');
@@ -217,6 +277,7 @@ fn inline(s: &str, st: Style, out: &mut Vec<Span>) {
                     link: false,
                     url: None,
                     mention: true,
+                    custom_emoji: None,
                 });
                 i += end + MENTION_END.len_utf8();
                 prev = Some(MENTION_END);
@@ -235,6 +296,7 @@ fn inline(s: &str, st: Style, out: &mut Vec<Span>) {
                         link: false,
                         url: None,
                         mention: false,
+                        custom_emoji: None,
                     });
                     i += end + 2;
                     prev = Some('`');
@@ -297,6 +359,7 @@ fn inline(s: &str, st: Style, out: &mut Vec<Span>) {
                 link: true,
                 url: None,
                 mention: false,
+                custom_emoji: None,
             });
             i += end;
             prev = Some('/');
@@ -342,11 +405,6 @@ pub fn resolve_tokens(
                 "{MENTION_START}#{}{MENTION_END}",
                 channel_name(id).unwrap_or_else(|| "unknown-channel".into())
             ))
-        } else if let Some(emoji) = token
-            .strip_prefix("a:")
-            .or_else(|| token.strip_prefix(':'))
-        {
-            emoji.split(':').next().map(|n| format!(":{n}:"))
         } else {
             None
         };
@@ -424,7 +482,7 @@ mod tests {
         assert_eq!(
             out,
             format!(
-                "hey {MENTION_START}@Alice{MENTION_END} in {MENTION_START}#general{MENTION_END} :pepe: :wave:"
+                "hey {MENTION_START}@Alice{MENTION_END} in {MENTION_START}#general{MENTION_END} <:pepe:555> <a:wave:1>"
             )
         );
         let blocks = parse(&out);
@@ -468,6 +526,20 @@ mod tests {
         let b = parse("[x](nothing)");
         let Block::Text(spans) = &b[0] else { panic!() };
         assert!(!spans.iter().any(|s| s.link));
+    }
+
+    #[test]
+    fn custom_emoji_stays_structured_and_spacers_are_invisible() {
+        let parsed = parse("**<:hello:123>**\n_ _\n\\_ \\_\n`<a:test:9>`\n_an actual italic line_");
+        let Block::Text(emoji) = &parsed[0] else { panic!() };
+        assert_eq!(emoji[0].custom_emoji.as_ref().unwrap().id, "123");
+        assert!(emoji[0].style.bold);
+        assert_eq!(parsed[1], Block::Spacer);
+        assert_eq!(parsed[2], Block::Spacer);
+        let Block::Text(code) = &parsed[3] else { panic!() };
+        assert!(code[0].custom_emoji.is_none());
+        assert!(code[0].code);
+        assert_eq!(custom_emojis("<:broken:x> <a:valid:456>").count(), 1);
     }
 
     #[test]

@@ -21,9 +21,9 @@ Status key: **Done** = built and checked in screenshots/tests here. **Untested l
 | Reactions: add/remove, live counts, picker | Untested live |
 | Mentions, channel links, markdown, code blocks, quotes | Done |
 | Inline images, file buttons | Done |
-| Upload attachments, paste images | Todo |
-| Embeds (link previews, rich embeds) | Todo |
-| Custom server emoji images | Todo |
+| Upload attachments and paste Windows clipboard images or files | Implemented. Windows clipboard smoke test pending. |
+| Embeds (link previews, rich embeds) | Text, fields, images, and themed cards implemented. |
+| Custom server emoji images | Static artwork in chat, embeds, and the server composer picker. |
 | Threads and forums | Todo |
 | Search loaded channel and DM history by message text or author | Implemented in the draft PR. Windows build and live checks pending. |
 | Full-history server search and advanced filters | Todo |

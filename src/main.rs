@@ -2,6 +2,8 @@
 
 mod api;
 mod appicon;
+#[cfg(windows)]
+mod clipboard_media;
 mod config;
 mod emoji;
 mod games;
@@ -18,7 +20,7 @@ mod toast;
 #[cfg(windows)]
 mod window_icon;
 
-use api::{Api, PAGE_SIZE};
+use api::{Api, PAGE_SIZE, StagedAttachment};
 use chrono::Local;
 use gateway::{GatewayCommand, GatewayEvent};
 use iced::widget::image::Handle;
@@ -380,6 +382,10 @@ enum Msg {
     ToggleMute,
     ToggleDeafen,
     PickFiles,
+    #[cfg(windows)]
+    PasteMedia,
+    #[cfg(windows)]
+    ClipboardMediaLoaded(String, Result<Vec<StagedAttachment>, String>),
     #[cfg_attr(not(windows), allow(dead_code))]
     FilesPicked(String, Vec<std::path::PathBuf>),
     FileDropped(std::path::PathBuf),
@@ -449,7 +455,7 @@ impl ComposerMentions {
 struct Draft {
     content: text_editor::Content,
     reply_to: Option<(String, String)>,
-    staged: Vec<PathBuf>,
+    staged: Vec<StagedAttachment>,
 }
 
 struct PendingSend {
@@ -523,7 +529,7 @@ struct App {
     member_lists: HashMap<String, Vec<Option<ListItem>>>,
     show_members: bool,
     switcher: Option<String>,
-    staged: Vec<std::path::PathBuf>,
+    staged: Vec<StagedAttachment>,
     voice_users: HashMap<String, gateway::VoiceUserState>,
     voice: Option<VoiceSession>,
     voice_conn: Option<voice::VoiceHandle>,
@@ -566,6 +572,7 @@ struct App {
     collapsed: HashSet<String>,
     emojis: HashMap<String, GuildEmoji>,
     emoji_guilds: HashSet<String>,
+    guild_emojis: HashMap<String, Vec<GuildEmoji>>,
     emoji_font: Option<Font>,
     emoji_font_busy: bool,
     emoji_font_status: String,
@@ -756,6 +763,7 @@ impl App {
             collapsed: HashSet::new(),
             emojis: HashMap::new(),
             emoji_guilds: HashSet::new(),
+            guild_emojis: HashMap::new(),
             emoji_font: None,
             emoji_font_busy: false,
             emoji_font_status: String::new(),
@@ -1009,7 +1017,10 @@ impl App {
                 self.speaking.insert("u0".into());
             }
             "upload" => {
-                self.staged = vec!["C:/pics/cat.png".into(), "C:/docs/report-final.pdf".into()];
+                self.staged = vec![
+                    StagedAttachment::File("C:/pics/cat.png".into()),
+                    StagedAttachment::File("C:/docs/report-final.pdf".into()),
+                ];
                 self.set_composer_text("check these out");
             }
             "viewer" => {
@@ -1291,12 +1302,23 @@ impl App {
     }
 
     fn stage(&mut self, path: std::path::PathBuf) {
-        Self::stage_in(&mut self.staged, path);
+        Self::stage_in(&mut self.staged, StagedAttachment::File(path));
     }
 
-    fn stage_in(files: &mut Vec<std::path::PathBuf>, path: std::path::PathBuf) {
-        if path.is_file() && files.len() < 10 && !files.contains(&path) {
-            files.push(path);
+    fn stage_in(files: &mut Vec<StagedAttachment>, file: StagedAttachment) {
+        if files.len() < 10 && file.can_stage() && !files.contains(&file) {
+            files.push(file);
+        }
+    }
+
+    fn stage_in_channel(&mut self, id: String, files: impl IntoIterator<Item = StagedAttachment>) {
+        let target = if self.editing.is_none() && self.current.as_ref().is_some_and(|channel| channel.id == id) {
+            &mut self.staged
+        } else {
+            &mut self.drafts.entry(id).or_default().staged
+        };
+        for file in files {
+            Self::stage_in(target, file);
         }
     }
 
@@ -1324,6 +1346,7 @@ impl App {
         for m in list {
             avatars.push(m.author.avatar_url());
             avatars.extend(m.reactions.iter().filter_map(|reaction| reaction_image_url(&reaction.emoji)));
+            avatars.extend(message_emoji_urls(m));
             if let Some(r) = m.referenced_message.as_ref().and_then(|r| r.author.as_ref()) {
                 avatars.push(r.avatar_url());
             }
@@ -1822,6 +1845,9 @@ impl App {
                 self.guilds.clear();
                 self.channels.clear();
                 self.dms.clear();
+                self.emoji_guilds.clear();
+                self.guild_emojis.clear();
+                self.emojis.clear();
                 self.input = text_editor::Content::new();
                 self.drafts.clear();
                 self.pending_sends.clear();
@@ -2137,23 +2163,41 @@ impl App {
                 if self.phase != Phase::Ready || paths.is_empty() {
                     return Task::none();
                 }
-                let files = if self.editing.is_none()
-                    && self.current.as_ref().is_some_and(|channel| channel.id == id)
-                {
-                    &mut self.staged
-                } else {
-                    &mut self.drafts.entry(id).or_default().staged
-                };
-                for path in paths {
-                    Self::stage_in(files, path);
-                }
+                self.stage_in_channel(id, paths.into_iter().map(StagedAttachment::File));
             }
+            #[cfg(windows)]
+            Msg::PasteMedia => {
+                let Some(channel) = self.current.as_ref() else { return Task::none() };
+                if self.phase != Phase::Ready || self.editing.is_some() {
+                    return Task::none();
+                }
+                let id = channel.id.clone();
+                return Task::perform(
+                    async move {
+                        let result = tokio::task::spawn_blocking(clipboard_media::read).await
+                            .map_err(|error| error.to_string())
+                            .and_then(|result| result.map_err(|error| error.to_string()));
+                        (id, result)
+                    },
+                    |(id, result)| Msg::ClipboardMediaLoaded(id, result),
+                );
+            }
+            #[cfg(windows)]
+            Msg::ClipboardMediaLoaded(id, result) if self.phase == Phase::Ready => match result {
+                Ok(files) if !files.is_empty() => self.stage_in_channel(id, files),
+                Err(error) if self.current.as_ref().is_some_and(|channel| channel.id == id) => {
+                    self.chat_error = Some(error);
+                }
+                _ => {}
+            },
+            #[cfg(windows)]
+            Msg::ClipboardMediaLoaded(..) => {}
             Msg::FileDropped(path) => {
                 if self.phase == Phase::Ready {
                     if let Some(channel) = &self.current {
                         if self.editing.is_some() {
                             let draft = self.drafts.entry(channel.id.clone()).or_default();
-                            Self::stage_in(&mut draft.staged, path);
+                            Self::stage_in(&mut draft.staged, StagedAttachment::File(path));
                         } else {
                             self.stage(path);
                         }
@@ -3205,11 +3249,16 @@ impl App {
                 self.guild_mentions.remove(&g);
             }
             Msg::EmojisLoaded(gid, result) => match result {
-                Ok(list) => {
-                    for e in list {
-                        self.emojis.entry(e.name.clone()).or_insert(e);
+                Ok(mut list) if self.phase == Phase::Ready => {
+                    list.sort_by(|a, b| a.name.cmp(&b.name).then_with(|| a.id.cmp(&b.id)));
+                    for emoji in &list {
+                        self.emojis.entry(emoji.name.clone()).or_insert_with(|| emoji.clone());
                     }
+                    let urls = list.iter().take(64).filter_map(|emoji| custom_emoji_url(&emoji.id)).collect();
+                    self.guild_emojis.insert(gid, list);
+                    return self.want_images(urls);
                 }
+                Ok(_) => {}
                 Err(_) => {
                     // allow a retry the next time this server is opened
                     self.emoji_guilds.remove(&gid);
@@ -4327,6 +4376,22 @@ impl App {
         }
     }
 
+    fn chat_header_action(
+        &self, icon: icons::Icon, label: &'static str, active: bool, message: Option<Msg>,
+    ) -> Element<'_, Msg> {
+        let p = self.palette;
+        let color = if active { p.header } else { p.muted };
+        let control = button(icons::icon(icon, 18.0, color))
+            .padding(6)
+            .on_press_maybe(message)
+            .style(self.sidebar_button_style(active, color));
+        iced::widget::tooltip(
+            control,
+            container(text(label).size(ts(12.0)).color(p.text)).padding(5).style(bg(p.panel)),
+            iced::widget::tooltip::Position::Bottom,
+        ).into()
+    }
+
     fn chat_column(&self) -> Element<'_, Msg> {
         let p = self.palette;
         let Some(ch) = &self.current else {
@@ -4395,34 +4460,36 @@ impl App {
                     }),
             );
         }
-        if ch.is_dm() && !self.voice.as_ref().is_some_and(|call| call.channel.id == ch.id) {
-            let join = button(text("Join voice").size(ts(13.0)))
-                .padding([5, 8])
-                .on_press_maybe(self.gw.is_some().then(|| Msg::JoinVoice(ch.clone())))
-                .style(self.sidebar_button_style(false, p.text));
-            head_row = head_row.push(join);
-            if !ch.id.is_empty() && ch.id.bytes().all(|byte| byte.is_ascii_digit()) {
-                let open = button(text("Open in Discord").size(ts(13.0)))
-                    .padding([5, 8])
-                    .on_press(Msg::OpenLink(format!("https://discord.com/channels/@me/{}", ch.id)))
-                    .style(self.sidebar_button_style(false, p.text));
-                head_row = head_row.push(open);
+        if ch.is_dm() {
+            if !self.voice.as_ref().is_some_and(|call| call.channel.id == ch.id) {
+                head_row = head_row.push(self.chat_header_action(
+                    icons::Icon::Phone, "Join voice", false,
+                    self.gw.is_some().then(|| Msg::JoinVoice(ch.clone())),
+                ));
+                if !ch.id.is_empty() && ch.id.bytes().all(|byte| byte.is_ascii_digit()) {
+                    head_row = head_row.push(self.chat_header_action(
+                        icons::Icon::Link, "Open in Discord", false,
+                        Some(Msg::OpenLink(format!("https://discord.com/channels/@me/{}", ch.id))),
+                    ));
+                }
+            }
+            if ch.recipients.len() == 1 {
+                head_row = head_row.push(self.chat_header_action(
+                    icons::Icon::Person, "View profile", false,
+                    Some(Msg::OpenProfile(ch.recipients[0].clone())),
+                ));
             }
         }
         let pins_open = self.pins.is_some();
-        head_row = head_row.push(
-            button(text(if pins_open { "Close pins" } else { "Pins" }).size(ts(13.0)))
-                .padding([5, 8])
-                .on_press_maybe(self.api.is_some().then_some(Msg::TogglePins))
-                .style(self.sidebar_button_style(pins_open, p.text)),
-        );
+        head_row = head_row.push(self.chat_header_action(
+            icons::Icon::Pin, if pins_open { "Close pins" } else { "Pinned messages" }, pins_open,
+            self.api.is_some().then_some(Msg::TogglePins),
+        ));
         let search_open = self.message_search.is_some();
-        head_row = head_row.push(
-            button(text(if search_open { "Close search" } else { "Search" }).size(ts(13.0)))
-                .padding([5, 8])
-                .on_press(Msg::ToggleMessageSearch)
-                .style(self.sidebar_button_style(search_open, p.text)),
-        );
+        head_row = head_row.push(self.chat_header_action(
+            icons::Icon::Search, if search_open { "Close search" } else { "Search messages" },
+            search_open, Some(Msg::ToggleMessageSearch),
+        ));
         let header = container(head_row)
             .padding([10, 14])
             .width(Length::Fill)
@@ -4524,12 +4591,22 @@ impl App {
             .unwrap_or_default();
         let selected_index = self.composer_mentions.selected(candidates.len());
         let selected_user = selected_index.map(|index| candidates[index].0.id.clone());
+        #[cfg(windows)]
+        let can_paste_media = self.editing.is_none();
         let field = text_editor(&self.input)
             .id(iced::widget::Id::new("chat-composer"))
             .placeholder(placeholder)
             .on_action(Msg::ComposerAction)
             .key_binding(move |press| {
                 use iced::keyboard::{Key, key::Named};
+                #[cfg(windows)]
+                if can_paste_media
+                    && ((press.modifiers.command() && matches!(&press.key, Key::Character(key) if key.eq_ignore_ascii_case("v")))
+                        || (press.modifiers.shift() && matches!(&press.key, Key::Named(Named::Insert))))
+                    && clipboard_media::has_media()
+                {
+                    return Some(text_editor::Binding::Custom(Msg::PasteMedia));
+                }
                 if press.modifiers.is_empty() {
                     let message = match (&press.key, &selected_user) {
                         (Key::Named(Named::ArrowUp), Some(_)) => Some(Msg::MoveComposerMention(-1)),
@@ -4588,11 +4665,8 @@ impl App {
         let mut composer = Column::new();
         if !self.staged.is_empty() {
             let mut chips = iced::widget::Row::new().spacing(8);
-            for (i, path) in self.staged.iter().enumerate() {
-                let name = path
-                    .file_name()
-                    .map(|n| n.to_string_lossy().to_string())
-                    .unwrap_or_default();
+            for (i, attachment) in self.staged.iter().enumerate() {
+                let name = attachment.name();
                 chips = chips.push(
                     container(
                         row![
@@ -4870,6 +4944,44 @@ impl App {
     }
 
     fn rich_colored(&self, spans: &[markdown::Span], size: f32, color: Option<Color>) -> Element<'static, Msg> {
+        if spans.iter().all(|span| span.custom_emoji.is_none()) {
+            return self.rich_run(spans, size, color);
+        }
+
+        let mut line = iced::widget::Row::new().align_y(Alignment::Center);
+        let mut start = 0;
+        for (index, span) in spans.iter().enumerate() {
+            if let Some(emoji) = &span.custom_emoji {
+                if start < index {
+                    line = line.push(self.rich_run(&spans[start..index], size, color));
+                }
+                line = line.push(self.custom_emoji(&emoji.id, &emoji.name, size * 1.42));
+                start = index + 1;
+            }
+        }
+        if start < spans.len() {
+            line = line.push(self.rich_run(&spans[start..], size, color));
+        }
+        line.wrap().into()
+    }
+
+    fn custom_emoji(&self, id: &str, name: &str, size: f32) -> Element<'static, Msg> {
+        let handle = custom_emoji_url(id).and_then(|url| self.images.get(&url)).cloned();
+        if let Some(handle) = handle {
+            iced::widget::tooltip(
+                image(handle)
+                    .width(Length::Fixed(size))
+                    .height(Length::Fixed(size))
+                    .content_fit(iced::ContentFit::Contain),
+                text(format!(":{name}:")).size(ts(12.0)),
+                iced::widget::tooltip::Position::Top,
+            ).into()
+        } else {
+            text(format!(":{name}:")).size(size / 1.42).color(self.palette.text).into()
+        }
+    }
+
+    fn rich_run(&self, spans: &[markdown::Span], size: f32, color: Option<Color>) -> Element<'static, Msg> {
         let p = self.palette;
         let emoji_font = self.emoji_font();
         let items: Vec<iced::widget::text::Span<'static, String, Font>> = spans
@@ -4966,16 +5078,32 @@ impl App {
             lines = lines.push(match block {
                 Block::Text(spans) => self.rich(&spans, size),
                 Block::Blank => Space::new().height(Length::Fixed(size * 0.65)).into(),
+                Block::Spacer => Space::new().height(Length::Fixed(size * CHAT_LINE_HEIGHT)).into(),
                 Block::Heading(_, spans) => self.rich_colored(&spans, ts(16.0), Some(p.header)),
                 Block::Subtext(spans) => self.rich_colored(&spans, ts(12.0), Some(p.muted)),
                 Block::Bullet(_, spans) => row![text("•").color(p.muted), self.rich(&spans, size)].spacing(7).into(),
-                Block::Quote(spans) => container(self.rich_colored(&spans, size, Some(p.muted)))
-                    .padding([5, 8]).style(bg(p.input)).into(),
+                Block::Quote(spans) => self.quote_block(&spans, size, p.muted),
                 Block::Code(code) => container(text(code).font(Font::MONOSPACE).size(ts(13.0)).color(p.text))
                     .padding(8).style(bg(p.input)).into(),
             });
         }
         lines.into()
+    }
+
+    fn quote_block(&self, spans: &[markdown::Span], size: f32, color: Color) -> Element<'static, Msg> {
+        let rule = Color { a: 0.55, ..self.palette.muted };
+        stack![
+            container(self.rich_colored(spans, size, Some(color)))
+                .padding(iced::Padding::ZERO.left(12.0)),
+            container(Space::new())
+                .width(Length::Fixed(3.0))
+                .height(Length::Fill)
+                .style(move |_| container::Style {
+                    background: Some(Background::Color(rule)),
+                    border: border::rounded(2),
+                    ..Default::default()
+                }),
+        ].into()
     }
 
     fn embed_card(&self, embed: &model::Embed, message: &Message) -> Option<Element<'_, Msg>> {
@@ -4997,7 +5125,7 @@ impl App {
                         .style(|_, _| button::Style::default()),
                 );
             } else {
-                content = content.push(text(title.clone()).size(ts(15.0)).font(bold()).color(p.header));
+                content = content.push(self.embed_markdown(&format!("**{title}**"), message));
             }
         }
         if let Some(description) = &embed.description {
@@ -5005,7 +5133,7 @@ impl App {
         }
         for field in &embed.fields {
             if !field.name.trim().is_empty() {
-                content = content.push(text(field.name.clone()).size(ts(13.0)).font(bold()).color(p.header));
+                content = content.push(self.embed_markdown(&format!("**{}**", field.name), message));
             }
             content = content.push(self.embed_markdown(&field.value, message));
         }
@@ -5033,14 +5161,16 @@ impl App {
         let accent = embed.color
             .map(|color| Color::from_rgb8((color >> 16) as u8, (color >> 8) as u8, color as u8))
             .unwrap_or(p.selected);
+        let surface = container(card).padding(12).width(Length::Fill);
+        let rule = container(Space::new()).width(Length::Fixed(3.0)).height(Length::Fill).style(bg(accent));
         Some(
-            container(card)
-                .padding(12)
+            container(stack![surface, rule])
                 .width(Length::Fill)
                 .max_width(460.0)
+                .clip(true)
                 .style(move |_| container::Style {
                     background: Some(Background::Color(p.panel)),
-                    border: Border { color: accent, width: 1.0, radius: 8.0.into() },
+                    border: Border { color: p.selected, width: 1.0, radius: 7.0.into() },
                     ..Default::default()
                 })
                 .into(),
@@ -5056,6 +5186,14 @@ impl App {
         let p = self.palette;
         if m.kind == 7 {
             return self.join_row(m, now);
+        }
+        if m.kind == 3 {
+            let time = m.local_time().map(|time| model::clock(&time, self.on("clock24"))).unwrap_or_default();
+            return row![
+                container(icons::icon(icons::Icon::Phone, 16.0, p.green)).width(32),
+                text(format!("{} started a call", m.author.display())).size(ts(CHAT_TEXT_SIZE)).color(p.muted),
+                text(time).size(ts(11.0)).color(p.muted),
+            ].spacing(7).align_y(Alignment::Center).padding([4, 0]).into();
         }
         let embedded_images: HashSet<_> = m.embeds.iter()
             .filter(|embed| embed.kind == "image")
@@ -5184,7 +5322,7 @@ impl App {
                             body = body.push(self.rich(&spans, ts(CHAT_TEXT_SIZE)));
                         }
                     }
-                    Block::Blank => {
+                    Block::Blank | Block::Spacer => {
                         body = body.push(Space::new().height(Length::Fixed(ts(CHAT_TEXT_SIZE) * CHAT_LINE_HEIGHT)));
                     }
                     Block::Heading(level, mut spans) => {
@@ -6418,7 +6556,7 @@ impl App {
             Menu::Emoji(ch, id) => self.emoji_picker(|emoji| {
                 Msg::React(ch.clone(), id.clone(), model::Emoji::unicode(emoji), true)
             }),
-            Menu::ComposerEmoji => self.emoji_picker(|emoji| Msg::InsertComposerEmoji(emoji.into())),
+            Menu::ComposerEmoji => self.composer_emoji_picker(),
             other => self.entries_menu(self.entries(other)),
         };
         let positioned = container(self.menu_box(content, w))
@@ -6586,6 +6724,37 @@ impl App {
             );
         }
         col.into()
+    }
+
+    fn composer_emoji_picker(&self) -> Element<'_, Msg> {
+        let standard = self.emoji_picker(|emoji| Msg::InsertComposerEmoji(emoji.into()));
+        let Section::Guild(guild) = &self.section else { return standard };
+        let Some(emojis) = self.guild_emojis.get(guild).filter(|emojis| !emojis.is_empty()) else {
+            return standard;
+        };
+        let p = self.palette;
+        let mut grid = iced::widget::Row::new().spacing(2);
+        for emoji in emojis.iter().take(64) {
+            if custom_emoji_url(&emoji.id).is_none() {
+                continue;
+            }
+            let prefix = if emoji.animated { "a:" } else { ":" };
+            let token = format!("<{prefix}{}:{}>", emoji.name, emoji.id);
+            grid = grid.push(
+                button(container(self.custom_emoji(&emoji.id, &emoji.name, 23.0)).center_x(Length::Fill))
+                    .width(34)
+                    .padding([5, 0])
+                    .on_press(Msg::InsertComposerEmoji(token))
+                    .style(self.sidebar_button_style(false, p.text)),
+            );
+        }
+        let body = column![
+            text("Server emoji").size(ts(12.0)).color(p.muted),
+            grid.wrap(),
+            text("Standard emoji").size(ts(12.0)).color(p.muted),
+            standard,
+        ].spacing(4);
+        container(scrollable(body).height(Length::Shrink)).max_height(214).into()
     }
 
     fn emoji_picker(&self, pick: impl Fn(&str) -> Msg) -> Element<'_, Msg> {
@@ -7123,8 +7292,22 @@ fn responsive_sidebar_width(preferred: f32, window: f32) -> f32 {
     preferred.min(chat_budget.min(sidebar_budget).max(180.0))
 }
 
+fn message_emoji_urls(message: &Message) -> impl Iterator<Item = String> + '_ {
+    let embed_text = message.embeds.iter().filter(|_| !message.previews_suppressed()).flat_map(|embed| {
+        embed.title.iter().chain(embed.description.iter())
+            .chain(embed.fields.iter().flat_map(|field| [&field.name, &field.value]))
+    });
+    std::iter::once(&message.content).chain(embed_text)
+        .flat_map(|text| markdown::custom_emojis(text))
+        .filter_map(|emoji| custom_emoji_url(&emoji.id))
+        .take(40)
+}
+
 fn reaction_image_url(emoji: &model::Emoji) -> Option<String> {
-    let id = emoji.id.as_deref()?;
+    custom_emoji_url(emoji.id.as_deref()?)
+}
+
+fn custom_emoji_url(id: &str) -> Option<String> {
     if id.is_empty() || !id.bytes().all(|byte| byte.is_ascii_digit()) {
         return None;
     }
@@ -7510,7 +7693,7 @@ mod tests {
         app.set_composer_text("Original message\nSecond line");
         app.reply_to = Some(("1".into(), "Test".into()));
         let path = std::path::PathBuf::from("attachment.txt");
-        app.staged.push(path.clone());
+        app.staged.push(StagedAttachment::File(path.clone()));
         let draft = app.take_draft();
         app.pending_sends.insert("c1".into(), PendingSend { id: 7, draft });
         app.set_composer_text("New draft");
@@ -7532,7 +7715,7 @@ mod tests {
         let _ = app.update(Msg::RestoreFailedSend);
         assert_eq!(app.input.text(), "Original message\nSecond line");
         assert_eq!(app.reply_to.as_ref().map(|reply| reply.0.as_str()), Some("1"));
-        assert_eq!(app.staged, vec![path]);
+        assert_eq!(app.staged, vec![StagedAttachment::File(path)]);
         assert!(!app.failed_sends.contains_key("c1"));
     }
 

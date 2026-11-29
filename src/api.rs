@@ -319,15 +319,43 @@ impl Api {
     }
 }
 
-/// Reads picked files off disk (done off the UI thread).
-pub async fn read_files(paths: Vec<std::path::PathBuf>) -> Result<Vec<(String, Vec<u8>)>> {
-    let mut out = Vec::new();
-    for p in paths {
-        let name = p
-            .file_name()
-            .map(|n| n.to_string_lossy().to_string())
-            .unwrap_or_else(|| "file".into());
-        let bytes = tokio::fs::read(&p).await.with_context(|| format!("can't read {name}"))?;
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum StagedAttachment {
+    File(std::path::PathBuf),
+    #[cfg(windows)]
+    ClipboardImage { name: &'static str, bytes: std::sync::Arc<[u8]> },
+}
+
+impl StagedAttachment {
+    pub fn name(&self) -> std::borrow::Cow<'_, str> {
+        match self {
+            Self::File(path) => path.file_name().map(|name| name.to_string_lossy())
+                .unwrap_or_else(|| "file".into()),
+            #[cfg(windows)]
+            Self::ClipboardImage { name, .. } => (*name).into(),
+        }
+    }
+
+    pub fn can_stage(&self) -> bool {
+        match self {
+            Self::File(path) => path.is_file(),
+            #[cfg(windows)]
+            Self::ClipboardImage { .. } => true,
+        }
+    }
+}
+
+/// Reads attached files off disk and takes a snapshot of clipboard image bytes.
+pub async fn read_files(files: Vec<StagedAttachment>) -> Result<Vec<(String, Vec<u8>)>> {
+    let mut out = Vec::with_capacity(files.len());
+    for file in files {
+        let name = file.name().into_owned();
+        let bytes = match file {
+            StagedAttachment::File(path) => tokio::fs::read(path).await
+                .with_context(|| format!("can't read {name}"))?,
+            #[cfg(windows)]
+            StagedAttachment::ClipboardImage { bytes, .. } => bytes.to_vec(),
+        };
         out.push((name, bytes));
     }
     Ok(out)
