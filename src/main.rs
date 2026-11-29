@@ -196,6 +196,7 @@ enum SettingsTab {
     Appearance,
     Plugins,
     Account,
+    Voice,
 }
 
 /// A floating menu opened by a click or right click.
@@ -304,6 +305,16 @@ enum Msg {
     OpenSettings,
     CloseSettings,
     SetTab(SettingsTab),
+    VoiceDevicesLoaded(audio::DeviceList),
+    RefreshVoiceDevices,
+    SelectVoiceInput(audio::Device),
+    SelectVoiceOutput(audio::Device),
+    VoiceInputVolume(u32),
+    VoiceOutputVolume(u32),
+    VoiceSensitivity(u32),
+    VoiceNoiseFilter(audio::NoiseFilter),
+    TestVoiceDevice(audio::Test),
+    VoiceTestFinished(Result<String, String>),
     SetTheme(String),
     ReloadThemes,
     OpenThemesFolder,
@@ -443,6 +454,11 @@ struct App {
     voice_session_id: Option<String>,
     voice_status: String,
     voice_ready: bool,
+    voice_settings: audio::Settings,
+    voice_devices: audio::DeviceList,
+    audio_issue: Option<String>,
+    voice_test: Option<String>,
+    voice_test_running: bool,
     voice_error: Option<String>,
     speaking: HashSet<String>,
     mic_muted: bool,
@@ -608,6 +624,18 @@ impl App {
             voice_session_id: None,
             voice_status: String::new(),
             voice_ready: false,
+            voice_settings: {
+                let mut settings = cfg.voice.clone();
+                settings.normalize();
+                settings
+            },
+            voice_devices: audio::DeviceList {
+                input: vec![audio::Device::System],
+                output: vec![audio::Device::System],
+            },
+            audio_issue: None,
+            voice_test: None,
+            voice_test_running: false,
             voice_error: None,
             speaking: HashSet::new(),
             mic_muted: false,
@@ -1005,6 +1033,7 @@ impl App {
             right_w: self.right_w,
             status: self.my_status.clone(),
             notifications: self.notifications,
+            voice: self.voice_settings.clone(),
         });
     }
 
@@ -1172,8 +1201,31 @@ impl App {
         self.voice_server = None;
         self.voice_session_id = None;
         self.voice_ready = false;
+        self.audio_issue = None;
         self.call_roster = None;
         self.speaking.clear();
+    }
+
+    fn load_voice_devices() -> Task<Msg> {
+        Task::perform(
+            async { tokio::task::spawn_blocking(audio::list_devices).await.ok() },
+            |devices| devices.map_or(Msg::Noop, Msg::VoiceDevicesLoaded),
+        )
+    }
+
+    fn apply_voice_devices(&mut self) {
+        self.voice_test = None;
+        if let Some(connection) = &self.voice_conn {
+            connection.change_devices(self.voice_settings.clone());
+        }
+        self.save_config();
+    }
+
+    fn apply_live_audio_settings(&mut self) {
+        self.voice_settings.normalize();
+        if let Some(connection) = &self.voice_conn {
+            connection.control.audio.apply(&self.voice_settings);
+        }
     }
 
     fn sync_voice_flags(&self) {
@@ -1201,7 +1253,7 @@ impl App {
             channel_id: target.channel.id.clone(),
             user_id: me.id,
             session_id: session,
-        });
+        }, self.voice_settings.clone());
         self.voice_conn = Some(handle);
         self.sync_voice_flags();
         self.voice_attempt = self.voice_attempt.wrapping_add(1);
@@ -1903,6 +1955,7 @@ impl App {
             Msg::VoiceEvent(attempt, _) if attempt != self.voice_attempt => {}
             Msg::VoiceEvent(_, e) => match e {
                 voice::VoiceEvent::Status(s) => self.voice_status = s,
+                voice::VoiceEvent::AudioIssue(issue) => self.audio_issue = issue,
                 voice::VoiceEvent::SettingUp(status) => {
                     self.voice_ready = false;
                     self.voice_status = status.into();
@@ -2557,7 +2610,63 @@ impl App {
 
             Msg::OpenSettings => self.settings_open = true,
             Msg::CloseSettings => self.settings_open = false,
-            Msg::SetTab(t) => self.settings_tab = t,
+            Msg::SetTab(tab) => {
+                self.settings_tab = tab;
+                if tab == SettingsTab::Voice {
+                    return Self::load_voice_devices();
+                }
+            }
+            Msg::RefreshVoiceDevices => return Self::load_voice_devices(),
+            Msg::VoiceDevicesLoaded(devices) => self.voice_devices = devices,
+            Msg::SelectVoiceInput(device) => {
+                self.voice_settings.input = device;
+                self.apply_voice_devices();
+            }
+            Msg::SelectVoiceOutput(device) => {
+                self.voice_settings.output = device;
+                self.apply_voice_devices();
+            }
+            Msg::VoiceInputVolume(volume) => {
+                self.voice_settings.input_volume = volume;
+                self.apply_live_audio_settings();
+            }
+            Msg::VoiceOutputVolume(volume) => {
+                self.voice_settings.output_volume = volume;
+                self.apply_live_audio_settings();
+            }
+            Msg::VoiceSensitivity(sensitivity) => {
+                self.voice_settings.sensitivity = sensitivity;
+                self.apply_live_audio_settings();
+            }
+            Msg::VoiceNoiseFilter(filter) => {
+                self.voice_settings.noise_filter = filter;
+                self.apply_live_audio_settings();
+                self.save_config();
+            }
+            Msg::TestVoiceDevice(test) => {
+                if !self.voice_test_running && self.voice_conn.is_none() {
+                    self.voice_test_running = true;
+                    self.voice_test = Some(match test {
+                        audio::Test::Microphone => "Speak normally for a second…",
+                        audio::Test::Speaker => "Playing a test tone…",
+                    }.into());
+                    let settings = self.voice_settings.clone();
+                    return Task::perform(
+                        async move {
+                            tokio::task::spawn_blocking(move || audio::test_device(settings, test))
+                                .await
+                                .map_err(|error| format!("Audio test failed: {error}"))?
+                        },
+                        Msg::VoiceTestFinished,
+                    );
+                }
+            }
+            Msg::VoiceTestFinished(result) => {
+                self.voice_test_running = false;
+                self.voice_test = Some(match result {
+                    Ok(message) | Err(message) => message,
+                });
+            }
             Msg::SetTheme(name) => {
                 if let Some(t) = self.themes.iter().find(|t| t.name == name) {
                     self.palette = t.palette;
@@ -2695,6 +2804,9 @@ impl App {
                         .map(Msg::Gateway),
                 );
             }
+        }
+        if self.settings_open && self.settings_tab == SettingsTab::Voice && self.voice_conn.is_some() {
+            subs.push(iced::time::every(Duration::from_millis(150)).map(|_| Msg::Noop));
         }
         if self.unread_dm_pops.values().any(|(_, started)| started.elapsed() < DM_POP_DURATION) {
             subs.push(iced::time::every(Duration::from_millis(16)).map(|_| Msg::Noop));
@@ -3303,13 +3415,15 @@ impl App {
                 .size(ts(13.0))
                 .font(bold())
                 .color(if self.voice_ready { p.green } else { p.muted }),
-            text(if self.voice_ready || self.voice_status.is_empty() {
-                format!("{} / {}", v.channel.label(), guild)
-            } else {
-                self.voice_status.clone()
-            })
+            text(self.audio_issue.clone().unwrap_or_else(|| {
+                if self.voice_ready || self.voice_status.is_empty() {
+                    format!("{} / {}", v.channel.label(), guild)
+                } else {
+                    self.voice_status.clone()
+                }
+            }))
             .size(ts(12.0))
-            .color(p.muted),
+            .color(if self.audio_issue.is_some() { p.red } else { p.muted }),
         ]
         .spacing(2)
         .width(Length::Fill);
@@ -4906,6 +5020,7 @@ impl App {
             tab_btn("Appearance", SettingsTab::Appearance),
             tab_btn("Plugins", SettingsTab::Plugins),
             tab_btn("Account", SettingsTab::Account),
+            tab_btn("Voice", SettingsTab::Voice),
         ]
         .spacing(6)
         .padding([10, 16]);
@@ -4914,6 +5029,7 @@ impl App {
             SettingsTab::Appearance => self.appearance_tab(),
             SettingsTab::Plugins => self.plugins_tab(),
             SettingsTab::Account => self.account_tab(),
+            SettingsTab::Voice => self.voice_tab(),
         };
 
         container(column![
@@ -4925,6 +5041,92 @@ impl App {
         .height(Length::Fill)
         .style(bg(p.chat))
         .into()
+    }
+
+    fn voice_tab(&self) -> Element<'_, Msg> {
+        use iced::widget::{pick_list, progress_bar};
+
+        let p = self.palette;
+        let heading = |label: &'static str| text(label).size(ts(15.0)).font(bold()).color(p.header);
+        let detail = |label: &'static str| text(label).size(ts(12.0)).color(p.muted);
+        let button_style = |label: &'static str, message| {
+            button(text(label).size(ts(13.0)))
+                .padding([7, 12])
+                .on_press_maybe(message)
+                .style(self.sidebar_button_style(false, p.text))
+        };
+        let choices = |available: &[audio::Device], selected: &audio::Device| {
+            let mut options = available.to_vec();
+            if !options.contains(selected) {
+                options.push(selected.clone());
+            }
+            options
+        };
+        let settings = &self.voice_settings;
+        let input = pick_list(
+            choices(&self.voice_devices.input, &settings.input),
+            Some(settings.input.clone()),
+            Msg::SelectVoiceInput,
+        )
+        .width(Length::Fill);
+        let output = pick_list(
+            choices(&self.voice_devices.output, &settings.output),
+            Some(settings.output.clone()),
+            Msg::SelectVoiceOutput,
+        )
+        .width(Length::Fill);
+        let volumes = |label, current, update: fn(u32) -> Msg| {
+            column![
+                text(format!("{label} · {current}%")).size(ts(13.0)).color(p.text),
+                slider(0..=200, current, update).on_release(Msg::SaveLayout),
+            ]
+            .spacing(5)
+        };
+        let can_test = cfg!(windows) && !self.voice_test_running && self.voice_conn.is_none();
+        let mut controls = column![
+            heading("Microphone"),
+            input,
+            volumes("Input volume", settings.input_volume, Msg::VoiceInputVolume),
+            heading("Speaker"),
+            output,
+            volumes("Output volume", settings.output_volume, Msg::VoiceOutputVolume),
+            row![
+                button_style("Refresh devices", cfg!(windows).then_some(Msg::RefreshVoiceDevices)),
+                button_style("Test microphone", can_test.then_some(Msg::TestVoiceDevice(audio::Test::Microphone))),
+                button_style("Play test tone", can_test.then_some(Msg::TestVoiceDevice(audio::Test::Speaker))),
+            ]
+            .spacing(8)
+            .wrap(),
+        ]
+        .spacing(10);
+        if let Some(result) = &self.voice_test {
+            controls = controls.push(text(result.clone()).size(ts(13.0)).color(p.text));
+        }
+        if let Some(issue) = &self.audio_issue {
+            controls = controls.push(text(issue.clone()).size(ts(13.0)).color(p.red));
+        }
+        if let Some(connection) = &self.voice_conn {
+            controls = controls.push(detail("Device tests are available outside calls."));
+            let audio = &connection.control.audio;
+            controls = controls.push(detail("Live microphone level"))
+                .push(progress_bar(0.0..=100.0, audio.mic_level.load(Ordering::Relaxed) as f32).height(6));
+            controls = controls.push(detail("Live speaker level"))
+                .push(progress_bar(0.0..=100.0, audio.speaker_level.load(Ordering::Relaxed) as f32).height(6));
+        }
+        controls = controls
+            .push(heading("Background noise"))
+            .push(pick_list(
+                [audio::NoiseFilter::None, audio::NoiseFilter::NoiseGate],
+                Some(settings.noise_filter),
+                Msg::VoiceNoiseFilter,
+            ))
+            .push(detail("The noise gate turns down quiet input between words."));
+        if settings.noise_filter == audio::NoiseFilter::NoiseGate {
+            controls = controls
+                .push(text(format!("Gate threshold · {}%", settings.sensitivity)).size(ts(13.0)).color(p.text))
+                .push(slider(1..=25, settings.sensitivity, Msg::VoiceSensitivity).on_release(Msg::SaveLayout));
+        }
+        container(controls).width(Length::Fill).max_width(590).padding(16).into()
     }
 
     fn appearance_tab(&self) -> Element<'_, Msg> {

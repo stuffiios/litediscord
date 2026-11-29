@@ -170,3 +170,11 @@ Voice needs Discord's voice gateway, UDP audio, Opus, and Discord's end-to-end e
 - Display standalone messages of up to three Unicode emoji at a larger size. Keep emoji inside regular messages at the text size.
 - Reduce vertical space between short messages and retain visible hover toolbar controls.
 - Added Rust coverage for standalone emoji detection. Windows visual verification is pending.
+
+
+## Voice audio and settings
+
+- Keep CPAL devices alive on a dedicated thread, independent of the network call. Start the mic and speakers independently and report audio device errors in the UI.
+- Settings → Voice lets you choose and refresh Windows devices, adjust live volume, test either device, and select a noise gate or no processing. Live calls expose input and output meters.
+- Krisp requires a commercial SDK license. Echo cancellation, push-to-talk, and video settings are still pending.
+- Windows compilation and two-way call testing pending.

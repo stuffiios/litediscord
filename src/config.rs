@@ -26,6 +26,8 @@ pub struct Config {
     pub status: String,
     #[serde(default = "yes")]
     pub notifications: bool,
+    #[serde(default)]
+    pub voice: crate::audio::Settings,
 }
 
 fn online() -> String {
@@ -58,6 +60,7 @@ impl Default for Config {
             right_w: 300.0,
             status: online(),
             notifications: true,
+            voice: crate::audio::Settings::default(),
         }
     }
 }

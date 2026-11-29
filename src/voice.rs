@@ -17,7 +17,7 @@ use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::Duration;
 use tokio::net::UdpSocket;
-use tokio::sync::mpsc::UnboundedReceiver;
+use tokio::sync::mpsc::Receiver;
 use tokio_tungstenite::tungstenite::Message as Ws;
 
 pub const MODE: &str = "aead_xchacha20_poly1305_rtpsize";
@@ -42,6 +42,7 @@ pub fn voice_url(endpoint: &str) -> String {
 #[derive(Debug, Clone)]
 pub enum VoiceEvent {
     Status(String),
+    AudioIssue(Option<String>),
     SettingUp(&'static str),
     Ready,
     Participants(Vec<String>),
@@ -53,11 +54,18 @@ pub enum VoiceEvent {
 pub struct VoiceControl {
     pub muted: Arc<AtomicBool>,
     pub deafened: Arc<AtomicBool>,
+    pub audio: Arc<audio::LiveSettings>,
 }
 
 impl VoiceControl {
     pub fn new() -> Self {
-        Self { muted: Arc::new(AtomicBool::new(false)), deafened: Arc::new(AtomicBool::new(false)) }
+        let audio = Arc::new(audio::LiveSettings::default());
+        audio.apply(&audio::Settings::default());
+        Self {
+            muted: Arc::new(AtomicBool::new(false)),
+            deafened: Arc::new(AtomicBool::new(false)),
+            audio,
+        }
     }
 }
 
@@ -105,8 +113,18 @@ pub fn decrypt_packet(key: &[u8; 32], pkt: &[u8]) -> Option<(u32, Vec<u8>)> {
     if ext && pkt.len() >= 12 + csrc * 4 + 4 {
         let o = 12 + csrc * 4 + 2;
         let words = u16::from_be_bytes([pkt[o], pkt[o + 1]]) as usize;
-        let skip = (words * 4).min(plain.len());
+        let skip = words * 4;
+        if skip > plain.len() {
+            return None;
+        }
         plain.drain(..skip);
+    }
+    if pkt[0] & 0x20 != 0 {
+        let padding = usize::from(*plain.last()?);
+        if padding == 0 || padding > plain.len() {
+            return None;
+        }
+        plain.truncate(plain.len() - padding);
     }
     Some((ssrc, plain))
 }
@@ -192,7 +210,7 @@ pub async fn run(
     p: VoiceParams,
     ev: UnboundedSender<VoiceEvent>,
     mixer: SharedMixer,
-    mut mic: UnboundedReceiver<Vec<i16>>,
+    mut mic: Receiver<Vec<i16>>,
     ctl: VoiceControl,
 ) -> Result<()> {
     let say = |s: &str| {
@@ -428,7 +446,13 @@ pub async fn run(
                 if !transport_only && !encryption.ready() { continue; }
                 let (Some(k), Some(sock)) = (key.as_ref(), udp.as_ref()) else { continue };
                 let silent = ctl.muted.load(Ordering::Relaxed) || ctl.deafened.load(Ordering::Relaxed);
-                let active = !silent && frame.len() == FRAME && vad.update(&frame);
+                let active = !silent && frame.len() == FRAME && match ctl.audio.gate_threshold() {
+                    Some(threshold) => {
+                        vad.set_threshold(threshold);
+                        vad.update(&frame)
+                    }
+                    None => true,
+                };
                 if active != speaking {
                     speaking = active;
                     let msg = json!({ "op": 5, "d": { "speaking": if active { 1 } else { 0 }, "delay": 0, "ssrc": ssrc }});
@@ -455,8 +479,14 @@ pub async fn run(
 /// Handle to a running voice session; dropping it stops audio and the connection.
 pub struct VoiceHandle {
     abort: tokio::task::AbortHandle,
-    _devices: std::sync::mpsc::Sender<()>,
+    devices: std::sync::mpsc::Sender<audio::Settings>,
     pub control: VoiceControl,
+}
+
+impl VoiceHandle {
+    pub fn change_devices(&self, settings: audio::Settings) {
+        let _ = self.devices.send(settings);
+    }
 }
 
 impl Drop for VoiceHandle {
@@ -466,46 +496,28 @@ impl Drop for VoiceHandle {
 }
 
 /// Starts audio devices and the connection. Events arrive on the returned stream.
-pub fn start(p: VoiceParams) -> (VoiceHandle, futures::channel::mpsc::UnboundedReceiver<VoiceEvent>) {
+pub fn start(
+    p: VoiceParams,
+    settings: audio::Settings,
+) -> (VoiceHandle, futures::channel::mpsc::UnboundedReceiver<VoiceEvent>) {
     let (ev_tx, ev_rx) = futures::channel::mpsc::unbounded();
-    let (mic_tx, mic_rx) = tokio::sync::mpsc::unbounded_channel::<Vec<i16>>();
+    let (mic_tx, mic_rx) = tokio::sync::mpsc::channel::<Vec<i16>>(12);
     let mixer: SharedMixer = Default::default();
     let control = VoiceControl::new();
+    control.audio.apply(&settings);
 
-    // cpal streams are not Send, so they live on their own thread until the handle drops.
-    let (stop_tx, stop_rx) = std::sync::mpsc::channel::<()>();
+    // CPAL keeps its streams on this thread. The callbacks send frames directly
+    // to the connection; no second Tokio runtime is needed to keep devices alive.
+    let (devices, updates) = std::sync::mpsc::channel();
     {
         let mixer = mixer.clone();
-        let deaf = control.deafened.clone();
+        let deafened = control.deafened.clone();
+        let live = control.audio.clone();
         let ev = ev_tx.clone();
         std::thread::spawn(move || {
-            match audio::start(mixer, deaf) {
-                Ok((devices, mut rx)) => {
-                    let rt = tokio::runtime::Builder::new_current_thread().build();
-                    // Forward mic frames until the stop sender is dropped.
-                    if let Ok(rt) = rt {
-                        rt.block_on(async {
-                            loop {
-                                tokio::select! {
-                                    f = rx.recv() => match f {
-                                        Some(f) => { let _ = mic_tx.send(f); }
-                                        None => { let _ = stop_rx.recv(); break; }
-                                    },
-                                    _ = tokio::time::sleep(Duration::from_millis(100)) => {
-                                        if matches!(stop_rx.try_recv(), Err(std::sync::mpsc::TryRecvError::Disconnected)) { break; }
-                                    }
-                                }
-                            }
-                        });
-                    }
-                    drop(devices);
-                }
-                Err(e) => {
-                    let _ = ev.unbounded_send(VoiceEvent::Status(format!("Audio device problem: {e}")));
-                    // Keep going without audio so the user still sees the connection result.
-                    let _ = stop_rx.recv();
-                }
-            }
+            audio::run_devices(settings, mixer, deafened, live, mic_tx, updates, move |issue| {
+                let _ = ev.unbounded_send(VoiceEvent::AudioIssue(issue));
+            });
         });
     }
 
@@ -518,7 +530,7 @@ pub fn start(p: VoiceParams) -> (VoiceHandle, futures::channel::mpsc::UnboundedR
             }
         }
     });
-    (VoiceHandle { abort: task.abort_handle(), _devices: stop_tx, control }, ev_rx)
+    (VoiceHandle { abort: task.abort_handle(), devices, control }, ev_rx)
 }
 
 #[cfg(test)]
@@ -526,6 +538,17 @@ mod tests {
     use super::*;
     use futures::StreamExt as _;
     use tokio::net::TcpListener;
+
+    #[test]
+    fn removes_rtp_padding_before_decoding_audio() {
+        let key = [5; 32];
+        let mut header = rtp_header(1, 0, 42);
+        header[0] |= 0x20;
+        let mut frame = b"audio".to_vec();
+        frame.extend([0, 0, 3]);
+        let packet = encrypt_packet(&key, header, 4, &frame).unwrap();
+        assert_eq!(decrypt_packet(&key, &packet), Some((42, b"audio".to_vec())));
+    }
 
     #[test]
     fn packet_roundtrip_and_tamper() {
@@ -653,7 +676,7 @@ mod tests {
 
         let mixer: SharedMixer = Default::default();
         let (ev_tx, mut ev_rx) = futures::channel::mpsc::unbounded();
-        let (mic_tx, mic_rx) = tokio::sync::mpsc::unbounded_channel();
+        let (mic_tx, mic_rx) = tokio::sync::mpsc::channel(12);
         let ctl = VoiceControl::new();
         let params = VoiceParams {
             url: format!("ws://127.0.0.1:{ws_port}/?v=8"),
@@ -669,7 +692,7 @@ mod tests {
         // Feed loud mic frames until the server has seen one.
         let feeder = tokio::spawn(async move {
             for _ in 0..200 {
-                let _ = mic_tx.send(sine_mono[..FRAME].to_vec());
+                let _ = mic_tx.try_send(sine_mono[..FRAME].to_vec());
                 tokio::time::sleep(Duration::from_millis(5)).await;
             }
         });
