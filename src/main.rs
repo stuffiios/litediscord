@@ -332,6 +332,8 @@ enum Msg {
     SelectVoiceOutput(audio::Device),
     VoiceInputVolume(u32),
     VoiceOutputVolume(u32),
+    VoiceParticipantVolume(String, u32),
+    OpenVoiceSettings,
     VoiceSensitivity(u32),
     VoiceNoiseFilter(audio::NoiseFilter),
     ChangeVoiceInputMode(audio::InputMode),
@@ -2647,6 +2649,11 @@ impl App {
             }
 
             Msg::OpenSettings => self.settings_open = true,
+            Msg::OpenVoiceSettings => {
+                self.settings_open = true;
+                self.settings_tab = SettingsTab::Voice;
+                return Self::load_voice_devices();
+            }
             Msg::CloseSettings => self.settings_open = false,
             Msg::SetTab(tab) => {
                 self.settings_tab = tab;
@@ -2670,6 +2677,10 @@ impl App {
             }
             Msg::VoiceOutputVolume(volume) => {
                 self.voice_settings.output_volume = volume;
+                self.apply_live_audio_settings();
+            }
+            Msg::VoiceParticipantVolume(user_id, volume) => {
+                self.voice_settings.participant_volumes.insert(user_id, volume);
                 self.apply_live_audio_settings();
             }
             Msg::VoiceSensitivity(sensitivity) => {
@@ -3484,8 +3495,18 @@ impl App {
                 border: border::rounded(6),
                 ..Default::default()
             });
+        let settings = iced::widget::tooltip(
+            button(icons::icon(icons::Icon::Gear, 16.0, p.muted))
+                .padding(6)
+                .on_press(Msg::OpenVoiceSettings)
+                .style(self.sidebar_button_style(false, p.text)),
+            container(text("Voice settings").size(ts(12.0)).color(p.text))
+                .padding(6)
+                .style(bg(p.panel)),
+            iced::widget::tooltip::Position::Top,
+        );
         container(
-            container(row![info, hang].spacing(8).align_y(Alignment::Center))
+            container(row![info, settings, hang].spacing(6).align_y(Alignment::Center))
                 .padding(10)
                 .width(Length::Fill)
                 .style(move |_| container::Style {
@@ -5092,6 +5113,30 @@ impl App {
         .into()
     }
 
+    fn call_participants_for_volume(&self) -> Vec<(String, String)> {
+        let Some(call) = &self.voice else { return Vec::new() };
+        let ids: Vec<_> = match &self.call_roster {
+            Some(roster) => roster.iter().map(String::as_str).collect(),
+            None => self.voice_users.values()
+                .filter(|state| state.channel_id.as_deref() == Some(call.channel.id.as_str()))
+                .map(|state| state.user_id.as_str())
+                .collect(),
+        };
+        let mut participants: Vec<_> = ids.into_iter()
+            .filter(|id| !self.is_me(id))
+            .map(|id| {
+                let name = call.channel.recipients.iter()
+                    .find(|user| user.id == id)
+                    .map(User::display)
+                    .or_else(|| self.voice_users.get(id).map(|state| state.name.as_str()).filter(|name| !name.is_empty()))
+                    .unwrap_or("Participant");
+                (id.to_owned(), name.to_owned())
+            })
+            .collect();
+        participants.sort_by(|left, right| left.1.cmp(&right.1).then_with(|| left.0.cmp(&right.0)));
+        participants
+    }
+
     fn voice_tab(&self) -> Element<'_, Msg> {
         use iced::widget::{pick_list, progress_bar};
 
@@ -5161,6 +5206,25 @@ impl App {
                 .push(progress_bar(0.0..=100.0, audio.mic_level.load(Ordering::Relaxed) as f32).girth(6));
             controls = controls.push(detail("Live speaker level"))
                 .push(progress_bar(0.0..=100.0, audio.speaker_level.load(Ordering::Relaxed) as f32).girth(6));
+            controls = controls
+                .push(heading("Call audio"))
+                .push(text(format!(
+                    "{} UDP packets received · {} audio frames decoded",
+                    audio.udp_packets.load(Ordering::Relaxed),
+                    audio.decoded_frames.load(Ordering::Relaxed),
+                )).size(ts(12.0)).color(p.muted));
+            let participants = self.call_participants_for_volume();
+            if !participants.is_empty() {
+                controls = controls.push(heading("Participant volume"));
+                for (id, name) in participants {
+                    let current = settings.participant_volumes.get(&id).copied().unwrap_or(100);
+                    controls = controls
+                        .push(text(format!("{name} · {current}%")).size(ts(13.0)).color(p.text))
+                        .push(slider(0..=200, current, move |volume| {
+                            Msg::VoiceParticipantVolume(id.clone(), volume)
+                        }).on_release(Msg::SaveLayout));
+                }
+            }
         }
         controls = controls
             .push(heading("Input mode"))

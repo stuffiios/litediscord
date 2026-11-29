@@ -7,7 +7,7 @@
 
 use std::collections::{HashMap, VecDeque};
 use std::sync::{Arc, Mutex};
-use std::sync::atomic::{AtomicBool, AtomicU32, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, Ordering};
 
 /// Discord voice runs at 48 kHz, 20 ms frames.
 pub const RATE: u32 = 48_000;
@@ -209,6 +209,7 @@ pub struct Settings {
     pub output: Device,
     pub input_volume: u32,
     pub output_volume: u32,
+    pub participant_volumes: HashMap<String, u32>,
     pub noise_filter: NoiseFilter,
     pub sensitivity: u32,
     pub input_mode: InputMode,
@@ -222,6 +223,7 @@ impl Default for Settings {
             output: Device::System,
             input_volume: 100,
             output_volume: 100,
+            participant_volumes: HashMap::new(),
             noise_filter: NoiseFilter::NoiseGate,
             sensitivity: 1,
             input_mode: InputMode::default(),
@@ -234,6 +236,10 @@ impl Settings {
     pub fn normalize(&mut self) {
         self.input_volume = self.input_volume.min(200);
         self.output_volume = self.output_volume.min(200);
+        self.participant_volumes.retain(|_, volume| {
+            *volume = (*volume).min(200);
+            *volume != 100
+        });
         self.sensitivity = self.sensitivity.clamp(1, 25);
     }
 }
@@ -242,17 +248,23 @@ impl Settings {
 pub struct LiveSettings {
     input_gain: AtomicU32,
     output_gain: AtomicU32,
+    participant_volumes: Mutex<HashMap<String, u32>>,
     gate: AtomicU32,
     push_to_talk: AtomicBool,
     talk_key_down: AtomicBool,
     pub mic_level: AtomicU32,
     pub speaker_level: AtomicU32,
+    pub udp_packets: AtomicU64,
+    pub decoded_frames: AtomicU64,
 }
 
 impl LiveSettings {
     pub fn apply(&self, settings: &Settings) {
         self.input_gain.store(settings.input_volume.min(200), Ordering::Relaxed);
         self.output_gain.store(settings.output_volume.min(200), Ordering::Relaxed);
+        if let Ok(mut volumes) = self.participant_volumes.lock() {
+            volumes.clone_from(&settings.participant_volumes);
+        }
         let gate = match settings.noise_filter {
             NoiseFilter::None => 0,
             NoiseFilter::NoiseGate => settings.sensitivity.clamp(1, 25),
@@ -271,6 +283,12 @@ impl LiveSettings {
 
     pub fn capture_allowed(&self) -> bool {
         !self.push_to_talk() || self.talk_key_down.load(Ordering::Relaxed)
+    }
+
+    pub fn participant_gain(&self, user_id: &str) -> f32 {
+        self.participant_volumes.lock().ok()
+            .and_then(|volumes| volumes.get(user_id).copied())
+            .unwrap_or(100).min(200) as f32 / 100.0
     }
 
     pub fn gate_threshold(&self) -> Option<f32> {
@@ -343,6 +361,20 @@ mod tests {
         settings.noise_filter = NoiseFilter::None;
         live.apply(&settings);
         assert!(live.gate_threshold().is_none());
+    }
+
+    #[test]
+    fn participant_gain_changes_are_independent_of_master_volume() {
+        let live = LiveSettings::default();
+        let mut settings = Settings { output_volume: 40, ..Settings::default() };
+        settings.participant_volumes.insert("1".into(), 0);
+        settings.participant_volumes.insert("2".into(), 160);
+        settings.normalize();
+        live.apply(&settings);
+        assert_eq!(live.participant_gain("1"), 0.0);
+        assert_eq!(live.participant_gain("2"), 1.6);
+        assert_eq!(live.participant_gain("3"), 1.0);
+        assert_eq!(live.output_gain(), 0.4);
     }
 
     #[test]

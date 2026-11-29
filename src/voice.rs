@@ -408,13 +408,15 @@ pub async fn run(
                 match &udp { Some(s) => s.recv(&mut buf).await, None => std::future::pending().await }
             } => {
                 let n = n?;
+                ctl.audio.udp_packets.fetch_add(1, Ordering::Relaxed);
                 if let (Some(k), true) = (key.as_ref(), !ctl.deafened.load(Ordering::Relaxed)) {
                     if let Some((s, opus_data)) = decrypt_packet(k, &buf[..n]) {
                         if s != ssrc && !opus_data.is_empty() {
+                            let user = ssrc_users.get(&s);
                             let opus_data = if transport_only {
                                 opus_data
                             } else {
-                                let Some(user) = ssrc_users.get(&s).and_then(|id| id.parse().ok()) else {
+                                let Some(user) = user.and_then(|id| id.parse().ok()) else {
                                     continue;
                                 };
                                 let Some(decoded) = encryption.decrypt(user, &opus_data) else {
@@ -431,9 +433,11 @@ pub async fn run(
                             };
                             let mut pcm = vec![0i16; 5760 * 2];
                             if let Ok(samples) = dec.decode(&opus_data, &mut pcm, false) {
+                                ctl.audio.decoded_frames.fetch_add(1, Ordering::Relaxed);
+                                let gain = user.map_or(1.0, |id| ctl.audio.participant_gain(id));
                                 let mono: Vec<i16> = pcm[..samples * 2]
-                                    .chunks(2)
-                                    .map(|c| ((c[0] as i32 + c[1] as i32) / 2) as i16)
+                                    .chunks_exact(2)
+                                    .map(|c| audio::f32_to_i16((c[0] as f32 + c[1] as f32) * gain / 65_536.0))
                                     .collect();
                                 if let Ok(mut m) = mixer.lock() { m.push(s, &mono); }
                             }

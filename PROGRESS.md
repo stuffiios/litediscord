@@ -185,10 +185,14 @@ Voice needs Discord's voice gateway, UDP audio, Opus, and Discord's end-to-end e
 | --- | --- | --- |
 | 1 | Voice reliability | Verify Windows device tests, two-way guild and DM audio, mute and deafen, and changing devices during a call. |
 | 2 | Push-to-talk | Implemented in this draft with F7, F8, or F9 while focused. Verify release and focus loss. Global hotkeys are still pending. |
-| 3 | Voice controls and recovery | Add per-participant gain, packet diagnostics, and reconnect handling. Evaluate local noise suppression and echo cancellation. |
+| 3 | Voice controls and recovery | Per-participant gain and receive diagnostics are implemented. Verify them in a live call and add reconnect handling. Evaluate local noise suppression and echo cancellation. |
 | 4 | Composer | Add multiline input, Shift+Enter, per-channel drafts, and keyboard navigation for mentions. |
 | 5 | Chat tools | Add a pinned-message panel, search filters and full-history search where authorized, and thread navigation. |
 | 6 | Accessibility and testing | Improve keyboard focus and reduced motion, and add Rust tests to Windows CI alongside the EXE build. |
 | 7 | Video and screen sharing | Verify supported capture and Discord transport options before adding controls. |
 
 Settings → Voice offers push-to-talk with F8 as the default. Releasing the key or leaving the window closes the microphone gate. Mute and deafen take precedence. Windows call testing is pending.
+
+### Participant volume and receive diagnostics
+
+Open Voice settings from the call panel to adjust each connected person's volume from 0–200%. Values are local and saved by participant. Voice settings also shows how many UDP packets arrived and how many audio frames decoded, to help distinguish network or decoding problems from speaker playback problems. Windows call verification is pending.
