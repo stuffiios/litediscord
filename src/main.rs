@@ -365,6 +365,7 @@ enum Msg {
     VoiceEvent(u64, voice::VoiceEvent),
     VoiceJoinTimeout(u64),
     DismissVoiceError,
+    RetryVoiceJoin,
     JoinVoice(Channel),
     LeaveVoice,
     ToggleMute,
@@ -485,6 +486,7 @@ struct App {
     voice_test: Option<String>,
     voice_test_running: bool,
     voice_error: Option<String>,
+    voice_retry: Option<VoiceSession>,
     speaking: HashSet<String>,
     mic_muted: bool,
     deafened: bool,
@@ -662,6 +664,7 @@ impl App {
             voice_test: None,
             voice_test_running: false,
             voice_error: None,
+            voice_retry: None,
             speaking: HashSet::new(),
             mic_muted: false,
             deafened: false,
@@ -1222,6 +1225,7 @@ impl App {
     fn reset_voice(&mut self) {
         self.voice_attempt = self.voice_attempt.wrapping_add(1);
         self.voice = None;
+        self.voice_retry = None;
         self.voice_conn = None;
         self.voice_server = None;
         self.voice_session_id = None;
@@ -1293,6 +1297,29 @@ impl App {
         self.voice_attempt = self.voice_attempt.wrapping_add(1);
         let attempt = self.voice_attempt;
         Task::run(rx, move |event| Msg::VoiceEvent(attempt, event))
+    }
+
+    fn join_voice(&mut self, target: VoiceSession) -> Task<Msg> {
+        if self.voice.as_ref().is_some_and(|call| call.channel.id == target.channel.id) {
+            return Task::none();
+        }
+        if self.gw.is_none() {
+            self.voice_error = Some("Connect to Discord before joining voice.".into());
+            return Task::none();
+        }
+        self.reset_voice();
+        self.voice_error = None;
+        self.voice_status = "Waiting for Discord voice server…".into();
+        self.voice = Some(target);
+        self.send_voice_state();
+        let attempt = self.voice_attempt;
+        Task::perform(
+            async move {
+                tokio::time::sleep(Duration::from_secs(15)).await;
+                attempt
+            },
+            Msg::VoiceJoinTimeout,
+        )
     }
 
     fn send_voice_state(&self) {
@@ -1952,9 +1979,6 @@ impl App {
             }
             Msg::CloseViewer => self.viewer = None,
             Msg::JoinVoice(channel) => {
-                if self.voice.as_ref().is_some_and(|call| call.channel.id == channel.id) {
-                    return Task::none();
-                }
                 let guild_id = if channel.is_dm() {
                     None
                 } else if let Section::Guild(guild) = &self.section {
@@ -1962,23 +1986,12 @@ impl App {
                 } else {
                     return Task::none();
                 };
-                if self.gw.is_none() {
-                    self.voice_error = Some("Connect to Discord before joining voice.".into());
-                    return Task::none();
+                return self.join_voice(VoiceSession { guild_id, channel });
+            }
+            Msg::RetryVoiceJoin => {
+                if let Some(target) = self.voice_retry.clone() {
+                    return self.join_voice(target);
                 }
-                self.reset_voice();
-                self.voice_error = None;
-                self.voice_status = "Waiting for Discord voice server…".into();
-                self.voice = Some(VoiceSession { guild_id, channel });
-                self.send_voice_state();
-                let attempt = self.voice_attempt;
-                return Task::perform(
-                    async move {
-                        tokio::time::sleep(Duration::from_secs(15)).await;
-                        attempt
-                    },
-                    Msg::VoiceJoinTimeout,
-                );
             }
             Msg::VoiceJoinTimeout(attempt) => {
                 if attempt == self.voice_attempt && self.voice.is_some() && self.voice_conn.is_none() {
@@ -1991,7 +2004,10 @@ impl App {
                 self.send_voice_state_leave();
                 self.reset_voice();
             }
-            Msg::DismissVoiceError => self.voice_error = None,
+            Msg::DismissVoiceError => {
+                self.voice_error = None;
+                self.voice_retry = None;
+            }
             Msg::VoiceEvent(attempt, _) if attempt != self.voice_attempt => {}
             Msg::VoiceEvent(_, e) => match e {
                 voice::VoiceEvent::Status(s) => self.voice_status = s,
@@ -2010,6 +2026,12 @@ impl App {
                     } else {
                         self.speaking.remove(&user_id);
                     }
+                }
+                voice::VoiceEvent::Terminated => {
+                    let target = self.voice.take();
+                    self.reset_voice();
+                    self.voice_retry = target;
+                    self.voice_error = Some(voice::close_reason(4022));
                 }
                 voice::VoiceEvent::Failed(e) => {
                     self.send_voice_state_leave();
@@ -3440,27 +3462,40 @@ impl App {
         let p = self.palette;
         let Some(v) = &self.voice else {
             return match &self.voice_error {
-                Some(e) => container(
+                Some(e) => {
+                    let mut notice = column![text(e.clone()).size(ts(12.0)).color(p.red)]
+                        .spacing(4)
+                        .width(Length::Fill);
+                    if self.voice_retry.is_some() {
+                        notice = notice.push(
+                            button(text("Try again").size(ts(12.0)).color(p.text))
+                                .padding([4, 7])
+                                .on_press_maybe(self.gw.is_some().then_some(Msg::RetryVoiceJoin))
+                                .style(self.sidebar_button_style(false, p.text)),
+                        );
+                    }
                     container(
-                        row![
-                            text(e.clone()).size(ts(12.0)).color(p.red).width(Length::Fill),
-                            button(icons::icon(icons::Icon::Close, 12.0, p.muted))
-                                .padding(4)
-                                .on_press(Msg::DismissVoiceError)
-                                .style(|_, _| button::Style::default()),
-                        ]
-                        .align_y(Alignment::Center),
+                        container(
+                            row![
+                                notice,
+                                button(icons::icon(icons::Icon::Close, 12.0, p.muted))
+                                    .padding(4)
+                                    .on_press(Msg::DismissVoiceError)
+                                    .style(|_, _| button::Style::default()),
+                            ]
+                            .align_y(Alignment::Center),
+                        )
+                        .padding(10)
+                        .width(Length::Fill)
+                        .style(move |_| container::Style {
+                            background: Some(Background::Color(p.panel)),
+                            border: border::rounded(8),
+                            ..Default::default()
+                        }),
                     )
-                    .padding(10)
-                    .width(Length::Fill)
-                    .style(move |_| container::Style {
-                        background: Some(Background::Color(p.panel)),
-                        border: border::rounded(8),
-                        ..Default::default()
-                    }),
-                )
-                .padding(iced::Padding { top: 8.0, right: 8.0, bottom: 0.0, left: 8.0 })
-                .into(),
+                    .padding(iced::Padding { top: 8.0, right: 8.0, bottom: 0.0, left: 8.0 })
+                    .into()
+                }
                 None => Column::new().into(),
             };
         };
@@ -7073,6 +7108,21 @@ mod tests {
         assert_eq!(app.dms.len(), n - 1);
         let _ = app.update(Msg::SetStatus("dnd".into()));
         assert_eq!(app.my_status, "dnd");
+    }
+
+    #[test]
+    fn terminated_voice_ends_the_session_and_offers_a_fresh_join() {
+        let mut app = app_with_messages(1..=1);
+        app.voice = Some(VoiceSession {
+            guild_id: Some("guild".into()),
+            channel: ch("voice", model::CH_VOICE, "Voice", None, 0),
+        });
+        app.voice_ready = true;
+        let attempt = app.voice_attempt;
+        let _ = app.update(Msg::VoiceEvent(attempt, voice::VoiceEvent::Terminated));
+        assert!(app.voice.is_none());
+        assert!(!app.voice_ready);
+        assert_eq!(app.voice_retry.as_ref().unwrap().channel.id, "voice");
     }
 
     #[test]

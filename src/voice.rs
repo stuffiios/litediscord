@@ -48,6 +48,7 @@ pub enum VoiceEvent {
     Participants(Vec<String>),
     Speaking { user_id: String, speaking: bool },
     Failed(String),
+    Terminated,
 }
 
 #[derive(Clone)]
@@ -160,6 +161,7 @@ fn parse_discovery(p: &[u8]) -> Option<(String, u16)> {
 
 pub fn close_reason(code: u16) -> String {
     match code {
+        4022 => "Discord ended this voice call (4022).".into(),
         4017 => "Discord rejected the voice connection because DAVE encryption was not negotiated".into(),
         4004 => "Voice authentication failed".into(),
         4006 => "Voice session is no longer valid".into(),
@@ -172,6 +174,17 @@ pub fn close_reason(code: u16) -> String {
         c => format!("Voice connection closed (code {c})"),
     }
 }
+
+#[derive(Debug)]
+struct CallTerminated;
+
+impl std::fmt::Display for CallTerminated {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(&close_reason(4022))
+    }
+}
+
+impl std::error::Error for CallTerminated {}
 
 // ---- the connection ----------------------------------------------------------------
 
@@ -308,6 +321,9 @@ pub async fn run(
                     }
                     Ws::Close(c) => {
                         let code = c.map(|c| u16::from(c.code)).unwrap_or(0);
+                        if code == 4022 {
+                            return Err(CallTerminated.into());
+                        }
                         bail!("{}", close_reason(code));
                     }
                     _ => continue,
@@ -531,7 +547,12 @@ pub fn start(
         let ev = ev_tx.clone();
         async move {
             if let Err(e) = run(p, ev.clone(), mixer, mic_rx, ctl).await {
-                let _ = ev.unbounded_send(VoiceEvent::Failed(e.to_string()));
+                let event = if e.is::<CallTerminated>() {
+                    VoiceEvent::Terminated
+                } else {
+                    VoiceEvent::Failed(e.to_string())
+                };
+                let _ = ev.unbounded_send(event);
             }
         }
     });
@@ -606,6 +627,11 @@ mod tests {
         assert!(SetupPhase::for_call(true, false, false).timeout().is_none());
         assert!(SetupPhase::for_call(true, true, false).timeout().is_some());
         assert!(SetupPhase::for_call(true, true, true).timeout().is_none());
+    }
+
+    #[test]
+    fn close_4022_explains_that_discord_ended_the_call() {
+        assert_eq!(CallTerminated.to_string(), "Discord ended this voice call (4022).");
     }
 
     #[test]

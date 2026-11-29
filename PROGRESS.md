@@ -196,3 +196,7 @@ Settings → Voice offers push-to-talk with F8 as the default. Releasing the key
 ### Participant volume and receive diagnostics
 
 Open Voice settings from the call panel to adjust each connected person's volume from 0–200%. Values are local and saved by participant. Voice settings also shows how many UDP packets arrived and how many audio frames decoded, to help distinguish network or decoding problems from speaker playback problems. Windows call verification is pending.
+
+### Discord voice close code 4022
+
+Show that Discord ended the call and clear the terminated voice session. Try again starts a fresh join when clicked, without resuming the closed connection. Windows live verification is pending.
