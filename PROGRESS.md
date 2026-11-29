@@ -29,9 +29,10 @@ Status key: **Done** = built and checked in screenshots/tests here. **Untested l
 
 ## Composer tools
 
-- The composer now opens the shared Unicode emoji picker. Choosing an emoji appends it to the draft without sending it.
+- The composer opens the shared Unicode emoji picker. Choosing an emoji inserts it at the cursor without sending the draft.
+- Press Shift+Enter to add a line and Enter to send. Draft text, reply targets, and staged files stay with the channel while the app is open. Cancelling an edit restores the unsent draft.
 - Typing `@` in the draft suggests people from the current conversation’s loaded data. Selecting a person inserts a Discord user mention.
-- Added Rust tests for emoji insertion, message search matching, and mention insertion. The tests still need to run.
+- The Windows workflow runs the Rust test suite after uploading the build artifact. The composer tests cover draft switching, edit cancellation, emoji insertion, and mention insertion.
 
 ## People
 | Feature | Status |

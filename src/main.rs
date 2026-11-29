@@ -25,7 +25,7 @@ use iced::widget::image::Handle;
 use iced::widget::scrollable::Viewport;
 use iced::widget::{
     Column, Space, mouse_area, slider, stack, button, checkbox, column, container, image, rich_text, row, scrollable, span,
-    text, text_input,
+    text, text_editor, text_input,
 };
 use iced::{
     Alignment, Background, Border, Color, Element, Font, Length, Subscription, Task, Theme, border,
@@ -287,7 +287,7 @@ enum Msg {
     Scrolled(Viewport),
     OlderLoaded(String, Result<Vec<Message>, String>),
 
-    InputChanged(String),
+    ComposerAction(text_editor::Action),
     Send,
     Sent(Result<Message, String>),
 
@@ -372,7 +372,7 @@ enum Msg {
     ToggleDeafen,
     PickFiles,
     #[cfg_attr(not(windows), allow(dead_code))]
-    FilesPicked(Vec<std::path::PathBuf>),
+    FilesPicked(String, Vec<std::path::PathBuf>),
     FileDropped(std::path::PathBuf),
     RemoveStaged(usize),
     ViewImage(String, String),
@@ -406,6 +406,13 @@ enum Msg {
     TestNotify,
 }
 
+#[derive(Default)]
+struct Draft {
+    content: text_editor::Content,
+    reply_to: Option<(String, String)>,
+    staged: Vec<PathBuf>,
+}
+
 struct PendingUpload {
     channel_id: String,
     content: String,
@@ -436,7 +443,8 @@ struct App {
     loading_older: HashSet<String>,
     exhausted: HashSet<String>,
 
-    input: String,
+    input: text_editor::Content,
+    drafts: HashMap<String, Draft>,
     chat_error: Option<String>,
     message_search: Option<String>,
 
@@ -614,7 +622,8 @@ impl App {
             messages: HashMap::new(),
             loading_older: HashSet::new(),
             exhausted: HashSet::new(),
-            input: String::new(),
+            input: text_editor::Content::new(),
+            drafts: HashMap::new(),
             chat_error: None,
             message_search: None,
             gw: None,
@@ -944,7 +953,7 @@ impl App {
             }
             "upload" => {
                 self.staged = vec!["C:/pics/cat.png".into(), "C:/docs/report-final.pdf".into()];
-                self.input = "check these out".into();
+                self.set_composer_text("check these out");
             }
             "viewer" => {
                 let (w, h) = (640u32, 400u32);
@@ -1070,6 +1079,44 @@ impl App {
 
     // ---- loading -------------------------------------------------------------------
 
+    fn set_composer_text(&mut self, text: &str) {
+        self.input = text_editor::Content::with_text(text);
+        self.input.perform(text_editor::Action::Move(text_editor::Motion::End.widen()));
+    }
+
+    fn stash_draft(&mut self) {
+        if let Some(channel) = &self.current {
+            if !self.input.is_empty() || self.reply_to.is_some() || !self.staged.is_empty() {
+                let draft = Draft {
+                    content: std::mem::replace(&mut self.input, text_editor::Content::new()),
+                    reply_to: self.reply_to.take(),
+                    staged: std::mem::take(&mut self.staged),
+                };
+                self.drafts.insert(channel.id.clone(), draft);
+            }
+        }
+    }
+
+    fn restore_draft(&mut self, channel_id: &str) {
+        if let Some(draft) = self.drafts.remove(channel_id) {
+            self.input = draft.content;
+            self.reply_to = draft.reply_to;
+            self.staged = draft.staged;
+        } else {
+            self.input = text_editor::Content::new();
+            self.reply_to = None;
+            self.staged.clear();
+        }
+    }
+
+    fn cancel_edit(&mut self) {
+        if self.editing.take().is_some() {
+            if let Some(id) = self.current.as_ref().map(|channel| channel.id.clone()) {
+                self.restore_draft(&id);
+            }
+        }
+    }
+
     fn load_messages(&self, channel_id: &str) -> Task<Msg> {
         let Some(api) = self.api.clone() else {
             return Task::none();
@@ -1142,9 +1189,13 @@ impl App {
         Task::batch(tasks)
     }
 
-    fn stage(&mut self, p: std::path::PathBuf) {
-        if p.is_file() && self.staged.len() < 10 && !self.staged.contains(&p) {
-            self.staged.push(p);
+    fn stage(&mut self, path: std::path::PathBuf) {
+        Self::stage_in(&mut self.staged, path);
+    }
+
+    fn stage_in(files: &mut Vec<std::path::PathBuf>, path: std::path::PathBuf) {
+        if path.is_file() && files.len() < 10 && !files.contains(&path) {
+            files.push(path);
         }
     }
 
@@ -1670,6 +1721,11 @@ impl App {
                 self.guilds.clear();
                 self.channels.clear();
                 self.dms.clear();
+                self.input = text_editor::Content::new();
+                self.drafts.clear();
+                self.reply_to = None;
+                self.staged.clear();
+                self.editing = None;
                 self.unread_dm_pops.clear();
                 self.pending_unread_dms.clear();
                 self.messages.clear();
@@ -1749,10 +1805,10 @@ impl App {
                 self.mark_read(&ch.id);
                 if self.current.as_ref().is_none_or(|current| current.id != ch.id) {
                     self.message_search = None;
-                }
-                self.reply_to = None;
-                if self.editing.take().is_some() {
-                    self.input.clear();
+                    if self.editing.take().is_none() {
+                        self.stash_draft();
+                    }
+                    self.restore_draft(&ch.id);
                 }
                 self.popup = None;
                 let cached = self.messages.contains_key(&ch.id);
@@ -1835,29 +1891,33 @@ impl App {
                 }
             }
 
-            Msg::InputChanged(v) => self.input = v,
+            Msg::ComposerAction(action) => self.input.perform(action),
             Msg::InsertComposerEmoji(emoji) => {
                 self.popup = None;
                 if self.current.is_some() {
-                    self.input.push_str(&emoji);
+                    self.input.perform(text_editor::Action::Edit(text_editor::Edit::Paste(
+                        std::sync::Arc::new(emoji),
+                    )));
                 }
             }
             Msg::InsertUserMention(id) => {
+                let mut draft = self.input.text();
                 if let (Some(channel), Some((start, query))) =
-                    (&self.current, trailing_mention_query(&self.input))
+                    (&self.current, trailing_mention_query(&draft))
                 {
                     let found = self
                         .mention_candidates(channel, query)
                         .iter()
                         .any(|(user, _)| user.id == id);
                     if found {
-                        self.input.truncate(start);
-                        self.input.push_str(&format!("<@{id}> "));
+                        draft.truncate(start);
+                        draft.push_str(&format!("<@{id}> "));
+                        self.set_composer_text(&draft);
                     }
                 }
             }
             Msg::Send => {
-                let content = self.input.trim().to_string();
+                let content = self.input.text().trim().to_string();
                 let has_files = !self.staged.is_empty() && self.editing.is_none();
                 if (content.is_empty() && !has_files) || self.uploading {
                     return Task::none();
@@ -1865,7 +1925,7 @@ impl App {
                 let (Some(api), Some(ch)) = (self.api.clone(), self.current.clone()) else {
                     return Task::none();
                 };
-                self.input.clear();
+                self.input = text_editor::Content::new();
                 let mut content = content;
                 if self.on("text_replace") {
                     content = plugins::text_replace(&content, self.setting("text_replace"));
@@ -1877,6 +1937,7 @@ impl App {
                     content = nitro::rewrite(&content, &self.emojis);
                 }
                 if let Some(edit_id) = self.editing.take() {
+                    self.restore_draft(&ch.id);
                     return Task::perform(
                         async move {
                             api.edit_message(&ch.id, &edit_id, &content)
@@ -1945,25 +2006,44 @@ impl App {
             }
             Msg::PickFiles => {
                 #[cfg(windows)]
-                return Task::perform(
-                    async {
-                        rfd::AsyncFileDialog::new()
-                            .set_title("Upload a file")
-                            .pick_files()
-                            .await
-                            .map(|v| v.into_iter().map(|f| f.path().to_path_buf()).collect())
-                            .unwrap_or_default()
-                    },
-                    Msg::FilesPicked,
-                );
+                {
+                    let Some(channel) = self.current.as_ref() else {
+                        return Task::none();
+                    };
+                    let channel_id = channel.id.clone();
+                    return Task::perform(
+                        async move {
+                            let paths = rfd::AsyncFileDialog::new()
+                                .set_title("Upload a file")
+                                .pick_files()
+                                .await
+                                .map(|files| {
+                                    files.into_iter().map(|file| file.path().to_path_buf()).collect()
+                                })
+                                .unwrap_or_default();
+                            (channel_id, paths)
+                        },
+                        |(id, paths)| Msg::FilesPicked(id, paths),
+                    );
+                }
                 #[cfg(not(windows))]
                 {
                     self.chat_error = Some("File picker is Windows-only here: drag files onto the window instead.".into());
                 }
             }
-            Msg::FilesPicked(paths) => {
-                for p in paths {
-                    self.stage(p);
+            Msg::FilesPicked(id, paths) => {
+                if self.phase != Phase::Ready || paths.is_empty() {
+                    return Task::none();
+                }
+                let files = if self.editing.is_none()
+                    && self.current.as_ref().is_some_and(|channel| channel.id == id)
+                {
+                    &mut self.staged
+                } else {
+                    &mut self.drafts.entry(id).or_default().staged
+                };
+                for path in paths {
+                    Self::stage_in(files, path);
                 }
             }
             Msg::FileDropped(p) => {
@@ -2504,23 +2584,25 @@ impl App {
             Msg::ReplyTo(ch, id) => {
                 self.popup = None;
                 if let Some(m) = self.messages.get(&ch).and_then(|l| l.iter().find(|m| m.id == id)) {
-                    self.reply_to = Some((id, m.author.display().to_string()));
-                    self.editing = None;
+                    let author = m.author.display().to_owned();
+                    self.cancel_edit();
+                    self.reply_to = Some((id, author));
                 }
             }
             Msg::CancelReply => self.reply_to = None,
             Msg::EditStart(ch, id) => {
                 self.popup = None;
                 if let Some(m) = self.messages.get(&ch).and_then(|l| l.iter().find(|m| m.id == id)) {
-                    self.input = m.content.clone();
+                    let content = m.content.clone();
+                    if self.editing.is_none() {
+                        self.stash_draft();
+                    }
+                    self.set_composer_text(&content);
                     self.editing = Some(id);
                     self.reply_to = None;
                 }
             }
-            Msg::CancelEdit => {
-                self.editing = None;
-                self.input.clear();
-            }
+            Msg::CancelEdit => self.cancel_edit(),
             Msg::DeleteMsg(ch, id) => {
                 self.popup = None;
                 if let Some(api) = self.api.clone() {
@@ -2570,8 +2652,11 @@ impl App {
                 Ok(()) => {
                     self.dms.retain(|c| c.id != id);
                     self.mark_read(&id);
+                    self.drafts.remove(&id);
                     if self.current.as_ref().is_some_and(|c| c.id == id) {
                         self.current = None;
+                        self.editing = None;
+                        self.restore_draft(&id);
                         self.message_search = None;
                         self.show_friends = true;
                     }
@@ -4176,18 +4261,32 @@ impl App {
             .padding([0, 10])
             .on_press(Msg::PickFiles)
             .style(|_, _| button::Style::default());
-        let field = text_input(&placeholder, &self.input)
-            .on_input(Msg::InputChanged)
-            .on_submit(Msg::Send)
-            .padding([10, 2])
+        let draft_text = self.input.text();
+        let field = text_editor(&self.input)
+            .placeholder(placeholder)
+            .on_action(Msg::ComposerAction)
+            .key_binding(|press| {
+                use iced::keyboard::{Key, key::Named};
+                if matches!(&press.key, Key::Named(Named::Enter)) && press.modifiers.is_empty() {
+                    Some(text_editor::Binding::Custom(Msg::Send))
+                } else {
+                    text_editor::Binding::from_key_press(press)
+                }
+            })
+            .min_height(32.0)
+            .max_height(160.0)
+            .padding([8, 2])
             .size(ts(CHAT_TEXT_SIZE))
-            .style(move |theme, state| text_input::Style {
+            .style(move |_, _| text_editor::Style {
                 background: Background::Color(Color::TRANSPARENT),
-                ..input_style(p)(theme, state)
+                border: Border::default(),
+                placeholder: p.muted,
+                value: p.text,
+                selection: Color { a: 0.4, ..p.accent },
             });
         let can_send = self.api.is_some()
             && !self.uploading
-            && (!self.input.trim().is_empty()
+            && (!draft_text.trim().is_empty()
                 || (!self.staged.is_empty() && self.editing.is_none()));
         let send = button(
             text(if self.editing.is_some() { "Save" } else { "Send" })
@@ -4310,7 +4409,7 @@ impl App {
         if self.editing.is_some() {
             col = col.push(self.input_bar("Editing message".into(), Msg::CancelEdit));
         }
-        if let Some((_, query)) = trailing_mention_query(&self.input) {
+        if let Some((_, query)) = trailing_mention_query(&draft_text) {
             let candidates = self.mention_candidates(ch, query);
             if !candidates.is_empty() {
                 let mut suggestions = Column::new().spacing(2);
@@ -6974,20 +7073,43 @@ mod tests {
         let author = &mut app.messages.get_mut("c1").unwrap()[0].author;
         author.id = "42".into();
         author.username = "example".into();
-        app.input = "Hello @EXA".into();
+        app.set_composer_text("Hello @EXA");
 
         let _ = app.update(Msg::InsertUserMention("7".into()));
-        assert_eq!(app.input, "Hello @EXA");
+        assert_eq!(app.input.text(), "Hello @EXA");
         let _ = app.update(Msg::InsertUserMention("42".into()));
-        assert_eq!(app.input, "Hello <@42> ");
+        assert_eq!(app.input.text(), "Hello <@42> ");
+    }
+
+    #[test]
+    fn channel_drafts_keep_newlines_and_reply_state_when_switching() {
+        let mut app = app_with_messages(1..=1);
+        app.set_composer_text("First line\nSecond line");
+        app.reply_to = Some(("42".into(), "Test".into()));
+        let _ = app.update(Msg::SelectChannel(ch("c2", 0, "other", None, 0)));
+        assert!(app.input.is_empty());
+        app.set_composer_text("Other draft");
+        let _ = app.update(Msg::SelectChannel(ch("c1", 0, "general", None, 0)));
+        assert_eq!(app.input.text(), "First line\nSecond line");
+        assert_eq!(app.reply_to.as_ref().map(|reply| reply.0.as_str()), Some("42"));
+    }
+
+    #[test]
+    fn cancelling_an_edit_restores_the_unsent_draft() {
+        let mut app = app_with_messages(1..=1);
+        app.set_composer_text("Unsent text");
+        let _ = app.update(Msg::EditStart("c1".into(), "1".into()));
+        assert_eq!(app.input.text(), "m1");
+        let _ = app.update(Msg::CancelEdit);
+        assert_eq!(app.input.text(), "Unsent text");
     }
 
     #[test]
     fn composer_picker_appends_emoji_to_the_current_draft() {
         let mut app = app_with_messages(1..=1);
-        app.input = "Hello ".into();
+        app.set_composer_text("Hello ");
         let _ = app.update(Msg::InsertComposerEmoji("👋".into()));
-        assert_eq!(app.input, "Hello 👋");
+        assert_eq!(app.input.text(), "Hello 👋");
     }
 
     #[test]
