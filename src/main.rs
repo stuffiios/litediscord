@@ -255,6 +255,7 @@ struct Popup {
 #[derive(Debug, Clone)]
 struct ProfileView {
     user: User,
+    in_sidebar: bool,
     data: Option<model::Profile>,
     error: Option<String>,
 }
@@ -415,6 +416,7 @@ enum Msg {
     DmClosed(String, Result<(), String>),
     MarkRead(String),
     OpenProfile(User),
+    ToggleDmProfile,
     ProfileLoaded(String, Result<model::Profile, String>),
     CloseProfile,
     RemoveFriend(String),
@@ -1080,7 +1082,7 @@ impl App {
                     connections: vec![("spotify".into(), "luna".into())],
                     ..Default::default()
                 };
-                self.profile = Some(ProfileView { user: u, data: Some(data), error: None });
+                self.profile = Some(ProfileView { user: u, in_sidebar: false, data: Some(data), error: None });
             }
             "pending" => {
                 self.enabled.insert("platform_indicators".into());
@@ -1845,6 +1847,7 @@ impl App {
                 self.guilds.clear();
                 self.channels.clear();
                 self.dms.clear();
+                self.profile = None;
                 self.emoji_guilds.clear();
                 self.guild_emojis.clear();
                 self.emojis.clear();
@@ -1871,11 +1874,13 @@ impl App {
             }
 
             Msg::SelectHome | Msg::ShowFriends => {
+                self.close_dm_profile();
                 self.settings_open = false;
                 self.section = Section::Home;
                 self.show_friends = true;
             }
             Msg::SelectGuild(id) => {
+                self.close_dm_profile();
                 self.settings_open = false;
                 self.section = Section::Guild(id.clone());
                 let mut tasks = Vec::new();
@@ -1934,6 +1939,7 @@ impl App {
                 self.show_friends = false;
                 self.mark_read(&ch.id);
                 if self.current.as_ref().is_none_or(|current| current.id != ch.id) {
+                    self.close_dm_profile();
                     self.message_search = None;
                     self.pins = None;
                     if self.editing.take().is_none() {
@@ -2910,6 +2916,7 @@ impl App {
                     self.pending_sends.remove(&id);
                     self.failed_sends.remove(&id);
                     if self.current.as_ref().is_some_and(|c| c.id == id) {
+                        self.close_dm_profile();
                         self.current = None;
                         self.editing = None;
                         self.restore_draft(&id);
@@ -2924,22 +2931,16 @@ impl App {
                 self.popup = None;
                 self.mark_read(&id);
             }
-            Msg::OpenProfile(user) => {
-                self.popup = None;
-                let id = user.id.clone();
-                let avatar = user.avatar_url();
-                self.profile = Some(ProfileView { user, data: None, error: None });
-                let mut tasks = vec![self.want_images(vec![avatar.replace("size=64", "size=128")])];
-                if let Some(api) = self.api.clone() {
-                    tasks.push(Task::perform(
-                        async move {
-                            let r = api.profile(&id).await.map_err(|e| e.to_string());
-                            (id, r)
-                        },
-                        |(i, r)| Msg::ProfileLoaded(i, r),
-                    ));
+            Msg::OpenProfile(user) => return self.open_profile(user, false),
+            Msg::ToggleDmProfile => {
+                if self.profile.as_ref().is_some_and(|profile| profile.in_sidebar) {
+                    self.profile = None;
+                } else if let Some(user) = self.current.as_ref()
+                    .filter(|channel| channel.is_dm() && channel.recipients.len() == 1)
+                    .map(|channel| channel.recipients[0].clone())
+                {
+                    return self.open_profile(user, true);
                 }
-                return Task::batch(tasks);
             }
             Msg::ProfileLoaded(id, r) => {
                 let mut urls = Vec::new();
@@ -3167,7 +3168,9 @@ impl App {
                     && !(self.section == Section::Home && self.show_friends)
                     && self.switcher.is_none()
                     && self.viewer.is_none()
-                    && self.profile.is_none()
+                    && self.profile.as_ref().is_none_or(|profile| {
+                        profile.in_sidebar && self.room_for_right_panel()
+                    })
                 {
                     self.popup = None;
                     self.pins = None;
@@ -3328,7 +3331,9 @@ impl App {
                 .into();
                 let mut layers = vec![base];
                 if let Some(pv) = &self.profile {
-                    layers.push(self.profile_layer(pv));
+                    if !pv.in_sidebar || (!self.settings_open && !self.room_for_right_panel()) {
+                        layers.push(self.profile_layer(pv));
+                    }
                 }
                 if let Some(pop) = &self.popup {
                     layers.push(self.popup_layer(pop));
@@ -4360,11 +4365,43 @@ impl App {
         .into()
     }
 
+    fn open_profile(&mut self, user: User, in_sidebar: bool) -> Task<Msg> {
+        self.popup = None;
+        if let Some(profile) = self.profile.as_mut().filter(|profile| profile.user.id == user.id) {
+            profile.in_sidebar = in_sidebar;
+            return Task::none();
+        }
+        let id = user.id.clone();
+        let avatar = user.avatar_url();
+        self.profile = Some(ProfileView { user, in_sidebar, data: None, error: None });
+        let avatars = self.want_images(vec![avatar.clone(), avatar.replace("size=64", "size=128")]);
+        let Some(api) = self.api.clone() else { return avatars };
+        let profile = Task::perform(
+            async move {
+                let result = api.profile(&id).await.map_err(|error| error.to_string());
+                (id, result)
+            },
+            |(id, result)| Msg::ProfileLoaded(id, result),
+        );
+        Task::batch([avatars, profile])
+    }
+
+    fn close_dm_profile(&mut self) {
+        if self.profile.as_ref().is_some_and(|profile| profile.in_sidebar) {
+            self.profile = None;
+        }
+    }
+
     fn chat(&self) -> Element<'_, Msg> {
         let guild = match &self.section {
             Section::Guild(g) if self.current.as_ref().is_some_and(|c| !c.is_dm()) => Some(g.clone()),
             _ => None,
         };
+        if self.room_for_right_panel() {
+            if let Some(profile) = self.profile.as_ref().filter(|profile| profile.in_sidebar) {
+                return row![self.chat_column(), self.divider(Panel::Right), self.dm_profile_panel(profile)].into();
+            }
+        }
         match guild {
             Some(g) if self.show_members && self.room_for_right_panel() => row![
                 self.chat_column(),
@@ -4474,9 +4511,10 @@ impl App {
                 }
             }
             if ch.recipients.len() == 1 {
+                let profile_open = self.profile.as_ref().is_some_and(|profile| profile.in_sidebar);
                 head_row = head_row.push(self.chat_header_action(
-                    icons::Icon::Person, "View profile", false,
-                    Some(Msg::OpenProfile(ch.recipients[0].clone())),
+                    icons::Icon::Person, if profile_open { "Close profile" } else { "View profile" },
+                    profile_open, Some(Msg::ToggleDmProfile),
                 ));
             }
         }
@@ -5063,12 +5101,30 @@ impl App {
         self.inline_preview(url, width, height)
     }
 
+    fn message_user_name(&self, message: &Message, id: &str) -> Option<String> {
+        let members = match &self.section {
+            Section::Guild(guild) => self.member_lists.get(guild),
+            Section::Home => None,
+        };
+        message.mentions.iter()
+            .chain(self.me.iter())
+            .chain(std::iter::once(&message.author))
+            .find(|user| user.id == id)
+            .map(|user| user.display().to_owned())
+            .or_else(|| members.into_iter().flatten().flatten().find_map(|item| match item {
+                ListItem::Member(member) if member.user.id == id =>
+                    Some(member.nick.as_deref().unwrap_or_else(|| member.user.display()).to_owned()),
+                _ => None,
+            }))
+            .or_else(|| self.messages.get(&message.channel_id).into_iter().flatten().rev()
+                .find(|other| other.author.id == id).map(|other| other.author.display().to_owned()))
+    }
+
     fn embed_markdown(&self, content: &str, message: &Message) -> Element<'static, Msg> {
         let p = self.palette;
         let content = markdown::resolve_tokens(
             content,
-            |id| message.mentions.iter().find(|user| user.id == id)
-                .map(|user| user.display().to_owned()),
+            |id| self.message_user_name(message, id),
             |id| self.channels.values().flatten().find(|channel| channel.id == id)
                 .and_then(|channel| channel.name.clone()),
         );
@@ -5219,21 +5275,9 @@ impl App {
             content_lines.push(line);
         }
 
-        let mentioned = &m.mentions;
         let content = markdown::resolve_tokens(
             &content_lines.join("\n"),
-            |id| {
-                mentioned
-                    .iter()
-                    .find(|u| u.id == id)
-                    .map(|u| u.display().to_string())
-                    .or_else(|| {
-                        self.me
-                            .as_ref()
-                            .filter(|u| u.id == id)
-                            .map(|u| u.display().to_string())
-                    })
-            },
+            |id| self.message_user_name(m, id),
             |id| {
                 self.channels
                     .values()
@@ -5313,6 +5357,13 @@ impl App {
             for glyph in emoji {
                 icons = icons.push(self.emoji_el(&glyph, ts(LARGE_EMOJI_SIZE)));
             }
+            body = body.push(icons);
+        } else if let Some(emojis) = (m.attachments.is_empty() && m.embeds.is_empty())
+            .then(|| markdown::standalone_custom_emojis(&content)).flatten()
+        {
+            let icons = emojis.iter().fold(row![].spacing(5), |icons, emoji| {
+                icons.push(self.custom_emoji(&emoji.id, &emoji.name, ts(LARGE_EMOJI_SIZE)))
+            });
             body = body.push(icons);
         } else {
             for block in markdown::parse(&content) {
@@ -6975,6 +7026,58 @@ impl App {
         .into()
     }
 
+    fn dm_profile_panel<'a>(&'a self, profile: &'a ProfileView) -> Element<'a, Msg> {
+        let p = self.palette;
+        let user = &profile.user;
+        let banner = profile.data.as_ref().and_then(|data| data.banner_url.as_ref())
+            .and_then(|url| self.images.get(url));
+        let cover: Element<'a, Msg> = if let Some(image_handle) = banner {
+            image(image_handle.clone()).width(Length::Fill).height(92)
+                .content_fit(iced::ContentFit::Cover).into()
+        } else {
+            let tint = profile.data.as_ref().and_then(|data| data.accent).map_or(p.selected, |accent| {
+                Color::from_rgb8((accent >> 16) as u8, (accent >> 8) as u8, accent as u8)
+            });
+            container(Space::new()).width(Length::Fill).height(92).style(bg(tint)).into()
+        };
+        let status = self.presence.get(&user.id).map_or("offline", |presence| presence.status.as_str());
+        let info = column![
+            row![
+                self.status_avatar(user, 48.0, status, p.panel),
+                column![
+                    text(user.display()).size(ts(18.0)).font(bold()).color(p.header),
+                    text(user.username.as_str()).size(ts(13.0)).color(p.muted),
+                ].spacing(2),
+            ].spacing(10).align_y(Alignment::Center),
+        ].spacing(10);
+        let mut info = info;
+        if let Some(date) = model::created_at(&user.id) {
+            info = info.push(column![
+                text("Member since").size(ts(12.0)).font(bold()).color(p.muted),
+                text(date.format("%b %-d, %Y").to_string()).size(ts(14.0)).color(p.text),
+            ].spacing(3));
+        }
+        if let Some(data) = &profile.data {
+            if !data.bio.trim().is_empty() {
+                info = info.push(text(data.bio.as_str()).size(ts(13.0)).color(p.text));
+            }
+            if !data.mutual_servers.is_empty() {
+                info = info.push(text(format!("Mutual servers · {}", data.mutual_servers.len()))
+                    .size(ts(13.0)).color(p.muted));
+            }
+        }
+        let controls = row![
+            button(text("Full profile").size(ts(13.0)).color(p.text))
+                .on_press(Msg::OpenProfile(user.clone())).padding([6, 8])
+                .style(self.sidebar_button_style(false, p.text)),
+            Space::new().width(Length::Fill),
+            self.chat_header_action(icons::Icon::Close, "Close profile", false, Some(Msg::CloseProfile)),
+        ].align_y(Alignment::Center);
+        let contents = column![cover, info.padding(12), controls.padding([3, 10])].spacing(4);
+        container(scrollable(contents).height(Length::Fill))
+            .width(Length::Fixed(self.right_w)).height(Length::Fill).style(bg(p.panel)).into()
+    }
+
     fn profile_layer<'a>(&'a self, pv: &'a ProfileView) -> Element<'a, Msg> {
         let p = self.palette;
         let u = &pv.user;
@@ -7651,6 +7754,15 @@ mod tests {
         app.messages
             .insert("c1".into(), ids.map(|i| msg(i, &format!("m{i}"))).collect());
         app
+    }
+
+    #[test]
+    fn embed_mentions_can_resolve_the_signed_in_user_without_a_mentions_array() {
+        let mut app = app_with_messages(1..=1);
+        app.me = Some(serde_json::from_value(serde_json::json!({
+            "id": "42", "username": "username", "global_name": "Owner"
+        })).unwrap());
+        assert_eq!(app.message_user_name(&app.messages["c1"][0], "42").as_deref(), Some("Owner"));
     }
 
     #[test]

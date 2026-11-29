@@ -301,7 +301,9 @@ impl Api {
             atts.push(serde_json::json!({ "id": i, "filename": name }));
             form = form.part(
                 format!("files[{i}]"),
-                reqwest::multipart::Part::bytes(bytes).file_name(name),
+                reqwest::multipart::Part::bytes(bytes)
+                    .mime_str(attachment_content_type(&name))?
+                    .file_name(name),
             );
         }
         payload["attachments"] = serde_json::Value::Array(atts);
@@ -316,6 +318,24 @@ impl Api {
             .await
             .context("network error")?;
         Self::decode(resp).await
+    }
+}
+
+fn attachment_content_type(filename: &str) -> &'static str {
+    let Some((_, extension)) = filename.rsplit_once('.') else { return "application/octet-stream" };
+    match extension.to_ascii_lowercase().as_str() {
+        "png" => "image/png",
+        "gif" => "image/gif",
+        "jpg" | "jpeg" => "image/jpeg",
+        "webp" => "image/webp",
+        "avif" => "image/avif",
+        "mp4" | "m4v" => "video/mp4",
+        "webm" => "video/webm",
+        "mov" => "video/quicktime",
+        "mp3" => "audio/mpeg",
+        "wav" => "audio/wav",
+        "pdf" => "application/pdf",
+        _ => "application/octet-stream",
     }
 }
 
@@ -381,6 +401,14 @@ pub async fn fetch_bytes(url: &str) -> Option<Vec<u8>> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn uploads_preserve_common_media_types() {
+        assert_eq!(attachment_content_type("shot.PNG"), "image/png");
+        assert_eq!(attachment_content_type("clip.mp4"), "video/mp4");
+        assert_eq!(attachment_content_type("loop.gif"), "image/gif");
+        assert_eq!(attachment_content_type("file.abc"), "application/octet-stream");
+    }
 
     #[test]
     fn validates_discord_retry_delay() {

@@ -138,6 +138,8 @@ pub fn parse(src: &str) -> Vec<Block> {
 }
 
 fn is_underscore_spacer(line: &str) -> bool {
+    let line = line.trim_end();
+    let line = line.strip_suffix('\\').unwrap_or(line);
     let mut parts = line.split_whitespace();
     let is_marker = |part: &str| matches!(part, "_" | r"\_");
     parts.next().is_some_and(is_marker)
@@ -159,6 +161,20 @@ fn custom_emoji_at(text: &str) -> Option<(usize, CustomEmoji)> {
         name: name.to_owned(),
         id: id.to_owned(),
     }))
+}
+
+pub fn standalone_custom_emojis(mut text: &str) -> Option<Vec<CustomEmoji>> {
+    let mut emojis = Vec::new();
+    text = text.trim();
+    while !text.is_empty() {
+        if emojis.len() == 3 {
+            return None;
+        }
+        let (length, emoji) = custom_emoji_at(text)?;
+        emojis.push(emoji);
+        text = text[length..].trim_start();
+    }
+    (!emojis.is_empty()).then_some(emojis)
 }
 
 pub fn custom_emojis(text: &str) -> impl Iterator<Item = CustomEmoji> + '_ {
@@ -540,6 +556,8 @@ mod tests {
         assert!(code[0].custom_emoji.is_none());
         assert!(code[0].code);
         assert_eq!(custom_emojis("<:broken:x> <a:valid:456>").count(), 1);
+        assert_eq!(standalone_custom_emojis("<:one:1><a:two:2>").unwrap().len(), 2);
+        assert!(standalone_custom_emojis("<:one:1> text").is_none());
     }
 
     #[test]
