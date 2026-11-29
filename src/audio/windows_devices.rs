@@ -86,10 +86,17 @@ where
             converted.clear();
             resampler.drain(&mut converted);
             let gain = live.input_gain();
-            pending.extend(converted.iter().map(|sample| f32_to_i16(*sample * gain)));
+            if !converted.is_empty() {
+                let total = converted.iter().map(|sample| (sample * gain).clamp(-1.0, 1.0).powi(2)).sum::<f32>();
+                let level = (total / converted.len() as f32).sqrt();
+                live.mic_level.store((level * 100.0).round() as u32, Ordering::Relaxed);
+            }
+            let allowed = live.capture_allowed();
+            pending.extend(converted.iter().map(|sample| {
+                if allowed { f32_to_i16(*sample * gain) } else { 0 }
+            }));
             while pending.len() >= FRAME {
                 let frame: Vec<_> = pending.drain(..FRAME).collect();
-                live.mic_level.store((rms(&frame) * (100.0 / 32768.0)).round() as u32, Ordering::Relaxed);
                 let _ = sender.try_send(frame);
             }
         },
@@ -182,8 +189,9 @@ pub fn run_devices(
     }
 }
 
-pub fn test_device(settings: Settings, test: Test) -> Result<String, String> {
+pub fn test_device(mut settings: Settings, test: Test) -> Result<String, String> {
     let live = Arc::new(LiveSettings::default());
+    settings.input_mode = InputMode::VoiceActivation;
     live.apply(&settings);
     let report: Report = Arc::new(|_| {});
     match test {

@@ -446,13 +446,14 @@ pub async fn run(
                 if !transport_only && !encryption.ready() { continue; }
                 let (Some(k), Some(sock)) = (key.as_ref(), udp.as_ref()) else { continue };
                 let silent = ctl.muted.load(Ordering::Relaxed) || ctl.deafened.load(Ordering::Relaxed);
-                let active = !silent && frame.len() == FRAME && match ctl.audio.gate_threshold() {
-                    Some(threshold) => {
-                        vad.set_threshold(threshold);
-                        vad.update(&frame)
-                    }
-                    None => true,
-                };
+                let active = !silent && frame.len() == FRAME && ctl.audio.capture_allowed()
+                    && (ctl.audio.push_to_talk() || match ctl.audio.gate_threshold() {
+                        Some(threshold) => {
+                            vad.set_threshold(threshold);
+                            vad.update(&frame)
+                        }
+                        None => true,
+                    });
                 if active != speaking {
                     speaking = active;
                     let msg = json!({ "op": 5, "d": { "speaking": if active { 1 } else { 0 }, "delay": 0, "ssrc": ssrc }});

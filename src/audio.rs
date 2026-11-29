@@ -168,6 +168,40 @@ impl std::fmt::Display for NoiseFilter {
     }
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, serde::Serialize, serde::Deserialize)]
+pub enum InputMode {
+    #[default]
+    VoiceActivation,
+    PushToTalk,
+}
+
+impl std::fmt::Display for InputMode {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(match self {
+            Self::VoiceActivation => "Voice activation",
+            Self::PushToTalk => "Push-to-talk",
+        })
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, serde::Serialize, serde::Deserialize)]
+pub enum TalkKey {
+    F7,
+    #[default]
+    F8,
+    F9,
+}
+
+impl std::fmt::Display for TalkKey {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(match self {
+            Self::F7 => "F7",
+            Self::F8 => "F8",
+            Self::F9 => "F9",
+        })
+    }
+}
+
 #[derive(Debug, Clone, serde::Serialize, serde::Deserialize)]
 #[serde(default)]
 pub struct Settings {
@@ -177,6 +211,8 @@ pub struct Settings {
     pub output_volume: u32,
     pub noise_filter: NoiseFilter,
     pub sensitivity: u32,
+    pub input_mode: InputMode,
+    pub talk_key: TalkKey,
 }
 
 impl Default for Settings {
@@ -188,6 +224,8 @@ impl Default for Settings {
             output_volume: 100,
             noise_filter: NoiseFilter::NoiseGate,
             sensitivity: 1,
+            input_mode: InputMode::default(),
+            talk_key: TalkKey::default(),
         }
     }
 }
@@ -205,6 +243,8 @@ pub struct LiveSettings {
     input_gain: AtomicU32,
     output_gain: AtomicU32,
     gate: AtomicU32,
+    push_to_talk: AtomicBool,
+    talk_key_down: AtomicBool,
     pub mic_level: AtomicU32,
     pub speaker_level: AtomicU32,
 }
@@ -218,6 +258,19 @@ impl LiveSettings {
             NoiseFilter::NoiseGate => settings.sensitivity.clamp(1, 25),
         };
         self.gate.store(gate, Ordering::Relaxed);
+        self.push_to_talk.store(settings.input_mode == InputMode::PushToTalk, Ordering::Relaxed);
+    }
+
+    pub fn set_talk_key(&self, held: bool) {
+        self.talk_key_down.store(held, Ordering::Relaxed);
+    }
+
+    pub fn push_to_talk(&self) -> bool {
+        self.push_to_talk.load(Ordering::Relaxed)
+    }
+
+    pub fn capture_allowed(&self) -> bool {
+        !self.push_to_talk() || self.talk_key_down.load(Ordering::Relaxed)
     }
 
     pub fn gate_threshold(&self) -> Option<f32> {
@@ -290,6 +343,20 @@ mod tests {
         settings.noise_filter = NoiseFilter::None;
         live.apply(&settings);
         assert!(live.gate_threshold().is_none());
+    }
+
+    #[test]
+    fn push_to_talk_starts_closed_and_only_opens_while_held() {
+        let live = LiveSettings::default();
+        let settings = Settings { input_mode: InputMode::PushToTalk, ..Settings::default() };
+        live.apply(&settings);
+        assert!(!live.capture_allowed());
+        live.set_talk_key(true);
+        assert!(live.capture_allowed());
+        live.set_talk_key(false);
+        assert!(!live.capture_allowed());
+        live.apply(&Settings::default());
+        assert!(live.capture_allowed());
     }
 
     #[test]

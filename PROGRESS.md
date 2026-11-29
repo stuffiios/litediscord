@@ -178,3 +178,17 @@ Voice needs Discord's voice gateway, UDP audio, Opus, and Discord's end-to-end e
 - Settings → Voice lets you choose and refresh Windows devices, adjust live volume, test either device, and select a noise gate or no processing. Live calls expose input and output meters.
 - Krisp requires a commercial SDK license. Echo cancellation, push-to-talk, and video settings are still pending.
 - Windows compilation and two-way call testing pending.
+
+## Feature backlog
+
+| Priority | Feature | Next step |
+| --- | --- | --- |
+| 1 | Voice reliability | Verify Windows device tests, two-way guild and DM audio, mute and deafen, and changing devices during a call. |
+| 2 | Push-to-talk | Implemented in this draft with F7, F8, or F9 while focused. Verify release and focus loss. Global hotkeys are still pending. |
+| 3 | Voice controls and recovery | Add per-participant gain, packet diagnostics, and reconnect handling. Evaluate local noise suppression and echo cancellation. |
+| 4 | Composer | Add multiline input, Shift+Enter, per-channel drafts, and keyboard navigation for mentions. |
+| 5 | Chat tools | Add a pinned-message panel, search filters and full-history search where authorized, and thread navigation. |
+| 6 | Accessibility and testing | Improve keyboard focus and reduced motion, and add Rust tests to Windows CI alongside the EXE build. |
+| 7 | Video and screen sharing | Verify supported capture and Discord transport options before adding controls. |
+
+Settings → Voice offers push-to-talk with F8 as the default. Releasing the key or leaving the window closes the microphone gate. Mute and deafen take precedence. Windows call testing is pending.

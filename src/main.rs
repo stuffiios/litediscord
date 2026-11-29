@@ -75,6 +75,16 @@ fn load_f(a: &AtomicU32) -> f32 {
     f32::from_bits(a.load(Ordering::Relaxed))
 }
 
+fn talk_key(key: &iced::keyboard::Key) -> Option<audio::TalkKey> {
+    use iced::keyboard::{Key, key::Named};
+    match key {
+        Key::Named(Named::F7) => Some(audio::TalkKey::F7),
+        Key::Named(Named::F8) => Some(audio::TalkKey::F8),
+        Key::Named(Named::F9) => Some(audio::TalkKey::F9),
+        _ => None,
+    }
+}
+
 fn track_events(
     event: iced::Event,
     status: iced::event::Status,
@@ -82,13 +92,21 @@ fn track_events(
 ) -> Option<Msg> {
     use iced::keyboard::{Event as Key, Key as K, key::Named};
     match event {
-        iced::Event::Keyboard(Key::KeyPressed { key, modifiers, .. }) => {
+        iced::Event::Keyboard(Key::KeyPressed { key, modifiers, repeat, .. }) => {
+            if !repeat && modifiers.is_empty() {
+                if let Some(key) = talk_key(&key) {
+                    return Some(Msg::VoiceTalkKey(key, true));
+                }
+            }
             if modifiers.command() && matches!(&key, K::Character(c) if c.as_str().eq_ignore_ascii_case("k")) {
                 return Some(Msg::OpenSwitcher);
             }
             if matches!(key, K::Named(Named::Escape)) && status == iced::event::Status::Ignored {
                 return Some(Msg::Escape);
             }
+        }
+        iced::Event::Keyboard(Key::KeyReleased { key, .. }) => {
+            return talk_key(&key).map(|key| Msg::VoiceTalkKey(key, false));
         }
         iced::Event::Mouse(iced::mouse::Event::CursorMoved { position }) => {
             CURSOR_X.store(position.x.to_bits(), Ordering::Relaxed);
@@ -107,7 +125,8 @@ fn track_events(
             return Some(Msg::WindowFocused);
         }
         iced::Event::Window(iced::window::Event::Unfocused) => {
-            FOCUSED.store(false, Ordering::Relaxed)
+            FOCUSED.store(false, Ordering::Relaxed);
+            return Some(Msg::WindowUnfocused);
         }
         _ => {}
     }
@@ -252,6 +271,8 @@ enum Msg {
     #[cfg(windows)]
     WindowOpened(iced::window::Id),
     WindowFocused,
+    WindowUnfocused,
+    VoiceTalkKey(audio::TalkKey, bool),
     TokenChanged(String),
     RememberToggled(bool),
     Login,
@@ -313,6 +334,8 @@ enum Msg {
     VoiceOutputVolume(u32),
     VoiceSensitivity(u32),
     VoiceNoiseFilter(audio::NoiseFilter),
+    ChangeVoiceInputMode(audio::InputMode),
+    ChangeTalkKey(audio::TalkKey),
     TestVoiceDevice(audio::Test),
     VoiceTestFinished(Result<String, String>),
     SetTheme(String),
@@ -1221,6 +1244,15 @@ impl App {
         self.save_config();
     }
 
+    fn set_talk_key(&self, held: bool) {
+        if let Some(connection) = &self.voice_conn {
+            let active = held
+                && self.voice_settings.input_mode == audio::InputMode::PushToTalk
+                && FOCUSED.load(Ordering::Relaxed);
+            connection.control.audio.set_talk_key(active);
+        }
+    }
+
     fn apply_live_audio_settings(&mut self) {
         self.voice_settings.normalize();
         if let Some(connection) = &self.voice_conn {
@@ -1534,6 +1566,12 @@ impl App {
             Msg::WindowOpened(id) => {
                 self.window_id = Some(id);
                 return self.refresh_taskbar_badge();
+            }
+            Msg::WindowUnfocused => self.set_talk_key(false),
+            Msg::VoiceTalkKey(key, held) => {
+                if key == self.voice_settings.talk_key {
+                    self.set_talk_key(held);
+                }
             }
             Msg::WindowFocused => {
                 if self.section == Section::Home && !self.show_friends && !self.settings_open {
@@ -2637,6 +2675,17 @@ impl App {
             Msg::VoiceSensitivity(sensitivity) => {
                 self.voice_settings.sensitivity = sensitivity;
                 self.apply_live_audio_settings();
+            }
+            Msg::ChangeVoiceInputMode(mode) => {
+                self.set_talk_key(false);
+                self.voice_settings.input_mode = mode;
+                self.apply_live_audio_settings();
+                self.save_config();
+            }
+            Msg::ChangeTalkKey(key) => {
+                self.set_talk_key(false);
+                self.voice_settings.talk_key = key;
+                self.save_config();
             }
             Msg::VoiceNoiseFilter(filter) => {
                 self.voice_settings.noise_filter = filter;
@@ -5109,9 +5158,25 @@ impl App {
             controls = controls.push(detail("Device tests are available outside calls."));
             let audio = &connection.control.audio;
             controls = controls.push(detail("Live microphone level"))
-                .push(progress_bar(0.0..=100.0, audio.mic_level.load(Ordering::Relaxed) as f32).height(6));
+                .push(progress_bar(0.0..=100.0, audio.mic_level.load(Ordering::Relaxed) as f32).girth(6));
             controls = controls.push(detail("Live speaker level"))
-                .push(progress_bar(0.0..=100.0, audio.speaker_level.load(Ordering::Relaxed) as f32).height(6));
+                .push(progress_bar(0.0..=100.0, audio.speaker_level.load(Ordering::Relaxed) as f32).girth(6));
+        }
+        controls = controls
+            .push(heading("Input mode"))
+            .push(pick_list(
+                [audio::InputMode::VoiceActivation, audio::InputMode::PushToTalk],
+                Some(settings.input_mode),
+                Msg::ChangeVoiceInputMode,
+            ));
+        if settings.input_mode == audio::InputMode::PushToTalk {
+            controls = controls
+                .push(detail("Hold the selected key while LiteDiscord is focused to talk."))
+                .push(pick_list(
+                    [audio::TalkKey::F7, audio::TalkKey::F8, audio::TalkKey::F9],
+                    Some(settings.talk_key),
+                    Msg::ChangeTalkKey,
+                ));
         }
         controls = controls
             .push(heading("Background noise"))
@@ -5120,8 +5185,8 @@ impl App {
                 Some(settings.noise_filter),
                 Msg::VoiceNoiseFilter,
             ))
-            .push(detail("The noise gate turns down quiet input between words."));
-        if settings.noise_filter == audio::NoiseFilter::NoiseGate {
+            .push(detail("The noise gate filters quiet input in voice activation mode."));
+        if settings.input_mode == audio::InputMode::VoiceActivation && settings.noise_filter == audio::NoiseFilter::NoiseGate {
             controls = controls
                 .push(text(format!("Gate threshold · {}%", settings.sensitivity)).size(ts(13.0)).color(p.text))
                 .push(slider(1..=25, settings.sensitivity, Msg::VoiceSensitivity).on_release(Msg::SaveLayout));
