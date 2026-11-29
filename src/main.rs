@@ -479,6 +479,7 @@ struct App {
     voice_server: Option<(String, String, String)>,
     voice_session_id: Option<String>,
     voice_status: String,
+    voice_joined: bool,
     voice_ready: bool,
     voice_settings: audio::Settings,
     voice_devices: audio::DeviceList,
@@ -650,6 +651,7 @@ impl App {
             voice_server: None,
             voice_session_id: None,
             voice_status: String::new(),
+            voice_joined: false,
             voice_ready: false,
             voice_settings: {
                 let mut settings = cfg.voice.clone();
@@ -936,6 +938,7 @@ impl App {
                     });
                 }
                 self.mic_muted = true;
+                self.voice_joined = true;
                 self.voice_ready = true;
                 self.speaking.insert("u0".into());
             }
@@ -1229,6 +1232,7 @@ impl App {
         self.voice_conn = None;
         self.voice_server = None;
         self.voice_session_id = None;
+        self.voice_joined = false;
         self.voice_ready = false;
         self.audio_issue = None;
         self.call_roster = None;
@@ -2012,11 +2016,21 @@ impl App {
             Msg::VoiceEvent(_, e) => match e {
                 voice::VoiceEvent::Status(s) => self.voice_status = s,
                 voice::VoiceEvent::AudioIssue(issue) => self.audio_issue = issue,
+                voice::VoiceEvent::WaitingForPeer => {
+                    self.voice_joined = true;
+                    self.voice_ready = false;
+                    self.voice_status.clear();
+                }
                 voice::VoiceEvent::SettingUp(status) => {
+                    self.voice_joined = true;
                     self.voice_ready = false;
                     self.voice_status = status.into();
                 }
-                voice::VoiceEvent::Ready => self.voice_ready = true,
+                voice::VoiceEvent::Ready => {
+                    self.voice_joined = true;
+                    self.voice_ready = true;
+                    self.voice_status.clear();
+                }
                 voice::VoiceEvent::Participants(ids) => {
                     self.call_roster = Some(ids.into_iter().collect());
                 }
@@ -2194,6 +2208,7 @@ impl App {
                         let server = (id, token, endpoint);
                         if self.voice_server.as_ref() != Some(&server) {
                             self.voice_conn = None;
+                            self.voice_joined = false;
                             self.voice_ready = false;
                             self.call_roster = None;
                             self.speaking.clear();
@@ -3506,10 +3521,10 @@ impl App {
             .map(|g| g.name.clone())
             .unwrap_or_else(|| "Direct call".into());
         let info = column![
-            text(if self.voice_ready { "Voice Connected" } else { "Connecting..." })
+            text(if self.voice_joined { "Voice Connected" } else { "Connecting..." })
                 .size(ts(13.0))
                 .font(bold())
-                .color(if self.voice_ready { p.green } else { p.muted }),
+                .color(if self.voice_joined { p.green } else { p.muted }),
             text(self.audio_issue.clone().unwrap_or_else(|| {
                 if self.voice_ready || self.voice_status.is_empty() {
                     format!("{} / {}", v.channel.label(), guild)
@@ -4383,12 +4398,12 @@ impl App {
                 .clip(true);
             participants = participants.push(column![frame, label].spacing(3).align_x(Alignment::Center));
         }
-        let status = if self.voice_ready {
-            "Voice connected"
-        } else if self.voice_status.is_empty() {
-            "Connecting to voice…"
-        } else {
+        let status = if !self.voice_status.is_empty() && !self.voice_ready {
             self.voice_status.as_str()
+        } else if self.voice_joined {
+            "Voice connected"
+        } else {
+            "Connecting to voice…"
         };
         let control = |label, msg| {
             button(text(label).size(ts(13.0)).color(p.text))
@@ -4407,7 +4422,7 @@ impl App {
         .spacing(6);
         let stage = column![
             participants,
-            text(status).size(ts(13.0)).color(if self.voice_ready { p.green } else { p.muted }),
+            text(status).size(ts(13.0)).color(if self.voice_joined { p.green } else { p.muted }),
             actions,
         ]
         .spacing(8)
@@ -7108,6 +7123,16 @@ mod tests {
         assert_eq!(app.dms.len(), n - 1);
         let _ = app.update(Msg::SetStatus("dnd".into()));
         assert_eq!(app.my_status, "dnd");
+    }
+
+    #[test]
+    fn solo_voice_is_joined_before_media_keys_are_ready() {
+        let mut app = app_with_messages(1..=1);
+        let attempt = app.voice_attempt;
+        let _ = app.update(Msg::VoiceEvent(attempt, voice::VoiceEvent::WaitingForPeer));
+        assert!(app.voice_joined);
+        assert!(!app.voice_ready);
+        assert!(app.voice_status.is_empty());
     }
 
     #[test]

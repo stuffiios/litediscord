@@ -200,3 +200,7 @@ Open Voice settings from the call panel to adjust each connected person's volume
 ### Discord voice close code 4022
 
 Show that Discord ended the call and clear the terminated voice session. Try again starts a fresh join when clicked, without resuming the closed connection. Windows live verification is pending.
+
+### Solo voice connection status
+
+After voice transport is established, show Voice Connected even in an empty channel. Audio waits for DAVE media keys when another participant joins. Windows live verification is pending.

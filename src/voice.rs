@@ -44,6 +44,7 @@ pub enum VoiceEvent {
     Status(String),
     AudioIssue(Option<String>),
     SettingUp(&'static str),
+    WaitingForPeer,
     Ready,
     Participants(Vec<String>),
     Speaking { user_id: String, speaking: bool },
@@ -278,7 +279,7 @@ pub async fn run(
             match phase {
                 SetupPhase::Transport => {}
                 SetupPhase::WaitingForPeer => {
-                    let _ = ev.unbounded_send(VoiceEvent::SettingUp("Waiting for someone to join…"));
+                    let _ = ev.unbounded_send(VoiceEvent::WaitingForPeer);
                 }
                 SetupPhase::Encryption => {
                     let _ = ev.unbounded_send(VoiceEvent::SettingUp("Setting up end-to-end encryption…"));
