@@ -269,6 +269,12 @@ struct ProfileView {
     error: Option<String>,
 }
 
+#[derive(Clone, Copy, Debug)]
+enum WorkspacePanel {
+    Unread,
+    Shortcuts,
+}
+
 enum Entry {
     Item(Option<icons::Icon>, String, Msg, bool),
     Sep,
@@ -298,6 +304,7 @@ enum Msg {
 
     SelectHome,
     NavigateHistory(bool),
+    SetWorkspacePanel(Option<WorkspacePanel>),
     SelectGuild(String),
     ChannelsLoaded(String, Result<Vec<Channel>, String>),
     SelectChannel(Channel),
@@ -500,6 +507,7 @@ struct App {
     pending_unread_dms: HashSet<String>,
     section: Section,
     navigation: History,
+    workspace_panel: Option<WorkspacePanel>,
     current: Option<Channel>,
     messages: HashMap<String, Vec<Message>>,
     loading_older: HashSet<String>,
@@ -693,6 +701,7 @@ impl App {
             pending_unread_dms: HashSet::new(),
             section: Section::Home,
             navigation: History::default(),
+            workspace_panel: None,
             current: None,
             messages: HashMap::new(),
             loading_older: HashSet::new(),
@@ -1854,6 +1863,7 @@ impl App {
         };
         self.popup = None;
         self.profile = None;
+        self.workspace_panel = None;
         let task = match &route {
             Route::Friends => self.handle_message(Msg::SelectHome),
             Route::DirectMessage(id) => {
@@ -1985,6 +1995,7 @@ impl App {
                 self.channels.clear();
                 self.dms.clear();
                 self.navigation = History::default();
+                self.workspace_panel = None;
                 self.revealed_embed_spoilers.clear();
                 self.profile = None;
                 self.emoji_guilds.clear();
@@ -2013,6 +2024,10 @@ impl App {
             }
 
             Msg::NavigateHistory(forward) => return self.navigate_history(forward),
+            Msg::SetWorkspacePanel(panel) => {
+                self.popup = None;
+                self.workspace_panel = panel;
+            }
             Msg::SelectHome | Msg::ShowFriends => {
                 self.close_dm_profile();
                 self.settings_open = false;
@@ -3318,6 +3333,7 @@ impl App {
                     && !self.settings_open
                     && !(self.section == Section::Home && self.show_friends)
                     && self.switcher.is_none()
+                    && self.workspace_panel.is_none()
                     && self.viewer.is_none()
                     && self.profile.as_ref().is_none_or(|profile| {
                         profile.in_sidebar && self.room_for_right_panel()
@@ -3347,6 +3363,7 @@ impl App {
                 if self.phase == Phase::Ready {
                     self.popup = None;
                     self.profile = None;
+                    self.workspace_panel = None;
                     self.switcher = Some(String::new());
                     return iced::widget::operation::focus(iced::widget::Id::new("switcher"));
                 }
@@ -3355,6 +3372,7 @@ impl App {
             Msg::Escape => {
                 if self.viewer.take().is_none()
                     && self.switcher.take().is_none()
+                    && self.workspace_panel.take().is_none()
                     && self.popup.take().is_none()
                     && self.profile.take().is_none()
                     && !self.settings_open
@@ -3377,6 +3395,7 @@ impl App {
             }
             Msg::SwitcherGo(target) => {
                 self.switcher = None;
+                self.workspace_panel = None;
                 match target {
                     Target::Guild(g) => return self.handle_message(Msg::SelectGuild(g)),
                     Target::Channel(Some(g), c) => {
@@ -3491,6 +3510,9 @@ impl App {
                 if let Some(pop) = &self.popup {
                     layers.push(self.popup_layer(pop));
                 }
+                if let Some(panel) = self.workspace_panel {
+                    layers.push(self.workspace_panel(panel));
+                }
                 if let Some(q) = &self.switcher {
                     layers.push(self.switcher_layer(q));
                 }
@@ -3531,11 +3553,99 @@ impl App {
             history_button(false, "←", "Back (Alt+Left)"),
             history_button(true, "→", "Forward (Alt+Right)"),
             container(context).width(Length::Fill).clip(true),
+            button(text(if self.unread_channels.is_empty() { "Unread" } else { "Unread •" })
+                .size(ts(12.0)).color(p.text))
+                .padding([4, 8]).on_press(Msg::SetWorkspacePanel(Some(WorkspacePanel::Unread)))
+                .style(self.sidebar_button_style(false, p.text)),
+            button(text("Shortcuts").size(ts(12.0)).color(p.text))
+                .padding([4, 8]).on_press(Msg::SetWorkspacePanel(Some(WorkspacePanel::Shortcuts)))
+                .style(self.sidebar_button_style(false, p.text)),
             button(text("Find conversation").size(ts(12.0)).color(p.text))
                 .padding([4, 8]).on_press(Msg::OpenSwitcher)
                 .style(self.sidebar_button_style(false, p.text)),
         ].spacing(6).align_y(Alignment::Center))
         .padding([4, 10]).width(Length::Fill).style(bg(p.panel)).into()
+    }
+
+    fn unread_destinations(&self) -> Vec<(String, String, Target)> {
+        let dms = self.dms.iter().filter(|dm| self.unread_channels.contains(&dm.id)).map(|dm| {
+            (dm.label(), "Direct message".into(), Target::Channel(None, dm.clone()))
+        });
+        let channels = self.guilds.iter().flat_map(|guild| {
+            self.channels.get(&guild.id).into_iter().flatten()
+                .filter(|channel| channel.is_text() && self.unread_channels.contains(&channel.id))
+                .map(move |channel| (format!("# {}", channel.label()), guild.name.clone(),
+                    Target::Channel(Some(guild.id.clone()), channel.clone())))
+        });
+        dms.chain(channels).collect()
+    }
+
+    fn workspace_panel(&self, panel: WorkspacePanel) -> Element<'_, Msg> {
+        let p = self.palette;
+        let close = Msg::SetWorkspacePanel(None);
+        let title = match panel {
+            WorkspacePanel::Unread => "Unread conversations",
+            WorkspacePanel::Shortcuts => "Keyboard shortcuts",
+        };
+        let mut rows = Column::new().spacing(4);
+        match panel {
+            WorkspacePanel::Unread => {
+                let destinations = self.unread_destinations();
+                if destinations.is_empty() {
+                    let empty = if self.unread_channels.is_empty() {
+                        "You're caught up."
+                    } else {
+                        "Open a server to load its unread conversations."
+                    };
+                    rows = rows.push(text(empty).size(ts(14.0)).color(p.muted));
+                }
+                for (label, context, target) in destinations {
+                    rows = rows.push(button(row![
+                        text(label).size(ts(14.0)).color(p.text).width(Length::Fill),
+                        text(context).size(ts(12.0)).color(p.muted),
+                    ].spacing(8).align_y(Alignment::Center))
+                    .width(Length::Fill).padding(8).on_press(Msg::SwitcherGo(target))
+                    .style(self.sidebar_button_style(false, p.text)));
+                }
+            }
+            WorkspacePanel::Shortcuts => {
+                let primary = if cfg!(target_os = "macos") { "Cmd" } else { "Ctrl" };
+                let shortcuts = [
+                    ("Back", "Alt+Left".into()),
+                    ("Forward", "Alt+Right".into()),
+                    ("Find conversation", format!("{primary}+K")),
+                    ("Find in loaded messages", format!("{primary}+F")),
+                    ("Add a line to a message", "Shift+Enter".into()),
+                    ("Send a message", "Enter".into()),
+                    ("Dismiss this panel", "Esc".into()),
+                ];
+                for (label, key) in shortcuts {
+                    rows = rows.push(row![
+                        text(label).size(ts(14.0)).color(p.text).width(Length::Fill),
+                        text(key).size(ts(13.0)).color(p.muted),
+                    ].spacing(8).padding([5, 0]));
+                }
+            }
+        }
+        let heading = row![
+            text(title).font(bold()).size(ts(18.0)).color(p.header).width(Length::Fill),
+            self.chat_header_action(icons::Icon::Close, "Close", false, Some(close.clone())),
+        ].align_y(Alignment::Center);
+        let card = container(column![
+            heading,
+            container(scrollable(rows).height(Length::Shrink)).max_height(330),
+        ].spacing(10)).width(Length::Fill).max_width(440).padding(16)
+            .style(move |_| container::Style {
+                background: Some(Background::Color(p.panel)),
+                border: Border { color: p.selected, width: 1.0, radius: 9.0.into() },
+                ..Default::default()
+            });
+        let scrim = mouse_area(
+            container(Space::new()).width(Length::Fill).height(Length::Fill)
+                .style(bg(Color { a: 0.5, ..Color::BLACK })),
+        ).on_press(close);
+        let card = mouse_area(card).on_press(Msg::Noop);
+        stack![scrim, container(card).center(Length::Fill).padding(12)].into()
     }
 
     fn login_view(&self) -> Element<'_, Msg> {
@@ -8050,6 +8160,21 @@ mod tests {
             "id": "42", "username": "username", "global_name": "Owner"
         })).unwrap());
         assert_eq!(app.message_user_name(&app.messages["c1"][0], "42").as_deref(), Some("Owner"));
+    }
+
+    #[test]
+    fn unread_panel_lists_available_conversations_and_opening_marks_one_read() {
+        let mut app = App::new().0;
+        app.phase = Phase::Ready;
+        let dm = ch("dm1", model::CH_DM, "one", None, 0);
+        app.dms.push(dm);
+        app.unread_channels.extend(["dm1".into(), "uncached".into()]);
+        let destinations = app.unread_destinations();
+        assert_eq!(destinations.len(), 1);
+        let (_, _, target) = destinations.into_iter().next().unwrap();
+        let _ = app.update(Msg::SwitcherGo(target));
+        assert!(!app.unread_channels.contains("dm1"));
+        assert!(app.unread_channels.contains("uncached"));
     }
 
     #[test]
