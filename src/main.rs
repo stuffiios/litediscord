@@ -482,6 +482,11 @@ enum Msg {
     ToggleCallFocus,
     ToggleCallExpanded,
     ToggleCallPreview,
+    ToggleServerCallChat,
+    #[cfg(debug_assertions)]
+    ShowDemoIncomingCall(bool),
+    #[cfg(debug_assertions)]
+    AnswerDemoCall(bool),
     LeaveVoice,
     ToggleMute,
     ToggleDeafen,
@@ -656,6 +661,9 @@ struct App {
     call_focus: bool,
     call_expanded: bool,
     hide_call_preview: bool,
+    server_call_chat: bool,
+    #[cfg(debug_assertions)]
+    demo_incoming_call: bool,
     profile_notes: HashMap<String, String>,
     voice_ready: bool,
     voice_settings: audio::Settings,
@@ -851,6 +859,9 @@ impl App {
             call_focus: false,
             call_expanded: false,
             hide_call_preview: false,
+            server_call_chat: false,
+            #[cfg(debug_assertions)]
+            demo_incoming_call: false,
             profile_notes: HashMap::new(),
             voice_ready: false,
             voice_settings: {
@@ -1134,7 +1145,7 @@ impl App {
             "switcher" => {
                 self.switcher = Some("ch".into());
             }
-            "voice" => {
+            "voice" | "incoming-call" => {
                 let ch = Channel {
                     id: "vc1".into(), kind: 2, name: Some("Lounge".into()), position: Some(9),
                     parent_id: None, recipients: vec![], last_message_id: None, topic: None,
@@ -1151,6 +1162,12 @@ impl App {
                 self.voice_joined = true;
                 self.voice_ready = true;
                 self.speaking.insert("u0".into());
+                self.server_call_stage = true;
+                #[cfg(debug_assertions)]
+                if mode == "incoming-call" {
+                    self.reset_voice();
+                    self.demo_incoming_call = true;
+                }
             }
             "upload" => {
                 self.staged = vec![
@@ -1597,6 +1614,7 @@ impl App {
         self.stop_voice_transport();
         self.voice = None;
         self.server_call_stage = false;
+        self.server_call_chat = false;
         self.call_expanded = false;
         self.hide_call_preview = false;
         self.voice_retry = None;
@@ -2574,6 +2592,16 @@ impl App {
             Msg::ToggleCallFocus => self.call_focus = !self.call_focus,
             Msg::ToggleCallExpanded => self.call_expanded = !self.call_expanded,
             Msg::ToggleCallPreview => self.hide_call_preview = !self.hide_call_preview,
+            Msg::ToggleServerCallChat => self.server_call_chat = !self.server_call_chat,
+            #[cfg(debug_assertions)]
+            Msg::ShowDemoIncomingCall(visible) => self.demo_incoming_call = visible,
+            #[cfg(debug_assertions)]
+            Msg::AnswerDemoCall(accept) => {
+                self.demo_incoming_call = false;
+                if accept {
+                    self.load_demo("voice");
+                }
+            }
             Msg::ShowActiveCall => {
                 if let Some(call) = self.voice.clone() {
                     self.settings_open = false;
@@ -3637,6 +3665,10 @@ impl App {
             }
             Msg::SwitcherInput(v) => self.switcher = Some(v),
             Msg::Escape => {
+                #[cfg(debug_assertions)]
+                if self.demo_incoming_call {
+                    return self.handle_message(Msg::ShowDemoIncomingCall(false));
+                }
                 if self.viewer.take().is_none()
                     && self.switcher.take().is_none()
                     && self.workspace_panel.take().is_none()
@@ -3788,6 +3820,10 @@ impl App {
                 }
                 if let Some((url, name)) = &self.viewer {
                     layers.push(self.viewer_layer(url, name));
+                }
+                #[cfg(debug_assertions)]
+                if self.demo_incoming_call {
+                    layers.push(self.demo_incoming_layer());
                 }
                 stack(layers).into()
             }
@@ -4062,7 +4098,14 @@ impl App {
             self.settings_view()
         } else if self.server_call_stage {
             if let Some(call) = self.voice.as_ref().filter(|call| self.call_is_visible(call)) {
-                return self.call_stage(&call.channel, true);
+                let stage = self.call_stage(&call.channel, true);
+                if self.server_call_chat && self.active_channel().is_some() {
+                    return row![
+                        container(stage).width(Length::FillPortion(3)),
+                        container(self.chat_column()).width(Length::FillPortion(2)),
+                    ].height(Length::Fill).into();
+                }
+                return stage;
             }
             self.chat()
         } else if self.section == Section::Home && self.show_friends {

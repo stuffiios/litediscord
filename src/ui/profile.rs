@@ -37,6 +37,12 @@ impl App {
                 border: border::rounded(45),
                 ..Default::default()
             });
+        let face: Element<'_, Msg> = if profile.full_tab.is_none() {
+            mouse_area(face).on_press(Msg::SetProfileTab(ProfileTab::Info))
+                .interaction(iced::mouse::Interaction::Pointer).into()
+        } else {
+            face.into()
+        };
         let custom = self.presence.get(&profile.user.id)
             .and_then(|info| info.custom_status.as_deref()).filter(|status| !status.trim().is_empty());
         let mut foreground = iced::widget::row![face].spacing(8).align_y(Alignment::Center);

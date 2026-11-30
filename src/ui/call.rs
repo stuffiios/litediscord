@@ -125,6 +125,12 @@ impl App {
         if channel.is_dm() {
             header = header.push(self.call_button(if expanded { "Show chat" } else { "Expand" }, Msg::ToggleCallExpanded));
         }
+        if !channel.is_dm() && self.active_channel().is_some() {
+            header = header.push(self.call_button(
+                if self.server_call_chat { "Hide text channel" } else { "Show text channel" },
+                Msg::ToggleServerCallChat,
+            ));
+        }
         let (audio_icon, label) = if self.deafened { (icons::Icon::HeadsetOff, "Undeafen") }
             else { (icons::Icon::Headset, "Deafen") };
         let controls = iced::widget::row![
@@ -144,11 +150,28 @@ impl App {
     }
 
     pub(super) fn mini_call(&self, call: &VoiceSession) -> Element<'_, Msg> {
+        let speaker = self.voice_users.values()
+            .filter(|state| state.channel_id.as_deref() == Some(call.channel.id.as_str()))
+            .filter(|state| self.speaking.contains(&state.user_id))
+            .min_by(|left, right| left.user_id.cmp(&right.user_id));
+        let participant = speaker.and_then(|state| call.channel.recipients.iter()
+            .chain(self.friends.iter()).chain(self.me.iter()).find(|user| user.id == state.user_id))
+            .or_else(|| call.channel.recipients.first()).or(self.me.as_ref());
+        let avatar = participant.map_or_else(
+            || letter_avatar(&call.channel.id, &initials(&call.channel.label()), 32.0),
+            |user| self.avatar(user, 32.0),
+        );
+        let speaking = participant.is_some_and(|user| self.speaking.contains(&user.id));
+        let face = container(avatar).padding(2).style(move |_| container::Style {
+            border: Border { color: if speaking { CONNECTED } else { TILE }, width: 2.0, radius: 18.0.into() },
+            ..Default::default()
+        });
         let card = container(iced::widget::column![
             iced::widget::row![
+                face,
                 text(call.channel.label()).size(ts(13.0)).font(semibold()).color(INK).width(Length::Fill),
                 self.call_action(icons::Icon::Close, "Hide preview", Msg::ToggleCallPreview, 27.0, TILE),
-            ].align_y(Alignment::Center),
+            ].spacing(6).align_y(Alignment::Center),
             text(self.call_status()).size(ts(12.0)).color(INK),
             iced::widget::row![
                 self.call_button("Return to call", Msg::ShowActiveCall),
@@ -164,4 +187,32 @@ impl App {
             .align_x(iced::alignment::Horizontal::Right)
             .align_y(iced::alignment::Vertical::Bottom).padding(12).into()
     }
+    #[cfg(debug_assertions)]
+    pub(super) fn demo_incoming_layer(&self) -> Element<'_, Msg> {
+        let avatar = match self.friends.first().or(self.me.as_ref()) {
+            Some(user) => self.avatar(user, 74.0),
+            None => letter_avatar("demo", "V", 74.0),
+        };
+        let card = container(iced::widget::column![
+            avatar,
+            text("Incoming call demo").size(ts(17.0)).font(semibold()).color(INK),
+            iced::widget::row![
+                self.call_action(icons::Icon::Hangup, "Decline", Msg::AnswerDemoCall(false), 44.0, self.palette.status_dnd),
+                self.call_action(icons::Icon::Phone, "Accept", Msg::AnswerDemoCall(true), 44.0, CONNECTED),
+            ].spacing(12),
+        ].spacing(10).align_x(Alignment::Center)).padding(20).width(250)
+            .style(|_| container::Style {
+                background: Some(Background::Color(THEATER)),
+                border: border::rounded(12),
+                ..Default::default()
+            });
+        let scrim = mouse_area(container(Space::new()).width(Length::Fill).height(Length::Fill)
+            .style(bg(Color { a: 0.45, ..Color::BLACK })))
+            .on_press(Msg::ShowDemoIncomingCall(false));
+        iced::widget::stack![
+            scrim,
+            container(mouse_area(card).on_press(Msg::Noop)).center(Length::Fill),
+        ].into()
+    }
+
 }
