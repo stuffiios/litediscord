@@ -67,7 +67,9 @@ const DM_POP_DURATION: Duration = Duration::from_millis(190);
 const DIVIDER_WIDTH: f32 = 4.0;
 const CHAT_TEXT_SIZE: f32 = 14.0;
 const LARGE_EMOJI_SIZE: f32 = 52.0;
-const CHAT_LINE_HEIGHT: f32 = 1.35;
+const CHAT_LINE_HEIGHT: f32 = 1.375;
+const WORKSPACE_HEADER_HEIGHT: f32 = 48.0;
+const UI_FONT: Font = Font::with_name("Noto Sans");
 const MESSAGE_AVATAR_SIZE: f32 = 36.0;
 const MESSAGE_GAP: f32 = 12.0;
 const MESSAGE_ACTION_WIDTH: f32 = 30.0;
@@ -167,13 +169,18 @@ fn main() -> iced::Result {
         .theme(|_: &App| Theme::Dark)
         .title(|app: &App| app.window_title())
         .scale_factor(|app: &App| app.ui_scale)
+        .font(include_bytes!("../assets/fonts/NotoSans-Regular.ttf").as_slice())
+        .font(include_bytes!("../assets/fonts/NotoSans-Medium.ttf").as_slice())
+        .font(include_bytes!("../assets/fonts/NotoSans-SemiBold.ttf").as_slice())
+        .font(include_bytes!("../assets/fonts/NotoSans-Bold.ttf").as_slice())
+        .font(include_bytes!("../assets/fonts/NotoSans-Italic.ttf").as_slice())
+        .font(include_bytes!("../assets/fonts/NotoSans-BoldItalic.ttf").as_slice())
+        .default_font(UI_FONT)
         .window(iced::window::Settings {
             size: iced::Size::new(1150.0, 720.0),
             icon: iced::window::icon::from_file_data(include_bytes!("../assets/icon.png"), None).ok(),
             ..Default::default()
         });
-    #[cfg(windows)]
-    let app = app.default_font(Font::with_name("Segoe UI"));
     // Debug only: preload a font file for screenshots.
     #[cfg(debug_assertions)]
     let app = match std::env::var("DEMO_EMOJI_FONT_FILE").ok().and_then(|f| std::fs::read(f).ok()) {
@@ -273,6 +280,13 @@ struct ProfileView {
 enum WorkspacePanel {
     Unread,
     Shortcuts,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+enum AvatarRow {
+    Dock,
+    Friend(String),
+    Member(String),
 }
 
 enum Entry {
@@ -416,6 +430,7 @@ enum Msg {
     SetStatus(String),
     HoverMsg(String, bool),
     HoverDm(Option<String>),
+    HoverAvatar(AvatarRow, bool),
     React(String, String, model::Emoji, bool),
     ActionDone(Result<(), String>),
     ReplyTo(String, String),
@@ -605,6 +620,7 @@ struct App {
     popup: Option<Popup>,
     hover_msg: Option<String>,
     hover_dm: Option<String>,
+    hover_avatar: Option<AvatarRow>,
     reply_to: Option<(String, String)>,
     editing: Option<String>,
     profile: Option<ProfileView>,
@@ -802,6 +818,7 @@ impl App {
             popup: None,
             hover_msg: None,
             hover_dm: None,
+            hover_avatar: None,
             reply_to: None,
             editing: None,
             profile: None,
@@ -2912,6 +2929,13 @@ impl App {
                 }
             }
             Msg::HoverDm(id) => self.hover_dm = id,
+            Msg::HoverAvatar(row, entered) => {
+                if entered {
+                    self.hover_avatar = Some(row);
+                } else if self.hover_avatar.as_ref() == Some(&row) {
+                    self.hover_avatar = None;
+                }
+            }
             Msg::React(ch, id, emoji, add) => {
                 self.popup = None;
                 if let Some(api) = self.api.clone() {
@@ -3524,6 +3548,32 @@ impl App {
         }
     }
 
+    fn control_icon(
+        &self, icon: icons::Icon, label: &'static str, size: f32, radius: f32,
+        foreground: Color, surface: Option<Color>, action: Option<Msg>,
+    ) -> Element<'_, Msg> {
+        let p = self.palette;
+        let face = container(icons::icon(icon, 17.0, foreground)).center(Length::Fill);
+        let control = button(face)
+            .width(Length::Fixed(size))
+            .height(Length::Fixed(size))
+            .padding(0)
+            .on_press_maybe(action)
+            .style(move |_, status| button::Style {
+                background: match status {
+                    button::Status::Hovered | button::Status::Pressed => Some(p.hover),
+                    _ => surface,
+                }.map(Background::Color),
+                border: border::rounded(radius),
+                ..Default::default()
+            });
+        iced::widget::tooltip(
+            control,
+            container(text(label).size(ts(12.0)).color(p.text)).padding(5).style(bg(p.panel)),
+            iced::widget::tooltip::Position::Bottom,
+        ).into()
+    }
+
     fn navigation_bar(&self) -> Element<'_, Msg> {
         let p = self.palette;
         let context = match &self.section {
@@ -3538,28 +3588,23 @@ impl App {
                 }
             }
         };
-        let history_button = |forward, label, hint| {
+        let history_button = |forward, icon, hint| {
             let enabled = self.history_target(forward).is_some();
-            let button = button(text(label).size(ts(17.0)).color(if enabled { p.text } else { p.muted }))
-                .padding([2, 8])
-                .on_press_maybe(enabled.then_some(Msg::NavigateHistory(forward)))
-                .style(self.sidebar_button_style(false, p.text));
-            iced::widget::tooltip(button, text(hint).size(ts(12.0)).color(p.text),
-                iced::widget::tooltip::Position::Bottom)
+            self.control_icon(icon, hint, 28.0, 5.0, if enabled { p.text } else { p.muted },
+                None, enabled.then_some(Msg::NavigateHistory(forward)))
         };
-        let context = text(context).size(ts(13.0)).font(bold()).color(p.header)
+        let context = text(context).size(ts(13.0)).font(semibold()).color(p.header)
             .wrapping(iced::widget::text::Wrapping::None);
+        let unread = !self.unread_channels.is_empty();
         container(row![
-            history_button(false, "←", "Back (Alt+Left)"),
-            history_button(true, "→", "Forward (Alt+Right)"),
+            history_button(false, icons::Icon::Back, "Back (Alt+Left)"),
+            history_button(true, icons::Icon::Forward, "Forward (Alt+Right)"),
             container(context).width(Length::Fill).clip(true),
-            button(text(if self.unread_channels.is_empty() { "Unread" } else { "Unread •" })
-                .size(ts(12.0)).color(p.text))
-                .padding([4, 8]).on_press(Msg::SetWorkspacePanel(Some(WorkspacePanel::Unread)))
-                .style(self.sidebar_button_style(false, p.text)),
-            button(text("Shortcuts").size(ts(12.0)).color(p.text))
-                .padding([4, 8]).on_press(Msg::SetWorkspacePanel(Some(WorkspacePanel::Shortcuts)))
-                .style(self.sidebar_button_style(false, p.text)),
+            self.control_icon(icons::Icon::Inbox, "Unread conversations", 28.0, 5.0,
+                if unread { p.accent } else { p.muted }, None,
+                Some(Msg::SetWorkspacePanel(Some(WorkspacePanel::Unread)))),
+            self.control_icon(icons::Icon::Help, "Keyboard shortcuts", 28.0, 5.0,
+                p.muted, None, Some(Msg::SetWorkspacePanel(Some(WorkspacePanel::Shortcuts)))),
             button(text("Find conversation").size(ts(12.0)).color(p.text))
                 .padding([4, 8]).on_press(Msg::OpenSwitcher)
                 .style(self.sidebar_button_style(false, p.text)),
@@ -3833,19 +3878,20 @@ impl App {
 
     fn home_sidebar(&self) -> Element<'_, Msg> {
         let p = self.palette;
-        let search = container(
+        let search = workspace_header(
             text_input("Find or start a conversation", &self.dm_filter)
                 .on_input(Msg::DmFilter)
                 .padding([6, 8])
                 .size(ts(14.0))
                 .style(input_style(p)),
-        )
-        .padding([8, 8]);
+            p.sidebar,
+            p.rail,
+        );
 
         let sel = self.show_friends;
         let color = if sel { p.header } else { p.muted };
         let friends_btn = container(
-            button(text("Friends").size(ts(14.0)).color(color))
+            button(text("Friends").size(ts(15.0)).font(medium()).color(color))
                 .width(Length::Fill)
                 .padding([8, 10])
                 .on_press(Msg::ShowFriends)
@@ -3853,7 +3899,7 @@ impl App {
         )
         .padding([0, 8]);
 
-        let label = container(text("Direct Messages").size(ts(13.0)).color(p.muted)).padding([10, 16]);
+        let label = container(section_label("Direct messages", p.muted)).padding([10, 16]);
 
         let f = self.dm_filter.to_lowercase();
         let items: Vec<Element<'_, Msg>> = self
@@ -3890,7 +3936,7 @@ impl App {
                                 button(
                                     row![
                                         text(arrow).size(ts(11.0)).color(p.muted),
-                                        text(name).size(ts(13.0)).font(bold()).color(p.muted),
+                                        section_label(name, p.muted),
                                     ]
                                     .spacing(6)
                                     .align_y(Alignment::Center),
@@ -3917,18 +3963,7 @@ impl App {
             None => items.push(text("Loading channels...").size(ts(13.0)).color(p.muted).into()),
         }
 
-        let header = container(text(name).size(ts(16.0)).font(bold()).color(p.header))
-            .padding([14, 16])
-            .width(Length::Fill)
-            .style(move |_| container::Style {
-                background: Some(Background::Color(p.sidebar)),
-                border: Border {
-                    color: p.rail,
-                    width: 1.0,
-                    ..Border::default()
-                },
-                ..Default::default()
-            });
+        let header = workspace_header(text(name).size(ts(16.0)).font(semibold()).color(p.header), p.sidebar, p.rail);
         let list =
             scrollable(Column::with_children(items).spacing(2).padding(8)).height(Length::Fill);
         column![header, list].into()
@@ -3964,7 +3999,7 @@ impl App {
         let head = button(
             row![
                 icons::icon(icons::Icon::Speaker, 16.0, color),
-                text(c.label()).size(ts(16.0)).color(color),
+                text(c.label()).size(ts(15.0)).font(medium()).color(color),
             ]
             .spacing(8)
             .align_y(Alignment::Center),
@@ -4014,12 +4049,13 @@ impl App {
         let selected = self.current.as_ref().is_some_and(|cur| cur.id == c.id);
         let unread = self.unread_channels.contains(&c.id);
         let color = if selected || unread { p.header } else { p.muted };
-        let mut t = text(format!("# {}", c.label())).size(ts(14.0)).color(color);
+        let mut t = text(c.label()).size(ts(15.0)).font(medium()).color(color);
         if unread && !selected {
             t = t.font(bold());
         }
         mouse_area(
-            button(t)
+            button(row![icons::icon(icons::Icon::Channel, 16.0, p.muted), t]
+                .spacing(8).align_y(Alignment::Center))
                 .width(Length::Fill)
                 .padding([5, 10])
                 .on_press(Msg::SelectChannel(c.clone()))
@@ -4034,10 +4070,12 @@ impl App {
         let selected = self.current.as_ref().is_some_and(|cur| cur.id == c.id);
         let unread = self.unread_channels.contains(&c.id);
         let color = if selected || unread { p.header } else { p.muted };
-        let mut t = text(c.label()).size(ts(14.0)).color(color);
+        let mut t = text(c.label()).size(ts(15.0)).font(medium()).color(color);
         if unread && !selected {
             t = t.font(bold());
         }
+        let hovered = self.hover_dm.as_deref() == Some(c.id.as_str());
+        let surface = if selected { p.selected } else if hovered { p.hover } else { p.sidebar };
 
         let (face, subtitle): (Element<'_, Msg>, Option<String>) =
             match (c.kind == model::CH_DM, c.recipients.first()) {
@@ -4045,7 +4083,7 @@ impl App {
                     let info = self.presence.get(&u.id);
                     let status = info.map(|i| i.status.as_str()).unwrap_or("offline");
                     (
-                        self.status_avatar(u, 30.0, status, p.sidebar),
+                        self.status_avatar(u, 30.0, status, surface),
                         info.and_then(|i| i.activity.clone()),
                     )
                 }
@@ -4076,7 +4114,6 @@ impl App {
             .on_press(Msg::SelectChannel(c.clone()))
             .style(self.sidebar_button_style(selected, color));
 
-        let hovered = self.hover_dm.as_deref() == Some(c.id.as_str());
         let badge = self.mentions.get(&c.id).copied().unwrap_or(0);
         let mut layers: Vec<Element<'_, Msg>> = vec![main.into()];
         if hovered {
@@ -4116,8 +4153,8 @@ impl App {
             .into()
     }
 
-    /// Avatar with Discord's status dot in the corner.
-    fn status_avatar(&self, u: &User, size: f32, status: &str, edge: Color) -> Element<'_, Msg> {
+    /// The cutout takes the color of the surface directly behind the avatar.
+    fn status_avatar(&self, u: &User, size: f32, status: &str, surface: Color) -> Element<'_, Msg> {
         let face = self.avatar(u, size);
         let dot_color = status_color(status);
         let d = size * 0.38;
@@ -4127,8 +4164,8 @@ impl App {
             .style(move |_| container::Style {
                 background: Some(Background::Color(dot_color)),
                 border: Border {
-                    color: edge,
-                    width: 2.0,
+                    color: surface,
+                    width: 3.0,
                     radius: (d / 2.0).into(),
                 },
                 ..Default::default()
@@ -4245,7 +4282,7 @@ impl App {
         );
         container(
             container(row![info, settings, hang].spacing(6).align_y(Alignment::Center))
-                .padding(10)
+                .padding([6, 8])
                 .width(Length::Fill)
                 .style(move |_| container::Style {
                     background: Some(Background::Color(p.panel)),
@@ -4312,14 +4349,20 @@ impl App {
             .into(),
         };
 
-        let info = column![text(name).size(ts(14.0)).font(bold()).color(p.header), subtitle]
+        let info = column![
+            text(name).size(ts(15.0)).font(semibold()).color(p.header)
+                .wrapping(iced::widget::text::Wrapping::None),
+            subtitle,
+        ]
             .spacing(2)
             .width(Length::Fill);
 
         let status = if connected { self.my_status.as_str() } else { "offline" };
+        let profile_hovered = self.hover_avatar == Some(AvatarRow::Dock);
+        let surface = if profile_hovered { p.hover } else { p.panel };
         let face: Element<'_, Msg> = match &self.me {
-            Some(u) => self.status_avatar(u, 36.0, status, p.panel),
-            None => letter_avatar("0", "?", 36.0),
+            Some(u) => self.status_avatar(u, 32.0, status, surface),
+            None => letter_avatar("0", "?", 32.0),
         };
 
         let who = button(row![face, info].spacing(10).align_y(Alignment::Center))
@@ -4333,23 +4376,24 @@ impl App {
                 border: border::rounded(6),
                 ..Default::default()
             });
-        let tog = |ic: icons::Icon, off: bool, msg: Msg| {
-            button(icons::icon(ic, 18.0, if off { p.red } else { p.text }))
-                .padding(6)
-                .on_press(msg)
-                .style(move |_, st| button::Style {
-                    background: matches!(st, button::Status::Hovered).then(|| Background::Color(p.hover)),
-                    border: border::rounded(6),
-                    ..Default::default()
-                })
-        };
+        let who = mouse_area(container(who).clip(true))
+            .on_enter(Msg::HoverAvatar(AvatarRow::Dock, true))
+            .on_exit(Msg::HoverAvatar(AvatarRow::Dock, false));
         let top = row![
             who,
-            tog(if self.mic_muted { icons::Icon::MicOff } else { icons::Icon::Mic }, self.mic_muted, Msg::ToggleMute),
-            tog(if self.deafened { icons::Icon::HeadsetOff } else { icons::Icon::Headset }, self.deafened, Msg::ToggleDeafen),
-            tog(icons::Icon::Gear, false, Msg::OpenSettings),
+            self.control_icon(
+                if self.mic_muted { icons::Icon::MicOff } else { icons::Icon::Mic },
+                if self.mic_muted { "Unmute microphone" } else { "Mute microphone" },
+                32.0, 4.0, if self.mic_muted { p.red } else { p.muted }, None, Some(Msg::ToggleMute),
+            ),
+            self.control_icon(
+                if self.deafened { icons::Icon::HeadsetOff } else { icons::Icon::Headset },
+                if self.deafened { "Undeafen" } else { "Deafen" },
+                32.0, 4.0, if self.deafened { p.red } else { p.muted }, None, Some(Msg::ToggleDeafen),
+            ),
+            self.control_icon(icons::Icon::Gear, "Settings", 32.0, 4.0, p.muted, None, Some(Msg::OpenSettings)),
         ]
-        .spacing(10)
+        .spacing(3)
         .align_y(Alignment::Center);
 
         container(
@@ -4391,27 +4435,19 @@ impl App {
                 })
         };
 
-        let header = container(
+        let header = workspace_header(
             row![
-                text("Friends").size(ts(16.0)).font(bold()).color(p.header),
+                text("Friends").size(ts(16.0)).font(semibold()).color(p.header),
                 tab("Online", HomeTab::Online),
                 tab("All", HomeTab::All),
                 tab("Pending", HomeTab::Pending),
                 tab("Blocked", HomeTab::Blocked),
             ]
-            .spacing(12)
+            .spacing(8)
             .align_y(Alignment::Center),
-        )
-        .padding([12, 16])
-        .width(Length::Fill)
-        .style(move |_| container::Style {
-            border: Border {
-                color: p.rail,
-                width: 1.0,
-                ..Border::default()
-            },
-            ..Default::default()
-        });
+            p.chat,
+            p.rail,
+        );
 
         // A row without status or actions (pending requests and blocked users).
         let plain_row = |u: &User, sub: &str| -> Element<'_, Msg> {
@@ -4419,7 +4455,7 @@ impl App {
                 row![
                     self.avatar(u, 36.0),
                     column![
-                        text(u.display().to_string()).size(ts(16.0)).font(bold()).color(p.header),
+                        text(u.display().to_string()).size(ts(16.0)).font(semibold()).color(p.header),
                         text(sub.to_string()).size(ts(13.0)).color(p.muted),
                     ]
                     .spacing(1),
@@ -4435,9 +4471,7 @@ impl App {
         match self.home_tab {
             HomeTab::Pending => {
                 list = list.push(
-                    container(
-                        text(format!("Pending - {}", self.pending.len())).size(ts(13.0)).color(p.muted),
-                    )
+                    container(section_label(format!("Pending · {}", self.pending.len()), p.muted))
                     .padding([8, 0]),
                 );
                 if self.pending.is_empty() {
@@ -4456,9 +4490,7 @@ impl App {
             }
             HomeTab::Blocked => {
                 list = list.push(
-                    container(
-                        text(format!("Blocked - {}", self.blocked.len())).size(ts(13.0)).color(p.muted),
-                    )
+                    container(section_label(format!("Blocked · {}", self.blocked.len()), p.muted))
                     .padding([8, 0]),
                 );
                 if self.blocked.is_empty() {
@@ -4482,7 +4514,7 @@ impl App {
                 } else {
                     format!("All friends - {}", shown.len())
                 };
-                list = list.push(container(text(title).size(ts(13.0)).color(p.muted)).padding([8, 0]));
+                list = list.push(container(section_label(title, p.muted)).padding([8, 0]));
                 if shown.is_empty() {
                     list = list.push(
                         text(if self.friends.is_empty() {
@@ -4503,7 +4535,7 @@ impl App {
                             info.map(|i| i.status_text()).unwrap_or("Offline").to_string()
                         });
                     let mut name_row = row![
-                        text(u.display().to_string()).size(ts(16.0)).font(bold()).color(p.header),
+                        text(u.display().to_string()).size(ts(16.0)).font(semibold()).color(p.header),
                         text(u.username.clone()).size(ts(13.0)).color(p.muted),
                     ]
                     .spacing(8)
@@ -4513,31 +4545,31 @@ impl App {
                             name_row = name_row.push(ic);
                         }
                     }
-                    let content = row![
-                        self.status_avatar(u, 36.0, status, p.chat),
+                    let row_id = AvatarRow::Friend(u.id.clone());
+                    let surface = if self.hover_avatar.as_ref() == Some(&row_id) { p.hover } else { p.chat };
+                    let info = row![
+                        self.status_avatar(u, 36.0, status, surface),
                         column![name_row, text(sub).size(ts(13.0)).color(p.muted)]
-                            .spacing(1)
-                            .width(Length::Fill),
-                        text("Message").size(ts(13.0)).color(p.muted),
-                    ]
-                    .spacing(12)
-                    .align_y(Alignment::Center);
-                    list = list.push(
-                        mouse_area(
-                            button(content)
-                                .width(Length::Fill)
-                                .padding([10, 12])
-                                .on_press(Msg::OpenDm(u.id.clone()))
-                                .style(move |_, st| button::Style {
-                                    background: matches!(st, button::Status::Hovered)
-                                        .then(|| Background::Color(p.hover)),
-                                    text_color: p.text,
-                                    border: border::rounded(8),
-                                    ..Default::default()
-                                }),
-                        )
-                        .on_right_press(Msg::Context(Menu::User(u.clone()))),
-                    );
+                            .spacing(1).width(Length::Fill),
+                    ].spacing(10).align_y(Alignment::Center);
+                    let open_dm = Msg::OpenDm(u.id.clone());
+                    let menu = Msg::Context(Menu::User(u.clone()));
+                    let profile = button(info).width(Length::Fill).padding(0)
+                        .on_press(open_dm.clone()).style(|_, _| button::Style::default());
+                    let actions = row![
+                        profile,
+                        self.control_icon(icons::Icon::Message, "Message", 36.0, 18.0, p.text, Some(p.panel), Some(open_dm)),
+                        self.control_icon(icons::Icon::MoreVertical, "More actions", 36.0, 18.0, p.text, Some(p.panel), Some(menu.clone())),
+                    ].spacing(8).align_y(Alignment::Center);
+                    list = list.push(mouse_area(
+                        container(actions).width(Length::Fill).padding([9, 10]).style(move |_| container::Style {
+                            background: Some(Background::Color(surface)),
+                            border: border::rounded(7),
+                            ..Default::default()
+                        })
+                    ).on_enter(Msg::HoverAvatar(row_id.clone(), true))
+                     .on_exit(Msg::HoverAvatar(row_id, false))
+                     .on_right_press(menu));
                 }
             }
         }
@@ -4731,14 +4763,12 @@ impl App {
     fn chat_column(&self) -> Element<'_, Msg> {
         let p = self.palette;
         let Some(ch) = self.active_channel() else {
-            return container(
-                text(self.chat_error.as_deref().unwrap_or("Select a channel to start chatting"))
-                    .size(ts(18.0))
-                    .color(p.muted),
-            )
-            .center(Length::Fill)
-            .style(bg(p.chat))
-            .into();
+            let notice = text(self.chat_error.as_deref().unwrap_or("Select a channel to start chatting"))
+                .size(ts(16.0)).color(p.muted);
+            return container(column![
+                workspace_header(text("Conversations").size(ts(16.0)).font(semibold()).color(p.header), p.chat, p.rail),
+                container(notice).center(Length::Fill),
+            ]).width(Length::Fill).height(Length::Fill).style(bg(p.chat)).into();
         };
 
         let title = if ch.is_dm() {
@@ -4757,9 +4787,10 @@ impl App {
             }
             ch.label()
         } else {
-            title.clone()
+            head_row = head_row.push(icons::icon(icons::Icon::Channel, 19.0, p.muted));
+            ch.label()
         };
-        head_row = head_row.push(text(head_label).size(ts(16.0)).font(bold()).color(p.header));
+        head_row = head_row.push(text(head_label).size(ts(16.0)).font(semibold()).color(p.header));
         if let Some(topic) = ch.topic.as_deref().filter(|t| !t.trim().is_empty() && in_guild) {
             head_row = head_row.push(
                 container(Space::new())
@@ -4827,18 +4858,7 @@ impl App {
             icons::Icon::Search, if search_open { "Close search" } else { "Search messages" },
             search_open, Some(Msg::ToggleMessageSearch),
         ));
-        let header = container(head_row)
-            .padding([10, 14])
-            .width(Length::Fill)
-            .style(move |_| container::Style {
-                background: Some(Background::Color(p.chat)),
-                border: Border {
-                    color: p.rail,
-                    width: 1.0,
-                    ..Border::default()
-                },
-                ..Default::default()
-            });
+        let header = workspace_header(head_row, p.chat, p.rail);
 
         let needle = self.message_search.as_deref().unwrap_or("").trim().to_lowercase();
         let filtering = !needle.is_empty();
@@ -4965,6 +4985,7 @@ impl App {
             .max_height(160.0)
             .padding([8, 2])
             .size(ts(CHAT_TEXT_SIZE))
+            .line_height(iced::widget::text::LineHeight::Relative(CHAT_LINE_HEIGHT))
             .style(move |_, _| text_editor::Style {
                 background: Background::Color(Color::TRANSPARENT),
                 border: Border::default(),
@@ -5194,19 +5215,19 @@ impl App {
         } else {
             "Connecting to voice…"
         };
-        let control = |label, msg| {
-            button(text(label).size(ts(13.0)).color(p.text))
-                .padding([7, 11])
-                .on_press(msg)
-                .style(self.sidebar_button_style(true, p.text))
-        };
         let actions = row![
-            control(if self.mic_muted { "Unmute" } else { "Mute" }, Msg::ToggleMute),
-            control(if self.deafened { "Undeafen" } else { "Deafen" }, Msg::ToggleDeafen),
-            button(text("Disconnect").size(ts(13.0)).color(Color::WHITE))
-                .padding([7, 11])
-                .on_press(Msg::LeaveVoice)
-                .style(move |_, state| solid_button(p.red, state)),
+            self.control_icon(
+                if self.mic_muted { icons::Icon::MicOff } else { icons::Icon::Mic },
+                if self.mic_muted { "Unmute microphone" } else { "Mute microphone" },
+                34.0, 6.0, if self.mic_muted { p.red } else { p.text }, Some(p.selected), Some(Msg::ToggleMute),
+            ),
+            self.control_icon(
+                if self.deafened { icons::Icon::HeadsetOff } else { icons::Icon::Headset },
+                if self.deafened { "Undeafen" } else { "Deafen" },
+                34.0, 6.0, if self.deafened { p.red } else { p.text }, Some(p.selected), Some(Msg::ToggleDeafen),
+            ),
+            self.control_icon(icons::Icon::Hangup, "Disconnect", 36.0, 6.0,
+                Color::WHITE, Some(p.red), Some(Msg::LeaveVoice)),
         ]
         .spacing(6);
         let stage = column![
@@ -5339,7 +5360,7 @@ impl App {
                 pieces.into_iter().map(move |(piece, is_emoji)| (s, piece, is_emoji))
             })
             .map(|(s, piece, is_emoji)| {
-                let mut f = Font::DEFAULT;
+                let mut f = UI_FONT;
                 if s.style.bold {
                     f.weight = Weight::Bold;
                 }
@@ -5685,8 +5706,8 @@ impl App {
             let mut head = row![
                 mouse_area(
                     text(m.author.display().to_string())
-                        .size(ts(14.0))
-                        .font(Font { weight: Weight::Semibold, ..Font::DEFAULT })
+                        .size(ts(16.0))
+                        .font(semibold())
                         .color(p.header)
                 )
                 .on_press(Msg::OpenProfile(m.author.clone()))
@@ -6077,9 +6098,9 @@ impl App {
                 })
         };
 
-        let header = container(
+        let header = workspace_header(
             row![
-                text("Settings").size(ts(18.0)).font(bold()).color(p.header),
+                text("Settings").size(ts(16.0)).font(semibold()).color(p.header),
                 Space::new().width(Length::Fill),
                 button(text("Close").size(ts(13.0)).color(Color::WHITE))
                     .padding([6, 14])
@@ -6087,17 +6108,9 @@ impl App {
                     .style(move |_, s| solid_button(p.accent, s)),
             ]
             .align_y(Alignment::Center),
-        )
-        .padding([12, 16])
-        .width(Length::Fill)
-        .style(move |_| container::Style {
-            border: Border {
-                color: p.rail,
-                width: 1.0,
-                ..Border::default()
-            },
-            ..Default::default()
-        });
+            p.chat,
+            p.rail,
+        );
 
         let tabs = row![
             tab_btn("Appearance", SettingsTab::Appearance),
@@ -6610,10 +6623,7 @@ impl App {
                             };
                             col = col.push(
                                 container(
-                                    text(format!("{} - {count}", name.to_uppercase()))
-                                        .size(ts(11.0))
-                                        .font(bold())
-                                        .color(p.muted),
+                                    section_label(format!("{name} · {count}"), p.muted),
                                 )
                                 .padding(iced::Padding {
                                     top: 14.0,
@@ -6628,7 +6638,10 @@ impl App {
                 }
             }
         }
-        container(scrollable(col).height(Length::Fill))
+        container(column![
+            workspace_header(text("Members").size(ts(16.0)).font(semibold()).color(p.header), p.sidebar, p.rail),
+            scrollable(col).height(Length::Fill),
+        ])
             .width(Length::Fixed(self.right_w))
             .height(Length::Fill)
             .style(bg(p.sidebar))
@@ -6654,7 +6667,7 @@ impl App {
         if offline {
             name_color = Color { a: 0.45, ..name_color };
         }
-        let mut line = row![text(name).size(ts(15.0)).color(name_color)]
+        let mut line = row![text(name).size(ts(15.0)).font(medium()).color(name_color)]
             .spacing(6)
             .align_y(Alignment::Center);
         if self.on("force_owner_crown") && self.owners.get(guild).is_some_and(|o| *o == m.user.id) {
@@ -6669,7 +6682,9 @@ impl App {
         if let Some(a) = &m.info.activity {
             names = names.push(text(a.clone()).size(ts(12.0)).color(p.muted));
         }
-        let face = self.status_avatar(&m.user, 32.0, &m.info.status, p.sidebar);
+        let row_id = AvatarRow::Member(m.user.id.clone());
+        let surface = if self.hover_avatar.as_ref() == Some(&row_id) { p.hover } else { p.sidebar };
+        let face = self.status_avatar(&m.user, 32.0, &m.info.status, surface);
         let face: Element<'a, Msg> = if offline {
             container(face).style(|_| container::Style::default()).into()
         } else {
@@ -6688,6 +6703,8 @@ impl App {
                     ..Default::default()
                 }),
         )
+        .on_enter(Msg::HoverAvatar(row_id.clone(), true))
+        .on_exit(Msg::HoverAvatar(row_id, false))
         .on_right_press(Msg::Context(Menu::User(m.user.clone())))
         .into()
     }
@@ -7470,8 +7487,10 @@ impl App {
             self.chat_header_action(icons::Icon::Close, "Close profile", false, Some(Msg::CloseProfile)),
         ].align_y(Alignment::Center);
         let contents = column![cover, info.padding(12), controls.padding([3, 10])].spacing(4);
-        container(scrollable(contents).height(Length::Fill))
-            .width(Length::Fixed(self.right_w)).height(Length::Fill).style(bg(p.panel)).into()
+        container(column![
+            workspace_header(text("Profile").size(ts(16.0)).font(semibold()).color(p.header), p.panel, p.rail),
+            scrollable(contents).height(Length::Fill),
+        ]).width(Length::Fixed(self.right_w)).height(Length::Fill).style(bg(p.panel)).into()
     }
 
     fn profile_layer<'a>(&'a self, pv: &'a ProfileView) -> Element<'a, Msg> {
@@ -7690,10 +7709,32 @@ async fn bootstrap(api: Api) -> Result<Bootstrap, String> {
 // ---- view helpers ------------------------------------------------------------------
 
 fn bold() -> Font {
-    Font {
-        weight: Weight::Bold,
-        ..Font::DEFAULT
-    }
+    Font { weight: Weight::Bold, ..UI_FONT }
+}
+
+fn semibold() -> Font {
+    Font { weight: Weight::Semibold, ..UI_FONT }
+}
+
+fn medium() -> Font {
+    Font { weight: Weight::Medium, ..UI_FONT }
+}
+
+fn section_label<'a>(label: impl AsRef<str>, color: Color) -> iced::widget::Text<'a> {
+    text(label.as_ref().to_uppercase()).size(ts(12.0)).font(bold()).color(color)
+}
+
+fn workspace_header<'a>(
+    content: impl Into<Element<'a, Msg>>, surface: Color, divider: Color,
+) -> Element<'a, Msg> {
+    container(column![
+        container(content)
+            .width(Length::Fill)
+            .center_y(Length::Fixed(WORKSPACE_HEADER_HEIGHT - 1.0))
+            .padding([0, 12])
+            .clip(true),
+        container(Space::new()).width(Length::Fill).height(1).style(bg(divider)),
+    ]).width(Length::Fill).style(bg(surface)).into()
 }
 
 /// Colored lettered square used when an app has no icon we could find.
