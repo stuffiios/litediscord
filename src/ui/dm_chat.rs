@@ -364,7 +364,11 @@ impl App {
 
         let mut col = Column::new().push(header);
         if ch.is_dm() && self.voice.as_ref().is_some_and(|call| call.channel.id == ch.id) {
-            col = col.push(self.dm_call_panel(ch));
+            if self.call_expanded {
+                return col.push(self.call_stage(ch, true)).width(Length::Fill)
+                    .height(Length::Fill).into();
+            }
+            col = col.push(self.call_stage(ch, false));
         }
         if let Some(query) = &self.message_search {
             let mut controls = iced::widget::row![].spacing(8).align_y(Alignment::Center);

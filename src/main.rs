@@ -18,6 +18,8 @@ mod embed;
 mod dm_chat;
 #[path = "ui/profile.rs"]
 mod profile;
+#[path = "ui/call.rs"]
+mod call;
 mod markdown;
 mod model;
 mod navigation;
@@ -315,8 +317,16 @@ struct Popup {
 struct ProfileView {
     user: User,
     in_sidebar: bool,
+    full_tab: Option<ProfileTab>,
     data: Option<model::Profile>,
     error: Option<String>,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum ProfileTab {
+    Info,
+    Servers,
+    Friends,
 }
 
 #[derive(Clone, Copy, Debug)]
@@ -468,6 +478,10 @@ enum Msg {
     DismissVoiceError,
     RetryVoiceJoin,
     JoinVoice(Channel),
+    ShowActiveCall,
+    ToggleCallFocus,
+    ToggleCallExpanded,
+    ToggleCallPreview,
     LeaveVoice,
     ToggleMute,
     ToggleDeafen,
@@ -508,6 +522,8 @@ enum Msg {
     MarkRead(String),
     OpenProfile(User),
     ToggleDmProfile,
+    SetProfileTab(ProfileTab),
+    ProfileNoteChanged(String, String),
     ProfileLoaded(String, Result<model::Profile, String>),
     CloseProfile,
     RemoveFriend(String),
@@ -636,6 +652,11 @@ struct App {
     voice_session_id: Option<String>,
     voice_status: String,
     voice_joined: bool,
+    server_call_stage: bool,
+    call_focus: bool,
+    call_expanded: bool,
+    hide_call_preview: bool,
+    profile_notes: HashMap<String, String>,
     voice_ready: bool,
     voice_settings: audio::Settings,
     voice_devices: audio::DeviceList,
@@ -826,6 +847,11 @@ impl App {
             voice_session_id: None,
             voice_status: String::new(),
             voice_joined: false,
+            server_call_stage: false,
+            call_focus: false,
+            call_expanded: false,
+            hide_call_preview: false,
+            profile_notes: HashMap::new(),
             voice_ready: false,
             voice_settings: {
                 let mut settings = cfg.voice.clone();
@@ -1237,7 +1263,7 @@ impl App {
                     connections: vec![("spotify".into(), "luna".into())],
                     ..Default::default()
                 };
-                self.profile = Some(ProfileView { user: u, in_sidebar: false, data: Some(data), error: None });
+                self.profile = Some(ProfileView { user: u, in_sidebar: false, full_tab: None, data: Some(data), error: None });
             }
             "pending" => {
                 self.enabled.insert("platform_indicators".into());
@@ -1570,6 +1596,9 @@ impl App {
     fn reset_voice(&mut self) {
         self.stop_voice_transport();
         self.voice = None;
+        self.server_call_stage = false;
+        self.call_expanded = false;
+        self.hide_call_preview = false;
         self.voice_retry = None;
         self.voice_server = None;
         self.voice_server_pending = false;
@@ -2144,6 +2173,7 @@ impl App {
                 self.guilds.clear();
                 self.channels.clear();
                 self.dms.clear();
+                self.profile_notes.clear();
                 self.navigation = History::default();
                 self.workspace_panel = None;
                 self.revealed_embed_spoilers.clear();
@@ -2179,12 +2209,14 @@ impl App {
                 self.workspace_panel = panel;
             }
             Msg::SelectHome | Msg::ShowFriends => {
+                self.server_call_stage = false;
                 self.close_dm_profile();
                 self.settings_open = false;
                 self.section = Section::Home;
                 self.show_friends = true;
             }
             Msg::SelectGuild(id) => {
+                self.server_call_stage = false;
                 self.close_dm_profile();
                 self.settings_open = false;
                 self.show_friends = false;
@@ -2245,6 +2277,8 @@ impl App {
                 Err(_) => {}
             },
             Msg::SelectChannel(ch) => {
+                self.server_call_stage = false;
+                self.call_expanded = false;
                 if ch.is_dm() {
                     self.section = Section::Home;
                 }
@@ -2537,6 +2571,22 @@ impl App {
                 return task;
             }
             Msg::CloseViewer => self.viewer = None,
+            Msg::ToggleCallFocus => self.call_focus = !self.call_focus,
+            Msg::ToggleCallExpanded => self.call_expanded = !self.call_expanded,
+            Msg::ToggleCallPreview => self.hide_call_preview = !self.hide_call_preview,
+            Msg::ShowActiveCall => {
+                if let Some(call) = self.voice.clone() {
+                    self.settings_open = false;
+                    self.hide_call_preview = false;
+                    if let Some(guild) = call.guild_id {
+                        self.close_dm_profile();
+                        self.section = Section::Guild(guild);
+                        self.server_call_stage = true;
+                    } else {
+                        return self.handle_message(Msg::SelectChannel(call.channel));
+                    }
+                }
+            }
             Msg::JoinVoice(channel) => {
                 let guild_id = if channel.is_dm() {
                     None
@@ -2545,7 +2595,13 @@ impl App {
                 } else {
                     return Task::none();
                 };
-                return self.join_voice(VoiceSession { guild_id, channel });
+                let server = guild_id.is_some();
+                let task = self.join_voice(VoiceSession { guild_id, channel });
+                if server && self.voice.as_ref().is_some_and(|call| call.guild_id.is_some()) {
+                    self.server_call_stage = true;
+                    self.settings_open = false;
+                }
+                return task;
             }
             Msg::RetryVoiceJoin => {
                 if let Some(target) = self.voice_retry.clone() {
@@ -3292,6 +3348,20 @@ impl App {
                 self.mark_read(&id);
             }
             Msg::OpenProfile(user) => return self.open_profile(user, false),
+            Msg::SetProfileTab(tab) => {
+                if let Some(profile) = &mut self.profile {
+                    profile.full_tab = Some(tab);
+                }
+            }
+            Msg::ProfileNoteChanged(id, note) => {
+                if self.profile.as_ref().is_some_and(|profile| profile.user.id == id) {
+                    if note.is_empty() {
+                        self.profile_notes.remove(&id);
+                    } else {
+                        self.profile_notes.insert(id, note.chars().take(500).collect());
+                    }
+                }
+            }
             Msg::ToggleDmProfile => {
                 if self.profile.as_ref().is_some_and(|profile| profile.in_sidebar) {
                     self.profile = None;
@@ -3591,6 +3661,9 @@ impl App {
                 }
             }
             Msg::SwitcherGo(target) => {
+                if self.profile.as_ref().is_some_and(|profile| profile.full_tab.is_some()) {
+                    self.profile = None;
+                }
                 self.switcher = None;
                 self.workspace_panel = None;
                 match target {
@@ -3693,8 +3766,14 @@ impl App {
                     self.rail(), self.sidebar(), self.divider(Panel::Sidebar), self.main_pane(),
                 ].height(Length::Fill).into();
                 let mut layers = vec![base];
+                if let Some(call) = self.voice.as_ref() {
+                    if !self.call_is_visible(call) && !self.hide_call_preview {
+                        layers.push(self.mini_call(call));
+                    }
+                }
                 if let Some(pv) = &self.profile {
-                    if !pv.in_sidebar || (!self.settings_open && !self.room_for_dm_profile()) {
+                    if pv.full_tab.is_some() || !pv.in_sidebar
+                        || (!self.settings_open && !self.room_for_dm_profile()) {
                         layers.push(self.profile_layer(pv));
                     }
                 }
@@ -3981,6 +4060,11 @@ impl App {
     fn main_pane(&self) -> Element<'_, Msg> {
         if self.settings_open {
             self.settings_view()
+        } else if self.server_call_stage {
+            if let Some(call) = self.voice.as_ref().filter(|call| self.call_is_visible(call)) {
+                return self.call_stage(&call.channel, true);
+            }
+            self.chat()
         } else if self.section == Section::Home && self.show_friends {
             self.friends_view()
         } else {
@@ -4507,6 +4591,8 @@ impl App {
         .width(Length::Fill);
         let hang = self.control_icon(icons::Icon::Hangup, "Disconnect", 32.0, 4.0,
             p.text_normal, Some(p.bg_modifier_selected), Some(Msg::LeaveVoice));
+        let show_call = self.control_icon(icons::Icon::Phone, "Open call stage", 28.0, 4.0,
+            p.text_muted, None, Some(Msg::ShowActiveCall));
         let settings = iced::widget::tooltip(
             button(icons::icon(icons::Icon::Gear, 16.0, p.text_muted))
                 .padding(6)
@@ -4519,7 +4605,7 @@ impl App {
         );
         container(
             container(column![
-                container(row![info, settings, hang].spacing(4).align_y(Alignment::Center)).padding([8, 10]),
+                container(row![info, show_call, settings, hang].spacing(4).align_y(Alignment::Center)).padding([8, 10]),
                 container(Space::new()).height(1).width(Length::Fill).style(bg(p.border_subtle)),
             ])
                 .width(Length::Fill)
@@ -4954,11 +5040,12 @@ impl App {
         self.popup = None;
         if let Some(profile) = self.profile.as_mut().filter(|profile| profile.user.id == user.id) {
             profile.in_sidebar = in_sidebar;
+            profile.full_tab = None;
             return Task::none();
         }
         let id = user.id.clone();
         let avatar = user.avatar_url();
-        self.profile = Some(ProfileView { user, in_sidebar, data: None, error: None });
+        self.profile = Some(ProfileView { user, in_sidebar, full_tab: None, data: None, error: None });
         let mut urls = vec![avatar.clone(), avatar.replace("size=64", "size=128")];
         urls.extend(self.presence.get(&id).and_then(|presence| presence.game.as_ref())
             .and_then(|game| game.artwork.clone()));
@@ -5020,91 +5107,6 @@ impl App {
                 .padding(5).style(bg(p.bg_floating)),
             iced::widget::tooltip::Position::Bottom,
         ).into()
-    }
-
-    fn dm_call_panel(&self, channel: &Channel) -> Element<'_, Msg> {
-        let p = self.palette;
-        let participant_in_call = |id: &str| {
-            if let Some(roster) = &self.call_roster {
-                roster.contains(id)
-            } else {
-                self.voice_users.get(id).is_some_and(|state| {
-                    state.channel_id.as_deref() == Some(channel.id.as_str())
-                })
-            }
-        };
-        let mut participants = iced::widget::Row::new().spacing(14);
-        let local = self.me.iter().map(|user| (user.id.as_str(), Some(user)));
-        let recipients = channel.recipients.iter()
-            .filter(|user| !self.is_me(&user.id) && participant_in_call(&user.id))
-            .map(|user| (user.id.as_str(), Some(user)));
-        let mut unknown: Vec<_> = self.call_roster.iter().flatten().map(String::as_str)
-            .filter(|id| !self.is_me(id) && !channel.recipients.iter().any(|user| user.id == *id))
-            .collect();
-        unknown.sort_unstable();
-        for (id, user) in local.chain(recipients).chain(unknown.into_iter().map(|id| (id, None))).take(6) {
-            let speaking = self.speaking.contains(id);
-            let name = user.map(User::display)
-                .or_else(|| self.voice_users.get(id).map(|state| state.name.as_str()).filter(|name| !name.is_empty()))
-                .unwrap_or("Participant");
-            let avatar = match user {
-                Some(user) => self.avatar(user, 48.0),
-                None => letter_avatar(id, &initials(name), 48.0),
-            };
-            let frame = container(avatar)
-                .padding(2)
-                .style(move |_| container::Style {
-                    border: Border {
-                        color: if speaking { p.status_online } else { p.bg_modifier_selected },
-                        width: 2.0,
-                        radius: 28.0.into(),
-                    },
-                    ..Default::default()
-                });
-            let label = container(text(name.to_owned()).size(ts(12.0)).color(p.text_normal)
-                .wrapping(iced::widget::text::Wrapping::None))
-                .width(Length::Fixed(64.0))
-                .align_x(Alignment::Center)
-                .clip(true);
-            participants = participants.push(column![frame, label].spacing(3).align_x(Alignment::Center));
-        }
-        let status = if !self.voice_status.is_empty() && !self.voice_ready {
-            self.voice_status.as_str()
-        } else if self.voice_joined {
-            "Voice connected"
-        } else {
-            "Connecting to voice…"
-        };
-        let actions = row![
-            self.control_icon(
-                if self.mic_muted { icons::Icon::MicOff } else { icons::Icon::Mic },
-                if self.mic_muted { "Unmute microphone" } else { "Mute microphone" },
-                34.0, 6.0, if self.mic_muted { p.status_dnd } else { p.text_normal }, Some(p.bg_modifier_selected), Some(Msg::ToggleMute),
-            ),
-            self.control_icon(
-                if self.deafened { icons::Icon::HeadsetOff } else { icons::Icon::Headset },
-                if self.deafened { "Undeafen" } else { "Deafen" },
-                34.0, 6.0, if self.deafened { p.status_dnd } else { p.text_normal }, Some(p.bg_modifier_selected), Some(Msg::ToggleDeafen),
-            ),
-            self.control_icon(icons::Icon::Hangup, "Disconnect", 36.0, 6.0,
-                Color::WHITE, Some(p.status_dnd), Some(Msg::LeaveVoice)),
-        ]
-        .spacing(6);
-        let stage = column![
-            participants,
-            text(status).size(ts(13.0)).color(if self.voice_joined { p.status_online } else { p.text_muted }),
-            actions,
-        ]
-        .spacing(8)
-        .align_x(Alignment::Center);
-        container(container(stage).width(Length::Fill).align_x(Alignment::Center).padding(12)
-            .style(move |_| container::Style {
-                background: Some(Background::Color(p.bg_secondary_alt)),
-                border: border::rounded(10),
-                ..Default::default()
-            }))
-            .padding([8, 12])
-            .into()
     }
 
     fn mention_candidates<'a>(

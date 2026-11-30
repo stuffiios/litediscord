@@ -1,0 +1,167 @@
+use super::*;
+
+const THEATER: Color = Color::from_rgb8(19, 24, 31);
+const TILE: Color = Color::from_rgb8(32, 42, 53);
+const INK: Color = Color::from_rgb8(233, 242, 246);
+const CONNECTED: Color = Color::from_rgb8(71, 214, 154);
+
+impl App {
+    pub(super) fn call_is_visible(&self, call: &VoiceSession) -> bool {
+        !self.settings_open && if let Some(guild) = &call.guild_id {
+            self.server_call_stage && matches!(&self.section, Section::Guild(current) if current == guild)
+        } else {
+            self.active_channel().is_some_and(|channel| channel.id == call.channel.id)
+        }
+    }
+
+    fn call_status(&self) -> &str {
+        if !self.voice_status.is_empty() && !self.voice_ready {
+            &self.voice_status
+        } else if self.voice_joined {
+            "Voice connected"
+        } else {
+            "Connecting to voice…"
+        }
+    }
+
+    fn call_action(&self, icon: icons::Icon, label: &'static str, action: Msg, size: f32, fill: Color) -> Element<'_, Msg> {
+        let control = button(container(icons::icon(icon, 19.0, INK)).center(Length::Fill))
+            .on_press(action).width(Length::Fixed(size)).height(Length::Fixed(size))
+            .padding(0).style(move |_, state| button::Style {
+                background: Some(Background::Color(if matches!(state, button::Status::Hovered) {
+                    Color::from_rgb(fill.r * 0.8, fill.g * 0.8, fill.b * 0.8)
+                } else { fill })),
+                border: border::rounded(15),
+                ..Default::default()
+            });
+        iced::widget::tooltip(control, container(text(label).size(ts(12.0)).color(INK))
+            .padding(6).style(bg(THEATER)), iced::widget::tooltip::Position::Top).into()
+    }
+
+    fn call_mic(&self, size: f32) -> Element<'_, Msg> {
+        let (icon, label, fill) = if self.mic_muted {
+            (icons::Icon::MicOff, "Unmute microphone", self.palette.status_dnd)
+        } else {
+            (icons::Icon::Mic, "Mute microphone", TILE)
+        };
+        self.call_action(icon, label, Msg::ToggleMute, size, fill)
+    }
+
+    fn call_button(&self, label: &'static str, action: Msg) -> Element<'_, Msg> {
+        button(text(label).size(ts(12.0)).color(INK)).on_press(action)
+            .padding([5, 9]).style(move |_, state| button::Style {
+                background: Some(Background::Color(if matches!(state, button::Status::Hovered) {
+                    Color::from_rgb8(45, 62, 76)
+                } else { TILE })),
+                border: border::rounded(6),
+                ..Default::default()
+            }).into()
+    }
+
+    fn participant_tile<'a>(&'a self, channel: &'a Channel, id: &str) -> Element<'a, Msg> {
+        let local = self.is_me(id);
+        let state = self.voice_users.get(id);
+        let user = self.me.iter().chain(channel.recipients.iter())
+            .chain(self.friends.iter()).chain(self.member_lists.values().flatten().flatten().filter_map(|entry| {
+                match entry { ListItem::Member(member) => Some(&member.user), _ => None }
+            })).find(|user| user.id == id);
+        let name = user.map(User::display)
+            .or_else(|| state.map(|state| state.name.as_str()).filter(|name| !name.is_empty()))
+            .unwrap_or("Participant");
+        let speaking = self.speaking.contains(id);
+        let color = if speaking { CONNECTED } else { Color::TRANSPARENT };
+        let avatar = user.map_or_else(|| letter_avatar(id, &initials(name), 74.0), |user| self.avatar(user, 74.0));
+        let avatar: Element<'a, Msg> = if let Some(user) = user {
+            mouse_area(avatar).on_press(Msg::OpenProfile(user.clone())).into()
+        } else { avatar };
+        let avatar = container(avatar).padding(3).style(move |_| container::Style {
+            border: Border { color, width: 2.0, radius: 42.0.into() },
+            ..Default::default()
+        });
+        let mut label = iced::widget::row![].spacing(6).align_y(Alignment::Center);
+        if (local && self.mic_muted) || state.is_some_and(|state| state.muted) {
+            label = label.push(icons::icon(icons::Icon::MicOff, 14.0, self.palette.status_dnd));
+        }
+        if (local && self.deafened) || state.is_some_and(|state| state.deafened) {
+            label = label.push(icons::icon(icons::Icon::HeadsetOff, 14.0, self.palette.status_dnd));
+        }
+        let label = label.push(text(name.to_owned()).size(ts(13.0)).font(semibold()).color(INK));
+        container(iced::widget::column![
+            container(avatar).center(Length::Fill),
+            container(label).padding([4, 8]).style(bg(THEATER)),
+        ].height(Length::Fill))
+            .padding(8).width(Length::FillPortion(1)).height(170).style(move |_| container::Style {
+                background: Some(Background::Color(TILE)),
+                border: Border { color, width: 2.0, radius: 12.0.into() },
+                ..Default::default()
+            }).into()
+    }
+
+    pub(super) fn call_stage<'a>(&'a self, channel: &'a Channel, expanded: bool) -> Element<'a, Msg> {
+        let mut ids: Vec<_> = self.voice_users.values()
+            .filter(|state| state.channel_id.as_deref() == Some(channel.id.as_str()))
+            .map(|state| state.user_id.as_str()).collect();
+        ids.extend(self.call_roster.iter().flatten().map(String::as_str));
+        ids.extend(self.me.iter().map(|user| user.id.as_str()));
+        ids.sort_unstable();
+        ids.dedup();
+        if self.call_focus {
+            ids.sort_by_key(|id| (!self.speaking.contains(*id), self.is_me(id)));
+            ids.truncate(1);
+        }
+        let mut grid = Column::new().spacing(8);
+        for pair in ids.chunks(2) {
+            let mut row = iced::widget::Row::new().spacing(8);
+            for id in pair {
+                row = row.push(self.participant_tile(channel, id));
+            }
+            grid = grid.push(row);
+        }
+        let mut header = iced::widget::row![
+            text(channel.label()).size(ts(16.0)).font(semibold()).color(INK),
+            Space::new().width(Length::Fill),
+            self.call_button(if self.call_focus { "Grid" } else { "Focus" }, Msg::ToggleCallFocus),
+        ].spacing(8).align_y(Alignment::Center);
+        if channel.is_dm() {
+            header = header.push(self.call_button(if expanded { "Show chat" } else { "Expand" }, Msg::ToggleCallExpanded));
+        }
+        let (audio_icon, label) = if self.deafened { (icons::Icon::HeadsetOff, "Undeafen") }
+            else { (icons::Icon::Headset, "Deafen") };
+        let controls = iced::widget::row![
+            self.call_mic(44.0),
+            self.call_action(audio_icon, label, Msg::ToggleDeafen, 44.0,
+                if self.deafened { self.palette.status_dnd } else { TILE }),
+            self.call_action(icons::Icon::Hangup, "Disconnect", Msg::LeaveVoice, 44.0, self.palette.status_dnd),
+        ].spacing(10);
+        container(iced::widget::column![
+            header,
+            text(self.call_status()).size(ts(12.0)).color(if self.voice_joined { CONNECTED } else { INK }),
+            scrollable(grid).height(Length::Fill),
+            container(controls).center_x(Length::Fill),
+        ].spacing(8)).padding(12).width(Length::Fill)
+            .height(if expanded { Length::Fill } else { Length::Fixed(306.0) })
+            .style(bg(THEATER)).into()
+    }
+
+    pub(super) fn mini_call(&self, call: &VoiceSession) -> Element<'_, Msg> {
+        let card = container(iced::widget::column![
+            iced::widget::row![
+                text(call.channel.label()).size(ts(13.0)).font(semibold()).color(INK).width(Length::Fill),
+                self.call_action(icons::Icon::Close, "Hide preview", Msg::ToggleCallPreview, 27.0, TILE),
+            ].align_y(Alignment::Center),
+            text(self.call_status()).size(ts(12.0)).color(INK),
+            iced::widget::row![
+                self.call_button("Return to call", Msg::ShowActiveCall),
+                self.call_mic(32.0),
+                self.call_action(icons::Icon::Hangup, "Disconnect", Msg::LeaveVoice, 32.0, self.palette.status_dnd),
+            ].spacing(5).align_y(Alignment::Center),
+        ].spacing(6)).width(236).padding(10).style(|_| container::Style {
+            background: Some(Background::Color(THEATER)),
+            border: Border { color: TILE, width: 1.0, radius: 12.0.into() },
+            ..Default::default()
+        });
+        container(card).width(Length::Fill).height(Length::Fill)
+            .align_x(iced::alignment::Horizontal::Right)
+            .align_y(iced::alignment::Vertical::Bottom).padding(12).into()
+    }
+}

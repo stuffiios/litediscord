@@ -151,17 +151,77 @@ impl App {
         let details = iced::widget::column![
             self.profile_banner(profile, true),
             container(self.profile_info(profile)).padding([4, 12]),
-            container(button(text("Open profile").size(ts(13.0)).color(p.text_normal))
-                .on_press(Msg::OpenProfile(profile.user.clone())).padding([7, 10])
+            container(button(text("View full profile").size(ts(13.0)).color(p.text_normal))
+                .on_press(Msg::SetProfileTab(ProfileTab::Info)).padding([7, 10])
                 .style(self.sidebar_button_style(false, p.text_normal))).padding([3, 12]),
         ].spacing(4);
         container(iced::widget::column![header, scrollable(details).height(Length::Fill)])
             .width(Length::Fixed(DOCKED_WIDTH)).height(Length::Fill).style(bg(p.bg_secondary_alt)).into()
     }
 
+    fn full_profile_body<'a>(&'a self, profile: &'a ProfileView, tab: ProfileTab) -> Element<'a, Msg> {
+        let p = self.palette;
+        match tab {
+            ProfileTab::Info => {
+                let note = self.profile_notes.get(&profile.user.id).map_or("", String::as_str);
+                let user_id = profile.user.id.clone();
+                iced::widget::column![
+                    self.profile_info(profile),
+                    typography::section_header("Note", ts(1.0), p.text_muted),
+                    text_input("Add a note for this session", note)
+                        .on_input(move |note| Msg::ProfileNoteChanged(user_id.clone(), note))
+                        .padding(7).style(input_style(p)),
+                ].spacing(6).into()
+            }
+            ProfileTab::Servers => {
+                let Some(data) = &profile.data else {
+                    return text(profile.error.as_deref().unwrap_or("Loading profile…")).color(p.text_muted).into();
+                };
+                let mut servers = Column::new().spacing(5);
+                let mut found = false;
+                for server in self.guilds.iter().filter(|server| data.mutual_servers.contains(&server.id)) {
+                    found = true;
+                    let joined = Msg::SwitcherGo(Target::Guild(server.id.clone()));
+                    let icon: Element<'_, Msg> = if let Some(handle) = server.icon_url().and_then(|url| self.images.get(&url)) {
+                        image(handle.clone()).width(36).height(36).border_radius(8.0).into()
+                    } else {
+                        letter_avatar(&server.id, &initials(&server.name), 36.0)
+                    };
+                    servers = servers.push(button(iced::widget::row![
+                        icon, text(server.name.as_str()).size(ts(14.0)).color(p.text_normal),
+                    ].spacing(8).align_y(Alignment::Center))
+                        .width(Length::Fill).padding(6).on_press(joined)
+                        .style(self.sidebar_button_style(false, p.text_normal)));
+                }
+                if !found {
+                    servers = servers.push(text("No mutual servers to display.").color(p.text_muted));
+                }
+                servers.into()
+            }
+            ProfileTab::Friends => {
+                let label = match profile.data.as_ref() {
+                    Some(data) if data.mutual_friends == 0 => "No mutual friends.".to_owned(),
+                    Some(data) => format!("{} mutual friends. Discord supplied the count only.", data.mutual_friends),
+                    None => profile.error.clone().unwrap_or_else(|| "Loading profile…".into()),
+                };
+                text(label).size(ts(14.0)).color(p.text_muted).into()
+            }
+        }
+    }
+
     pub(super) fn profile_layer<'a>(&'a self, profile: &'a ProfileView) -> Element<'a, Msg> {
         let p = self.palette;
         let mut controls = iced::widget::row![Space::new().width(Length::Fill)];
+        if profile.full_tab.is_none() {
+            controls = controls.push(button(text("View full profile").size(ts(13.0)).color(p.text_normal))
+                .on_press(Msg::SetProfileTab(ProfileTab::Info)).padding([6, 8])
+                .style(self.sidebar_button_style(false, p.text_normal)));
+        } else {
+            controls = controls.push(self.chat_header_action(
+                icons::Icon::More, "More actions", false,
+                Some(Msg::Context(Menu::User(profile.user.clone()))),
+            ));
+        }
         if !self.is_me(&profile.user.id) {
             controls = controls.push(button(text("Message").size(ts(13.0)).color(p.text_normal))
                 .on_press(Msg::OpenDm(profile.user.id.clone())).padding([6, 8])
@@ -170,12 +230,30 @@ impl App {
         let controls = controls.push(self.chat_header_action(
             icons::Icon::Close, "Close profile", false, Some(Msg::CloseProfile),
         ));
-        let card = container(iced::widget::column![
-            self.profile_banner(profile, false),
-            container(scrollable(self.profile_info(profile)).height(Length::Shrink))
-                .max_height(350).padding([4, 10]),
-            container(controls).padding([4, 10]),
-        ].spacing(4)).width(Length::Fill).max_width(POPOUT_WIDTH)
+        let full = profile.full_tab.is_some();
+        let mut body = Column::new().spacing(4).push(self.profile_banner(profile, full));
+        if let Some(tab) = profile.full_tab {
+            let counts = profile.data.as_ref().map(|data| (data.mutual_servers.len(), data.mutual_friends));
+            let filters = [
+                (ProfileTab::Info, "User info".to_owned()),
+                (ProfileTab::Servers, counts.map_or("Mutual servers".into(), |counts| format!("Mutual servers ({})", counts.0))),
+                (ProfileTab::Friends, counts.map_or("Mutual friends".into(), |counts| format!("Mutual friends ({})", counts.1))),
+            ];
+            let mut tabs = iced::widget::Row::new().spacing(5);
+            for (choice, label) in filters {
+                tabs = tabs.push(button(text(label).size(ts(13.0)).color(p.text_normal))
+                    .on_press(Msg::SetProfileTab(choice)).padding([6, 10])
+                    .style(self.sidebar_button_style(tab == choice, p.text_normal)));
+            }
+            body = body.push(container(tabs).padding([3, 10]));
+            body = body.push(container(scrollable(self.full_profile_body(profile, tab))
+                .height(Length::Shrink)).max_height(300).padding([4, 10]));
+        } else {
+            body = body.push(container(scrollable(self.profile_info(profile)).height(Length::Shrink))
+                .max_height(330).padding([4, 10]));
+        }
+        let card = container(body.push(container(controls).padding([4, 10])))
+            .width(Length::Fill).max_width(if full { 586.0 } else { POPOUT_WIDTH })
             .style(move |_| container::Style {
                 background: Some(Background::Color(p.bg_floating)),
                 border: Border { width: 1.0, color: p.border_subtle, radius: 11.0.into() },
