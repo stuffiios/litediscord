@@ -199,6 +199,16 @@ pub struct PresenceInfo {
     pub activity: Option<String>,
     /// True when the activity is a game ("Playing ...").
     pub playing: bool,
+    pub custom_status: Option<String>,
+    pub game: Option<GamePresence>,
+}
+
+#[derive(Debug, Clone, PartialEq)]
+pub struct GamePresence {
+    pub name: String,
+    pub details: Option<String>,
+    pub artwork: Option<String>,
+    pub started_at: Option<i64>,
 }
 
 impl PresenceInfo {

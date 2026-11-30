@@ -325,25 +325,35 @@ pub fn parse_presence(d: &Value) -> PresenceInfo {
         .as_str()
         .map(String::from)
         .unwrap_or_else(|| if platforms.any() { "online" } else { "offline" }.to_string());
-    let activity = d["activities"].as_array().and_then(|list| {
-        list.iter()
-            .find(|a| a["type"].as_u64() != Some(4))
-            .and_then(|a| a["name"].as_str())
-            .or_else(|| {
-                list.iter()
-                    .find(|a| a["type"].as_u64() == Some(4))
-                    .and_then(|a| a["state"].as_str())
+    let activities = d["activities"].as_array().map(Vec::as_slice).unwrap_or_default();
+    let custom_status = activities.iter().find(|entry| entry["type"].as_u64() == Some(4))
+        .and_then(|entry| entry["state"].as_str()).map(str::to_owned);
+    let activity = activities.iter().find(|entry| entry["type"].as_u64() != Some(4))
+        .and_then(|entry| entry["name"].as_str()).map(str::to_owned)
+        .or_else(|| custom_status.clone());
+    let game = activities.iter().find(|entry| entry["type"].as_u64() == Some(0))
+        .and_then(|entry| {
+            let name = entry["name"].as_str()?.to_owned();
+            let artwork = match (entry["application_id"].as_str(), entry["assets"]["large_image"].as_str()) {
+                (Some(app), Some(asset)) if !app.is_empty() && !asset.is_empty()
+                    && app.bytes().all(|byte| byte.is_ascii_digit())
+                    && asset.bytes().all(|byte| byte.is_ascii_digit()) =>
+                {
+                    Some(format!("https://cdn.discordapp.com/app-assets/{app}/{asset}.png?size=128"))
+                }
+                _ => None,
+            };
+            Some(crate::model::GamePresence {
+                name, artwork,
+                details: entry["details"].as_str().map(str::to_owned),
+                started_at: entry["timestamps"]["start"].as_i64(),
             })
-            .map(String::from)
-    });
-    let playing = d["activities"]
-        .as_array()
-        .is_some_and(|l| l.iter().any(|a| a["type"].as_u64() == Some(0)));
+        });
     PresenceInfo {
-        status,
-        platforms,
-        activity,
-        playing,
+        status, platforms, activity,
+        playing: game.is_some(),
+        custom_status,
+        game,
     }
 }
 
