@@ -160,6 +160,33 @@ fn parse_discovery(p: &[u8]) -> Option<(String, u16)> {
     Some((ip, port))
 }
 
+async fn discover_udp(socket: &UdpSocket, ssrc: u32, wait: Duration) -> Result<(String, u16)> {
+    let probe = discovery_packet(ssrc);
+    let mut reply = [0u8; 128];
+    let expected_header = [0, 2, 0, 70, probe[4], probe[5], probe[6], probe[7]];
+    for _ in 0..3 {
+        socket.send(&probe).await.context("couldn't send voice UDP discovery packet")?;
+        let result = tokio::time::timeout(wait, async {
+            loop {
+                let size = socket.recv(&mut reply).await?;
+                let packet = &reply[..size];
+                if packet.get(..8) != Some(expected_header.as_slice()) {
+                    continue;
+                }
+                if let Some((ip, port)) = parse_discovery(packet) {
+                    if ip.parse::<std::net::IpAddr>().is_ok() && port != 0 {
+                        return Ok::<_, std::io::Error>((ip, port));
+                    }
+                }
+            }
+        }).await;
+        if let Ok(reply) = result {
+            return reply.context("couldn't receive voice UDP discovery response");
+        }
+    }
+    bail!("Discord did not answer voice UDP discovery after three attempts")
+}
+
 pub fn close_reason(code: u16) -> String {
     match code {
         4022 => "Discord ended this voice call (4022).".into(),
@@ -340,22 +367,19 @@ pub async fn run(
                     }
                     Some(2) => {
                         ssrc = d["ssrc"].as_u64().unwrap_or(0) as u32;
-                        let ip = d["ip"].as_str().ok_or_else(|| anyhow!("voice Ready without ip"))?;
-                        let port = d["port"].as_u64().unwrap_or(0);
+                        let ip = d["ip"].as_str().ok_or_else(|| anyhow!("voice Ready without ip"))?
+                            .parse::<std::net::IpAddr>().context("invalid voice UDP address")?;
+                        let port = d["port"].as_u64().and_then(|port| u16::try_from(port).ok())
+                            .filter(|port| *port != 0).context("invalid voice UDP port")?;
                         let modes: Vec<&str> = d["modes"].as_array().into_iter().flatten().filter_map(|m| m.as_str()).collect();
                         if !modes.contains(&MODE) {
                             bail!("voice server offers no supported encryption mode");
                         }
                         say("Finding your address...");
-                        let dest = format!("{ip}:{port}");
-                        let sock = UdpSocket::bind("0.0.0.0:0").await?;
-                        sock.connect(&dest).await?;
-                        sock.send(&discovery_packet(ssrc)).await?;
-                        let mut reply = [0u8; 128];
-                        let n = tokio::time::timeout(Duration::from_secs(5), sock.recv(&mut reply))
-                            .await
-                            .map_err(|_| anyhow!("voice UDP timed out (blocked by firewall?)"))??;
-                        let (my_ip, my_port) = parse_discovery(&reply[..n]).ok_or_else(|| anyhow!("bad IP discovery reply"))?;
+                        let bind = if ip.is_ipv4() { "0.0.0.0:0" } else { "[::]:0" };
+                        let sock = UdpSocket::bind(bind).await.context("couldn't open a voice UDP socket")?;
+                        sock.connect(std::net::SocketAddr::new(ip, port)).await.context("couldn't reach the voice UDP endpoint")?;
+                        let (my_ip, my_port) = discover_udp(&sock, ssrc, Duration::from_secs(2)).await?;
                         udp = Some(Arc::new(sock));
                         let select = json!({ "op": 1, "d": { "protocol": "udp", "data": {
                             "address": my_ip, "port": my_port, "mode": MODE }}});
@@ -612,6 +636,29 @@ mod tests {
         assert_eq!(data, b"payload");
     }
 
+    #[tokio::test]
+    async fn udp_discovery_retries_a_lost_probe_and_ignores_wrong_ssrc() {
+        let server = UdpSocket::bind("127.0.0.1:0").await.unwrap();
+        let client = UdpSocket::bind("127.0.0.1:0").await.unwrap();
+        client.connect(server.local_addr().unwrap()).await.unwrap();
+        let reply = async {
+            let mut packet = [0; 74];
+            let (_, source) = server.recv_from(&mut packet).await.unwrap();
+            packet[1] = 2;
+            packet[7] = 0;
+            server.send_to(&packet, source).await.unwrap();
+            let (_, source) = server.recv_from(&mut packet).await.unwrap();
+            packet[1] = 2;
+            packet[8..15].copy_from_slice(b"1.2.3.4");
+            packet[72..74].copy_from_slice(&5555u16.to_be_bytes());
+            server.send_to(&packet, source).await.unwrap();
+        };
+        let (answer, ()) = tokio::time::timeout(Duration::from_secs(3), async {
+            tokio::join!(discover_udp(&client, 42, Duration::from_millis(150)), reply)
+        }).await.unwrap();
+        assert_eq!(answer.unwrap(), ("1.2.3.4".into(), 5555));
+    }
+
     #[test]
     fn discovery_roundtrip() {
         let mut reply = [0u8; 74];
@@ -671,6 +718,7 @@ mod tests {
             assert_eq!(u32::from_be_bytes(b[4..8].try_into().unwrap()), 1234);
             let mut reply = [0u8; 74];
             reply[..4].copy_from_slice(&[0, 2, 0, 70]);
+            reply[4..8].copy_from_slice(&1234u32.to_be_bytes());
             reply[8..15].copy_from_slice(b"1.2.3.4");
             reply[72..74].copy_from_slice(&5555u16.to_be_bytes());
             udp.send_to(&reply, client).await.unwrap();

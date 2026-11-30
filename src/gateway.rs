@@ -13,6 +13,8 @@ pub struct Activity {
     pub name: String,
     /// Discord application id; lets other people see the game's icon.
     pub application_id: Option<String>,
+    /// Public artwork URL published by the application catalog.
+    pub large_image: Option<String>,
 }
 
 #[derive(Debug, Clone)]
@@ -141,6 +143,9 @@ fn presence(activity: &Option<Activity>, status: &str) -> Value {
             let mut v = json!({ "name": a.name, "type": 0 });
             if let Some(id) = &a.application_id {
                 v["application_id"] = json!(id);
+                if let Some(image) = &a.large_image {
+                    v["assets"] = json!({ "large_image": image, "large_text": a.name });
+                }
             }
             v
         })
@@ -542,6 +547,8 @@ mod tests {
                     Some(3) => {
                         assert_eq!(v["d"]["activities"][0]["name"], "VALORANT");
                         assert_eq!(v["d"]["activities"][0]["application_id"], "42");
+                        assert_eq!(v["d"]["activities"][0]["assets"]["large_image"],
+                            "https://cdn.discordapp.com/app-icons/42/game.png");
                         seen_presence = true;
                     }
                     _ => {}
@@ -566,6 +573,7 @@ mod tests {
                     cmd.send(GatewayCommand::SetActivity(Some(Activity {
                         name: "VALORANT".into(),
                         application_id: Some("42".into()),
+                        large_image: Some("https://cdn.discordapp.com/app-icons/42/game.png".into()),
                     })))
                         .await
                         .unwrap();

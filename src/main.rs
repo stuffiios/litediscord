@@ -463,6 +463,8 @@ enum Msg {
     Noop,
     VoiceEvent(u64, voice::VoiceEvent),
     VoiceJoinTimeout(u64),
+    VoiceServerSettled(u64),
+    VoiceFailureSettled(u64, String),
     DismissVoiceError,
     RetryVoiceJoin,
     JoinVoice(Channel),
@@ -630,6 +632,7 @@ struct App {
     voice_attempt: u64,
     call_roster: Option<HashSet<String>>,
     voice_server: Option<(String, String, String)>,
+    voice_server_pending: bool,
     voice_session_id: Option<String>,
     voice_status: String,
     voice_joined: bool,
@@ -819,6 +822,7 @@ impl App {
             voice_attempt: 0,
             call_roster: None,
             voice_server: None,
+            voice_server_pending: false,
             voice_session_id: None,
             voice_status: String::new(),
             voice_joined: false,
@@ -1553,18 +1557,79 @@ impl App {
         }
     }
 
-    fn reset_voice(&mut self) {
+    fn stop_voice_transport(&mut self) {
         self.voice_attempt = self.voice_attempt.wrapping_add(1);
-        self.voice = None;
-        self.voice_retry = None;
         self.voice_conn = None;
-        self.voice_server = None;
-        self.voice_session_id = None;
         self.voice_joined = false;
         self.voice_ready = false;
         self.audio_issue = None;
         self.call_roster = None;
         self.speaking.clear();
+    }
+
+    fn reset_voice(&mut self) {
+        self.stop_voice_transport();
+        self.voice = None;
+        self.voice_retry = None;
+        self.voice_server = None;
+        self.voice_server_pending = false;
+        self.voice_session_id = None;
+    }
+
+    fn voice_join_watchdog(&self) -> Task<Msg> {
+        let attempt = self.voice_attempt;
+        Task::perform(
+            async move {
+                tokio::time::sleep(Duration::from_secs(15)).await;
+                attempt
+            },
+            Msg::VoiceJoinTimeout,
+        )
+    }
+
+    fn voice_state_changed(&mut self, state: &gateway::VoiceUserState) -> Task<Msg> {
+        let Some(target) = &self.voice else { return Task::none() };
+        if target.guild_id != state.guild_id {
+            return Task::none();
+        }
+        let Some(channel_id) = &state.channel_id else {
+            self.reset_voice();
+            return Task::none();
+        };
+        let moved = target.channel.id != *channel_id;
+        if moved {
+            // Ignore a stale acknowledgement from the old channel during an explicit join.
+            if target.guild_id.is_none() || self.voice_session_id.is_none() {
+                return Task::none();
+            }
+            let guild = target.guild_id.as_deref().unwrap_or_default();
+            let channel = self.channels.get(guild).and_then(|channels| {
+                channels.iter().find(|channel| channel.id == *channel_id)
+            }).cloned().unwrap_or_else(|| {
+                let mut channel = target.channel.clone();
+                channel.id = channel_id.clone();
+                channel.name = Some("Voice channel".into());
+                channel
+            });
+            self.voice = Some(VoiceSession { guild_id: state.guild_id.clone(), channel });
+        }
+        let session_changed = self.voice_session_id.is_some()
+            && state.session_id.is_some() && self.voice_session_id != state.session_id;
+        if moved || session_changed {
+            self.stop_voice_transport();
+            if !self.voice_server_pending {
+                self.voice_server = None;
+            }
+            self.voice_status = "Reconnecting to voice…".into();
+        }
+        if state.session_id.is_some() {
+            self.voice_session_id = state.session_id.clone();
+        }
+        let start = self.maybe_start_voice();
+        if (moved || session_changed) && self.voice_conn.is_none() {
+            return Task::batch([start, self.voice_join_watchdog()]);
+        }
+        start
     }
 
     fn load_voice_devices() -> Task<Msg> {
@@ -1608,7 +1673,7 @@ impl App {
 
     /// Starts the audio connection once Discord has given us both the server and our session.
     fn maybe_start_voice(&mut self) -> Task<Msg> {
-        if self.voice_conn.is_some() {
+        if self.voice_conn.is_some() || !self.voice_server_pending {
             return Task::none();
         }
         let (Some(target), Some((id, token, endpoint)), Some(session), Some(me)) =
@@ -1625,6 +1690,7 @@ impl App {
             session_id: session,
         }, self.voice_settings.clone());
         self.voice_conn = Some(handle);
+        self.voice_server_pending = false;
         self.sync_voice_flags();
         self.voice_attempt = self.voice_attempt.wrapping_add(1);
         let attempt = self.voice_attempt;
@@ -1644,14 +1710,7 @@ impl App {
         self.voice_status = "Waiting for Discord voice server…".into();
         self.voice = Some(target);
         self.send_voice_state();
-        let attempt = self.voice_attempt;
-        Task::perform(
-            async move {
-                tokio::time::sleep(Duration::from_secs(15)).await;
-                attempt
-            },
-            Msg::VoiceJoinTimeout,
-        )
+        self.voice_join_watchdog()
     }
 
     fn send_voice_state(&self) {
@@ -1736,11 +1795,13 @@ impl App {
                 Some(gateway::Activity {
                     name: custom.to_string(),
                     application_id: None,
+                    large_image: None,
                 })
             } else if self.report_games {
                 self.game.as_ref().map(|g| gateway::Activity {
                     name: g.name.clone(),
                     application_id: g.app_id.clone(),
+                    large_image: g.icon_url.clone(),
                 })
             } else {
                 None
@@ -2334,9 +2395,10 @@ impl App {
                 if content.is_empty() && !has_files {
                     return Task::none();
                 }
-                let (Some(api), Some(ch)) = (self.api.clone(), self.current.clone()) else {
+                let (Some(api), Some(ch)) = (self.api.clone(), self.active_channel().cloned()) else {
                     return Task::none();
                 };
+                let focus = iced::widget::operation::focus(iced::widget::Id::new("chat-composer"));
                 if self.editing.is_none()
                     && (self.pending_sends.contains_key(&ch.id) || self.failed_sends.contains_key(&ch.id))
                 {
@@ -2354,7 +2416,7 @@ impl App {
                 }
                 if let Some(edit_id) = self.editing.take() {
                     self.restore_draft(&ch.id);
-                    return Task::perform(
+                    let edit = Task::perform(
                         async move {
                             api.edit_message(&ch.id, &edit_id, &content)
                                 .await
@@ -2362,6 +2424,7 @@ impl App {
                         },
                         Msg::ActionDone,
                     );
+                    return Task::batch([focus, edit]);
                 }
                 let draft = self.take_draft();
                 let reply = draft.reply_to.as_ref().map(|(id, _)| id.clone());
@@ -2373,7 +2436,7 @@ impl App {
                 self.send_id = self.send_id.wrapping_add(1);
                 let attempt = self.send_id;
                 self.pending_sends.insert(ch.id.clone(), PendingSend { id: attempt, draft });
-                return Task::perform(
+                let send = Task::perform(
                     async move {
                         let reference = reply.as_deref().map(|id| (id, guild.as_deref()));
                         let result = if paths.is_empty() {
@@ -2389,6 +2452,7 @@ impl App {
                     },
                     move |(id, result)| Msg::SendFinished(id, attempt, result),
                 );
+                return Task::batch([focus, send]);
             }
             Msg::PickFiles => {
                 #[cfg(windows)]
@@ -2490,9 +2554,25 @@ impl App {
             }
             Msg::VoiceJoinTimeout(attempt) => {
                 if attempt == self.voice_attempt && self.voice.is_some() && self.voice_conn.is_none() {
-                    self.send_voice_state_leave();
+                    let target = self.voice.take();
                     self.reset_voice();
+                    self.voice_retry = target;
                     self.voice_error = Some("Discord did not provide a voice server for this conversation.".into());
+                }
+            }
+            Msg::VoiceServerSettled(attempt) => {
+                if attempt == self.voice_attempt && self.voice_server_pending {
+                    self.stop_voice_transport();
+                    self.voice_status = "Reconnecting to voice…".into();
+                    return self.maybe_start_voice();
+                }
+            }
+            Msg::VoiceFailureSettled(attempt, error) => {
+                if attempt == self.voice_attempt && self.voice.is_some() {
+                    let target = self.voice.take();
+                    self.reset_voice();
+                    self.voice_retry = target;
+                    self.voice_error = Some(error);
                 }
             }
             Msg::LeaveVoice => {
@@ -2538,10 +2618,13 @@ impl App {
                     self.voice_retry = target;
                     self.voice_error = Some(voice::close_reason(4022));
                 }
-                voice::VoiceEvent::Failed(e) => {
-                    self.send_voice_state_leave();
-                    self.reset_voice();
-                    self.voice_error = Some(e);
+                voice::VoiceEvent::Failed(error) => {
+                    // The old server may close before Discord delivers a move.
+                    let attempt = self.voice_attempt;
+                    return Task::perform(async move {
+                        tokio::time::sleep(Duration::from_millis(1200)).await;
+                        (attempt, error)
+                    }, |(attempt, error)| Msg::VoiceFailureSettled(attempt, error));
                 }
             },
             Msg::ToggleMute => {
@@ -2700,39 +2783,45 @@ impl App {
                     }
                 }
                 GatewayEvent::Voice(v) => {
-                    let mine = self.me.as_ref().is_some_and(|m| m.id == v.user_id);
+                    let mine = self.me.as_ref().is_some_and(|me| me.id == v.user_id);
                     if v.channel_id.is_none() {
                         self.voice_users.remove(&v.user_id);
                         self.speaking.remove(&v.user_id);
-                        if mine && self.voice.is_some() {
-                            self.reset_voice();
-                        }
                     } else {
-                        if mine && self.voice.as_ref().is_some_and(|call| {
-                            v.channel_id.as_deref() == Some(call.channel.id.as_str())
-                        }) {
-                            self.voice_session_id = v.session_id.clone();
-                        }
-                        self.voice_users.insert(v.user_id.clone(), v);
-                        return self.maybe_start_voice();
+                        self.voice_users.insert(v.user_id.clone(), v.clone());
+                    }
+                    if mine {
+                        return self.voice_state_changed(&v);
                     }
                 }
                 GatewayEvent::VoiceServer { id, token, endpoint } => {
                     let matches_call = self.voice.as_ref().is_some_and(|call| {
                         call.guild_id.as_deref().unwrap_or(&call.channel.id) == id.as_str()
                     });
-                    if let (Some(endpoint), true) = (endpoint, matches_call) {
-                        let server = (id, token, endpoint);
-                        if self.voice_server.as_ref() != Some(&server) {
-                            self.voice_conn = None;
-                            self.voice_joined = false;
-                            self.voice_ready = false;
-                            self.call_roster = None;
-                            self.speaking.clear();
-                            self.voice_server = Some(server);
-                            return self.maybe_start_voice();
-                        }
+                    if !matches_call {
+                        return Task::none();
                     }
+                    if let Some(endpoint) = endpoint {
+                        let server = (id, token, endpoint);
+                        if self.voice_server.as_ref() == Some(&server) {
+                            return Task::none();
+                        }
+                        self.voice_server = Some(server);
+                        self.voice_server_pending = true;
+                        if self.voice_conn.is_some() {
+                            let attempt = self.voice_attempt;
+                            return Task::perform(async move {
+                                tokio::time::sleep(Duration::from_millis(500)).await;
+                                attempt
+                            }, Msg::VoiceServerSettled);
+                        }
+                        return self.maybe_start_voice();
+                    }
+                    self.stop_voice_transport();
+                    self.voice_server = None;
+                    self.voice_server_pending = false;
+                    self.voice_status = "Waiting for Discord to move the voice server…".into();
+                    return self.voice_join_watchdog();
                 }
                 GatewayEvent::MemberList { guild_id, ops } => self.apply_list_ops(&guild_id, ops),
                 GatewayEvent::Presence { user_id, info } => {
@@ -7419,6 +7508,49 @@ mod tests {
         assert_eq!(app.dms.len(), n - 1);
         let _ = app.update(Msg::SetStatus("dnd".into()));
         assert_eq!(app.my_status, "dnd");
+    }
+
+    #[test]
+    fn remote_voice_move_discards_the_consumed_credentials_and_ignores_old_failures() {
+        let mut app = app_with_messages(1..=1);
+        let source = ch("voice", 2, "general", None, 0);
+        let destination = ch("next", 2, "next room", None, 1);
+        app.channels.insert("guild".into(), vec![source.clone(), destination]);
+        app.voice = Some(VoiceSession { guild_id: Some("guild".into()), channel: source });
+        app.voice_session_id = Some("session".into());
+        app.voice_server = Some(("guild".into(), "old token".into(), "old.example".into()));
+        let old_attempt = app.voice_attempt;
+        let change = gateway::VoiceUserState {
+            user_id: "1".into(), guild_id: Some("guild".into()),
+            channel_id: Some("next".into()), name: "Local".into(),
+            session_id: Some("session".into()), muted: false, deafened: false,
+        };
+        let _ = app.voice_state_changed(&change);
+        assert_eq!(app.voice.as_ref().unwrap().channel.id, "next");
+        assert!(app.voice_server.is_none());
+        let _ = app.update(Msg::VoiceFailureSettled(old_attempt, "Old socket closed".into()));
+        assert_eq!(app.voice.as_ref().unwrap().channel.label(), "next room");
+        assert!(app.voice_error.is_none());
+    }
+
+    #[test]
+    fn remote_voice_move_keeps_new_credentials_that_arrive_first() {
+        let mut app = app_with_messages(1..=1);
+        app.voice = Some(VoiceSession {
+            guild_id: Some("guild".into()), channel: ch("old", 2, "old", None, 0),
+        });
+        app.voice_session_id = Some("session".into());
+        let server = ("guild".into(), "new token".into(), "new.example".into());
+        app.voice_server = Some(server.clone());
+        app.voice_server_pending = true;
+        let change = gateway::VoiceUserState {
+            user_id: "1".into(), guild_id: Some("guild".into()),
+            channel_id: Some("next".into()), name: "Local".into(),
+            session_id: Some("session".into()), muted: false, deafened: false,
+        };
+        let _ = app.voice_state_changed(&change);
+        assert_eq!(app.voice_server.as_ref(), Some(&server));
+        assert!(app.voice_server_pending);
     }
 
     #[test]

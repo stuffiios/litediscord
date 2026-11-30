@@ -338,6 +338,8 @@ impl App {
                     ..Default::default()
                 }),
             );
+        } else {
+            composer = composer.push(Space::new());
         }
         composer = composer.push(
             container(iced::widget::row![plus, field, emoji_button, send].spacing(8).align_y(Alignment::Center))
@@ -429,13 +431,11 @@ impl App {
                 .padding([4, 16]),
             );
         }
-        col = col.push(input).push(
-            container(text(typing_line).size(ts(12.0)).color(p.text_muted))
-                .padding([2, 16])
-                .height(Length::Fixed(24.0)),
-        );
+        let typing = container(text(typing_line).size(ts(12.0)).color(p.text_muted))
+            .padding([2, 16]).height(Length::Fixed(24.0));
 
-        container(col)
+        // Keep the editor at a stable tree position as send notices and reply bars change.
+        container(iced::widget::column![col.height(Length::Fill), input, typing])
             .width(Length::Fill)
             .height(Length::Fill)
             .style(bg(p.bg_primary))
