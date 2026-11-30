@@ -39,7 +39,7 @@ impl App {
             });
         let custom = self.presence.get(&profile.user.id)
             .and_then(|info| info.custom_status.as_deref()).filter(|status| !status.trim().is_empty());
-        let mut foreground = row![face].spacing(8).align_y(Alignment::Center);
+        let mut foreground = iced::widget::row![face].spacing(8).align_y(Alignment::Center);
         if let Some(status) = custom {
             foreground = foreground.push(container(
                 typography::subtext_muted(status.chars().take(100).collect::<String>(), ts(1.0), p.text_normal),
@@ -49,7 +49,7 @@ impl App {
                 ..Default::default()
             }));
         }
-        stack![
+        iced::widget::stack![
             container(Space::new()).width(Length::Fill).height(Length::Fixed(cover_height + 55.0)),
             cover,
             container(foreground).padding(iced::Padding::ZERO.top(cover_height - 36.0).left(14.0)),
@@ -65,7 +65,7 @@ impl App {
             container(icons::icon(icons::Icon::Game, 25.0, p.text_muted)).center(60)
                 .style(bg(p.input_bg)).into()
         };
-        let mut details = column![
+        let mut details = iced::widget::column![
             typography::channel_item(activity.name.clone(), ts(1.0), p.text_header).font(semibold()),
         ].spacing(3);
         if let Some(description) = &activity.details {
@@ -80,9 +80,9 @@ impl App {
                 ));
             }
         }
-        Some(column![
+        Some(iced::widget::column![
             typography::section_header("Playing a game", ts(1.0), p.text_muted),
-            row![art, details].spacing(8).align_y(Alignment::Center),
+            iced::widget::row![art, details].spacing(8).align_y(Alignment::Center),
         ].spacing(6).into())
     }
 
@@ -90,7 +90,7 @@ impl App {
         let p = self.palette;
         let user = &profile.user;
         let section = |label: &'static str, body: String| {
-            column![
+            iced::widget::column![
                 typography::section_header(label, ts(1.0), p.text_muted),
                 typography::message_body(body, ts(1.0), p.text_normal),
             ].spacing(4)
@@ -100,7 +100,7 @@ impl App {
             username.push_str(" · ");
             username.push_str(pronouns);
         }
-        let mut info = column![
+        let mut info = iced::widget::column![
             text(user.display()).font(bold()).size(ts(20.0)).color(p.text_header),
             typography::subtext_muted(username, ts(1.0), p.text_muted),
             container(Space::new()).width(Length::Fill).height(1).style(bg(p.border_subtle)),
@@ -143,25 +143,25 @@ impl App {
 
     pub(super) fn dm_profile_panel<'a>(&'a self, profile: &'a ProfileView) -> Element<'a, Msg> {
         let p = self.palette;
-        let header = workspace_header(row![
+        let header = workspace_header(iced::widget::row![
             typography::username_header("Profile", ts(1.0), p.text_header),
             Space::new().width(Length::Fill),
             self.chat_header_action(icons::Icon::Close, "Close profile", false, Some(Msg::CloseProfile)),
         ].align_y(Alignment::Center), p.bg_secondary_alt, p.border_subtle);
-        let details = column![
+        let details = iced::widget::column![
             self.profile_banner(profile, true),
             container(self.profile_info(profile)).padding([4, 12]),
             container(button(text("Open profile").size(ts(13.0)).color(p.text_normal))
                 .on_press(Msg::OpenProfile(profile.user.clone())).padding([7, 10])
                 .style(self.sidebar_button_style(false, p.text_normal))).padding([3, 12]),
         ].spacing(4);
-        container(column![header, scrollable(details).height(Length::Fill)])
+        container(iced::widget::column![header, scrollable(details).height(Length::Fill)])
             .width(Length::Fixed(DOCKED_WIDTH)).height(Length::Fill).style(bg(p.bg_secondary_alt)).into()
     }
 
     pub(super) fn profile_layer<'a>(&'a self, profile: &'a ProfileView) -> Element<'a, Msg> {
         let p = self.palette;
-        let mut controls = row![Space::new().width(Length::Fill)];
+        let mut controls = iced::widget::row![Space::new().width(Length::Fill)];
         if !self.is_me(&profile.user.id) {
             controls = controls.push(button(text("Message").size(ts(13.0)).color(p.text_normal))
                 .on_press(Msg::OpenDm(profile.user.id.clone())).padding([6, 8])
@@ -170,7 +170,7 @@ impl App {
         let controls = controls.push(self.chat_header_action(
             icons::Icon::Close, "Close profile", false, Some(Msg::CloseProfile),
         ));
-        let card = container(column![
+        let card = container(iced::widget::column![
             self.profile_banner(profile, false),
             container(scrollable(self.profile_info(profile)).height(Length::Shrink))
                 .max_height(350).padding([4, 10]),
@@ -183,6 +183,6 @@ impl App {
             });
         let scrim = mouse_area(container(Space::new()).width(Length::Fill).height(Length::Fill)
             .style(bg(Color { a: 0.38, ..Color::BLACK }))).on_press(Msg::CloseProfile);
-        stack![scrim, container(mouse_area(card).on_press(Msg::Noop)).center(Length::Fill).padding(10)].into()
+        iced::widget::stack![scrim, container(mouse_area(card).on_press(Msg::Noop)).center(Length::Fill).padding(10)].into()
     }
 }

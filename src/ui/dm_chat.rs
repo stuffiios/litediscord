@@ -20,11 +20,11 @@ impl App {
         let label = typography::username_header(channel.label(), ts(1.0), p.text_header)
             .wrapping(iced::widget::text::Wrapping::None);
         let icon = if channel.is_dm() { icons::Icon::Message } else { icons::Icon::Channel };
-        let mut heading = row![icons::icon(icon, 17.0, p.text_muted)].spacing(7).align_y(Alignment::Center);
+        let mut heading = iced::widget::row![icons::icon(icon, 17.0, p.text_muted)].spacing(7).align_y(Alignment::Center);
         if channel.is_dm() && channel.recipients.len() == 1 {
             let user = &channel.recipients[0];
             let status = self.presence.get(&user.id).map_or("offline", |info| info.status.as_str());
-            let user = row![self.status_avatar(user, 24.0, status, p.bg_primary), label]
+            let user = iced::widget::row![self.status_avatar(user, 24.0, status, p.bg_primary), label]
                 .spacing(7).align_y(Alignment::Center);
             heading = heading.push(button(user).padding(0)
                 .on_press(Msg::OpenProfile(channel.recipients[0].clone()))
@@ -48,7 +48,7 @@ impl App {
             let notice = typography::message_body(
                 self.chat_error.as_deref().unwrap_or("Select a channel to start chatting"), ts(1.0), p.text_muted,
             );
-            return container(column![
+            return container(iced::widget::column![
                 workspace_header(text("Conversations").size(ts(16.0)).font(semibold()).color(p.text_header), p.bg_primary, p.border_subtle),
                 container(notice).center(Length::Fill),
             ]).width(Length::Fill).height(Length::Fill).style(bg(p.bg_primary)).into();
@@ -134,7 +134,7 @@ impl App {
                     .width(144));
             } else {
                 head_row = head_row.push(
-                    button(row![icons::icon(icons::Icon::Search, 15.0, p.text_muted),
+                    button(iced::widget::row![icons::icon(icons::Icon::Search, 15.0, p.text_muted),
                         text("Search").size(ts(12.0)).color(p.text_muted)].spacing(6).align_y(Alignment::Center))
                         .width(110).padding([5, 8]).on_press(Msg::OpenMessageSearch)
                         .style(move |_, _| button::Style {
@@ -162,7 +162,7 @@ impl App {
 
                 if !filtering && self.exhausted.contains(&ch.id) {
                     col = col.push(
-                        column![
+                        iced::widget::column![
                             text(format!("Welcome to {title}!"))
                                 .size(ts(26.0))
                                 .font(bold())
@@ -308,7 +308,7 @@ impl App {
                 let name = attachment.name();
                 chips = chips.push(
                     container(
-                        row![
+                        iced::widget::row![
                             text(name.chars().take(28).collect::<String>())
                                 .size(ts(13.0))
                                 .color(p.text_normal),
@@ -340,7 +340,7 @@ impl App {
             );
         }
         composer = composer.push(
-            container(row![plus, field, emoji_button, send].spacing(8).align_y(Alignment::Center))
+            container(iced::widget::row![plus, field, emoji_button, send].spacing(8).align_y(Alignment::Center))
                 .padding([4, 7])
                 .style(move |_| container::Style {
                     background: Some(Background::Color(p.input_bg)),
@@ -365,7 +365,7 @@ impl App {
             col = col.push(self.dm_call_panel(ch));
         }
         if let Some(query) = &self.message_search {
-            let mut controls = row![].spacing(8).align_y(Alignment::Center);
+            let mut controls = iced::widget::row![].spacing(8).align_y(Alignment::Center);
             if !ch.is_dm() {
                 controls = controls.push(self.history_search_field(query, "Search loaded history by text or author"));
             }
@@ -473,7 +473,7 @@ impl App {
         }
         if m.kind == 3 {
             let time = m.local_time().map(|time| model::clock(&time, self.on("clock24"))).unwrap_or_default();
-            return row![
+            return iced::widget::row![
                 container(icons::icon(icons::Icon::Phone, 16.0, p.status_online)).width(32),
                 text(format!("{} started a call", m.author.display())).size(ts(CHAT_TEXT_SIZE)).color(p.text_muted),
                 text(time).size(ts(11.0)).color(p.text_muted),
@@ -532,7 +532,7 @@ impl App {
             } else {
                 Space::new().into()
             };
-            let mut head = row![
+            let mut head = iced::widget::row![
                 mouse_area(
                     typography::username_header(m.author.display().to_owned(), ts(1.0), p.text_header)
                 )
@@ -579,7 +579,7 @@ impl App {
             None
         };
         if let Some(emoji) = large_emoji {
-            let mut icons = row![].spacing(5);
+            let mut icons = iced::widget::row![].spacing(5);
             for glyph in emoji {
                 icons = icons.push(self.emoji_el(&glyph, ts(LARGE_EMOJI_SIZE)));
             }
@@ -587,7 +587,7 @@ impl App {
         } else if let Some(emojis) = (m.attachments.is_empty() && m.embeds.is_empty())
             .then(|| markdown::standalone_custom_emojis(&content)).flatten()
         {
-            let icons = emojis.iter().fold(row![].spacing(5), |icons, emoji| {
+            let icons = emojis.iter().fold(iced::widget::row![].spacing(5), |icons, emoji| {
                 icons.push(self.custom_emoji(&emoji.id, &emoji.name, ts(LARGE_EMOJI_SIZE)))
             });
             body = body.push(icons);
@@ -621,7 +621,7 @@ impl App {
                     }
                     Block::Bullet(level, spans) => {
                         body = body.push(
-                            row![
+                            iced::widget::row![
                                 Space::new().width(Length::Fixed(8.0 + 18.0 * level as f32)),
                                 icons::icon(icons::Icon::Bullet, if level % 2 == 0 { 13.0 } else { 9.0 }, p.text_muted),
                                 self.rich(&spans, ts(CHAT_TEXT_SIZE)),
@@ -631,7 +631,7 @@ impl App {
                     }
                     Block::Quote(spans) => {
                         // The bar is an overlay so it takes the quote's height.
-                        body = body.push(stack![
+                        body = body.push(iced::widget::stack![
                             container(self.rich(&spans, ts(CHAT_TEXT_SIZE)))
                                 .padding(iced::Padding::ZERO.left(14.0)),
                             container(Space::new())
@@ -738,7 +738,7 @@ impl App {
         }
 
         if !m.reactions.is_empty() {
-            let mut chips = row![].spacing(4);
+            let mut chips = iced::widget::row![].spacing(4);
             for reaction in &m.reactions {
                 let label = reaction.emoji.name.as_deref().unwrap_or("?");
                 let face: Element<'a, Msg> = if reaction.emoji.id.is_none() {
@@ -756,7 +756,7 @@ impl App {
                 let mine = reaction.me;
                 chips = chips.push(
                     button(
-                        row![
+                        iced::widget::row![
                             face,
                             text(reaction.count.to_string()).size(ts(12.0))
                                 .color(if mine { p.text_header } else { p.text_muted }),
@@ -842,7 +842,7 @@ impl App {
                     None => Space::new().width(Length::Fixed(16.0)).into(),
                 };
                 let connector = container(
-                    column![
+                    iced::widget::column![
                         container(Space::new())
                             .width(Length::Fixed(avatar_size / 2.0 + gap))
                             .height(1).style(bg(p.text_muted)),
@@ -852,7 +852,7 @@ impl App {
                 .width(Length::Fixed(avatar_size + gap))
                 .align_x(iced::alignment::Horizontal::Right);
                 outer = outer.push(
-                    row![
+                    iced::widget::row![
                         connector,
                         face,
                         text(format!("@{who}")).size(ts(13.0)).font(bold()).color(p.text_muted),
@@ -865,7 +865,7 @@ impl App {
             }
         }
         let top_pad = if group_start { if is_dm { 15.0 } else { 9.0 } } else { 0.0 };
-        outer = outer.push(row![gutter, body].spacing(gap));
+        outer = outer.push(iced::widget::row![gutter, body].spacing(gap));
         let inner = container(outer)
             .padding(iced::Padding::ZERO.top(top_pad))
             .width(Length::Fill)
@@ -875,12 +875,12 @@ impl App {
             });
         // The stack constrains overlays to the height of its base layer.
         // Reserve the same room before hover so single-line messages don't jump.
-        let base = row![
+        let base = iced::widget::row![
             inner,
             Space::new().height(Length::Fixed(MESSAGE_ACTION_HEIGHT + 2.0 * MESSAGE_ACTION_INSET)),
         ];
         let shown: Element<'a, Msg> = if hovered {
-            stack![
+            iced::widget::stack![
                 base,
                 container(self.hover_bar(m))
                     .width(Length::Fill)

@@ -82,12 +82,12 @@ impl App {
                     .height(Length::Fixed(size * CHAT_LINE_HEIGHT)).into(),
                 Block::Heading(_, spans) => self.embed_rich(&spans, &key, ts(16.0), p.text_header),
                 Block::Subtext(spans) => self.embed_rich(&spans, &key, ts(12.0), p.text_muted),
-                Block::Bullet(_, spans) => row![
+                Block::Bullet(_, spans) => iced::widget::row![
                     icons::icon(icons::Icon::Bullet, 12.0, p.text_muted), self.embed_rich(&spans, &key, size, p.text_normal)
                 ].spacing(7).into(),
                 Block::Quote(spans) => {
                     let quote = self.embed_rich(&spans, &key, size, p.text_muted);
-                    stack![
+                    iced::widget::stack![
                         container(quote).padding(iced::Padding::ZERO.left(12.0)),
                         container(Space::new()).width(3).height(Length::Fill).style(bg(p.text_muted)),
                     ].into()
@@ -160,14 +160,14 @@ impl App {
                 } else {
                     self.embed_markdown(&value, message, &field_key)
                 };
-                group = group.push(column![title, value].spacing(3).width(Length::FillPortion(1)));
+                group = group.push(iced::widget::column![title, value].spacing(3).width(Length::FillPortion(1)));
             }
             content = content.push(group);
         }
 
         let mut has_content = embed.author.is_some() || embed.title.is_some()
             || embed.description.is_some() || !embed.fields.is_empty();
-        let mut header = row![content].spacing(12);
+        let mut header = iced::widget::row![content].spacing(12);
         if let Some(view) = embed.thumbnail.as_ref().and_then(|image| self.embed_image(image, 80.0, 80.0)) {
             has_content = true;
             header = header.push(view);
@@ -215,7 +215,7 @@ impl App {
         let surface = container(card).padding([10, 15]).width(Length::Fill);
         let rule = container(Space::new()).width(Length::Fixed(4.0)).height(Length::Fill).style(bg(accent));
         Some(
-            container(stack![surface, rule])
+            container(iced::widget::stack![surface, rule])
                 .width(Length::Fill)
                 .max_width(500.0)
                 .clip(true)
