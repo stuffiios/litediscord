@@ -64,8 +64,10 @@ static FOCUSED: AtomicBool = AtomicBool::new(true);
 #[cfg(windows)]
 static TASKBAR_COUNT: AtomicU32 = AtomicU32::new(0);
 
-const RAIL_WIDTH: f32 = 62.0;
-const RAIL_ICON_SIZE: f32 = 38.0;
+const RAIL_WIDTH: f32 = 70.0;
+const RAIL_ICON_SIZE: f32 = 46.0;
+const TITLE_HEIGHT: f32 = 34.0;
+const ACTIVE_NOW_WIDTH: f32 = 346.0;
 const DM_POP_DURATION: Duration = Duration::from_millis(190);
 const DIVIDER_WIDTH: f32 = 4.0;
 const CHAT_TEXT_SIZE: f32 = typography::MESSAGE_SIZE;
@@ -93,12 +95,32 @@ fn talk_key(key: &iced::keyboard::Key) -> Option<audio::TalkKey> {
     }
 }
 
+#[cfg(windows)]
+fn resize_edge(x: f32, y: f32, width: f32, height: f32) -> Option<iced::window::Direction> {
+    use iced::window::Direction::*;
+    let horizontal = if x <= 5.0 { -1 } else if x >= width - 5.0 { 1 } else { 0 };
+    let vertical = if y <= 5.0 { -1 } else if y >= height - 5.0 { 1 } else { 0 };
+    match (horizontal, vertical) {
+        (-1, -1) => Some(NorthWest),
+        (0, -1) => Some(North),
+        (1, -1) => Some(NorthEast),
+        (-1, 0) => Some(West),
+        (1, 0) => Some(East),
+        (-1, 1) => Some(SouthWest),
+        (0, 1) => Some(South),
+        (1, 1) => Some(SouthEast),
+        _ => None,
+    }
+}
+
 fn track_events(
     event: iced::Event,
-    _status: iced::event::Status,
+    status: iced::event::Status,
     _window: iced::window::Id,
 ) -> Option<Msg> {
     use iced::keyboard::{Event as Key, Key as K, key::Named};
+    #[cfg(not(windows))]
+    let _ = status;
     match event {
         iced::Event::Keyboard(Key::KeyPressed { key, modifiers, repeat, .. }) => {
             if !repeat && modifiers.is_empty() {
@@ -127,6 +149,15 @@ fn track_events(
         }
         iced::Event::Keyboard(Key::KeyReleased { key, .. }) => {
             return talk_key(&key).map(|key| Msg::VoiceTalkKey(key, false));
+        }
+        #[cfg(windows)]
+        iced::Event::Mouse(iced::mouse::Event::ButtonPressed(iced::mouse::Button::Left))
+            if status == iced::event::Status::Ignored =>
+        {
+            let x = load_f(&CURSOR_X);
+            let y = load_f(&CURSOR_Y);
+            return resize_edge(x, y, load_f(&WIN_W), load_f(&WIN_H))
+                .map(|direction| Msg::WindowAction(WindowAction::Resize(direction)));
         }
         iced::Event::Mouse(iced::mouse::Event::CursorMoved { position }) => {
             CURSOR_X.store(position.x.to_bits(), Ordering::Relaxed);
@@ -173,6 +204,7 @@ fn main() -> iced::Result {
         .scale_factor(|app: &App| app.ui_scale)
         .default_font(FONT_REGULAR)
         .window(iced::window::Settings {
+            decorations: !cfg!(windows),
             size: iced::Size::new(1150.0, 720.0),
             icon: iced::window::icon::from_file_data(include_bytes!("../assets/icon.png"), None).ok(),
             ..Default::default()
@@ -295,6 +327,16 @@ enum AvatarRow {
     Member(String),
 }
 
+#[cfg(windows)]
+#[derive(Debug, Clone, Copy)]
+enum WindowAction {
+    Move,
+    Minimize,
+    ToggleMaximize,
+    Close,
+    Resize(iced::window::Direction),
+}
+
 enum Entry {
     Item(Option<icons::Icon>, String, Msg, bool),
     Sep,
@@ -311,6 +353,8 @@ struct Bootstrap {
 #[derive(Debug, Clone)]
 enum Msg {
     WindowResized,
+    #[cfg(windows)]
+    WindowAction(WindowAction),
     #[cfg(windows)]
     WindowOpened(iced::window::Id),
     WindowFocused,
@@ -436,6 +480,7 @@ enum Msg {
     SetStatus(String),
     HoverMsg(String, bool),
     HoverDm(Option<String>),
+    HoverRail(String, bool),
     HoverAvatar(AvatarRow, bool),
     React(String, String, model::Emoji, bool),
     ActionDone(Result<(), String>),
@@ -626,6 +671,7 @@ struct App {
     popup: Option<Popup>,
     hover_msg: Option<String>,
     hover_dm: Option<String>,
+    hover_rail: Option<String>,
     hover_avatar: Option<AvatarRow>,
     reply_to: Option<(String, String)>,
     editing: Option<String>,
@@ -824,6 +870,7 @@ impl App {
             popup: None,
             hover_msg: None,
             hover_dm: None,
+            hover_rail: None,
             hover_avatar: None,
             reply_to: None,
             editing: None,
@@ -1943,6 +1990,18 @@ impl App {
         match msg {
             Msg::WindowResized => {}
             #[cfg(windows)]
+            Msg::WindowAction(action) => {
+                use iced::window;
+                let Some(id) = self.window_id else { return Task::none() };
+                return match action {
+                    WindowAction::Move => window::drag(id),
+                    WindowAction::Minimize => window::minimize(id, true),
+                    WindowAction::ToggleMaximize => window::toggle_maximize(id),
+                    WindowAction::Close => window::close(id),
+                    WindowAction::Resize(direction) => window::drag_resize(id, direction),
+                };
+            }
+            #[cfg(windows)]
             Msg::WindowOpened(id) => {
                 self.window_id = Some(id);
                 return self.refresh_taskbar_badge();
@@ -2911,9 +2970,9 @@ impl App {
                 config::open_external(&dir.to_string_lossy());
             }
             Msg::Context(menu) => {
-                let (cx, cy) = (load_f(&CURSOR_X), load_f(&CURSOR_Y));
+                let (cx, cy) = (load_f(&CURSOR_X), load_f(&CURSOR_Y) - TITLE_HEIGHT);
                 let (w, h) = self.menu_size(&menu);
-                let (ww, wh) = (load_f(&WIN_W), load_f(&WIN_H));
+                let (ww, wh) = (load_f(&WIN_W), load_f(&WIN_H) - TITLE_HEIGHT);
                 let up = matches!(menu, Menu::Status);
                 let x = cx.min(ww - w - 8.0).max(8.0);
                 let y = if up { cy - h - 8.0 } else { cy }.min(wh - h - 8.0).max(8.0);
@@ -2935,6 +2994,13 @@ impl App {
                 }
             }
             Msg::HoverDm(id) => self.hover_dm = id,
+            Msg::HoverRail(key, entered) => {
+                if entered {
+                    self.hover_rail = Some(key);
+                } else if self.hover_rail.as_ref() == Some(&key) {
+                    self.hover_rail = None;
+                }
+            }
             Msg::HoverAvatar(row, entered) => {
                 if entered {
                     self.hover_avatar = Some(row);
@@ -3502,9 +3568,7 @@ impl App {
                 _ => None,
             }));
         }
-        if self.phase == Phase::Ready {
-            subs.push(iced::event::listen_with(track_events));
-        }
+        subs.push(iced::event::listen_with(track_events));
         if !self.typing.is_empty() {
             subs.push(iced::time::every(Duration::from_secs(1)).map(|_| Msg::Tick));
         }
@@ -3515,21 +3579,15 @@ impl App {
 
     fn view(&self) -> Element<'_, Msg> {
         let p = self.palette;
-        match self.phase {
+        let content: Element<'_, Msg> = match self.phase {
             Phase::Login => self.login_view(),
             Phase::Loading => container(text("Connecting to Discord...").size(ts(20.0)).color(p.text_normal))
                 .center(Length::Fill)
                 .style(bg(p.bg_primary))
                 .into(),
             Phase::Ready => {
-                let base: Element<'_, Msg> = column![
-                    self.navigation_bar(),
-                    row![
-                        self.rail(),
-                        self.sidebar(),
-                        self.divider(Panel::Sidebar),
-                        self.main_pane()
-                    ].height(Length::Fill),
+                let base: Element<'_, Msg> = row![
+                    self.rail(), self.sidebar(), self.divider(Panel::Sidebar), self.main_pane(),
                 ].height(Length::Fill).into();
                 let mut layers = vec![base];
                 if let Some(pv) = &self.profile {
@@ -3551,6 +3609,11 @@ impl App {
                 }
                 stack(layers).into()
             }
+        };
+        if cfg!(windows) || self.phase == Phase::Ready {
+            column![self.navigation_bar(), content].height(Length::Fill).into()
+        } else {
+            content
         }
     }
 
@@ -3582,42 +3645,72 @@ impl App {
         ).into()
     }
 
+    #[cfg(windows)]
+    fn window_control(&self, icon: icons::Icon, action: WindowAction) -> Element<'_, Msg> {
+        let p = self.palette;
+        let close = matches!(action, WindowAction::Close);
+        button(container(icons::icon(icon, 15.0, if close { p.text_header } else { p.text_normal }))
+            .center(Length::Fill))
+            .padding(0).width(44).height(Length::Fixed(TITLE_HEIGHT))
+            .on_press_maybe(self.window_id.map(|_| Msg::WindowAction(action)))
+            .style(move |_, state| button::Style {
+                background: match state {
+                    button::Status::Hovered if close => Some(p.status_dnd),
+                    button::Status::Hovered => Some(p.bg_modifier_hover),
+                    button::Status::Pressed => Some(p.bg_modifier_active),
+                    _ => None,
+                }.map(Background::Color),
+                ..Default::default()
+            }).into()
+    }
+
     fn navigation_bar(&self) -> Element<'_, Msg> {
         let p = self.palette;
-        let context = match &self.section {
-            _ if self.settings_open => "Settings".to_owned(),
-            Section::Home => self.active_channel().map_or_else(|| "Direct messages".into(), Channel::label),
-            Section::Guild(id) => {
-                let server = self.guilds.iter().find(|guild| guild.id == *id)
-                    .map_or("Server", |guild| guild.name.as_str());
-                match self.active_channel() {
-                    Some(channel) => format!("{server}  /  #{}", channel.label()),
-                    None => server.to_owned(),
-                }
+        let ready = self.phase == Phase::Ready;
+        let (icon, label) = if !ready {
+            (icons::Icon::Discord, "Discord Lite".to_owned())
+        } else if self.settings_open {
+            (icons::Icon::Gear, "Settings".to_owned())
+        } else if let Some(channel) = self.active_channel() {
+            if channel.is_dm() {
+                (icons::Icon::Message, channel.label())
+            } else {
+                (icons::Icon::Channel, channel.label())
             }
+        } else {
+            (icons::Icon::Friends, "Friends".to_owned())
         };
         let history_button = |forward, icon, hint| {
-            let enabled = self.history_target(forward).is_some();
-            self.control_icon(icon, hint, 28.0, 5.0, if enabled { p.text_normal } else { p.text_muted },
+            let enabled = ready && self.history_target(forward).is_some();
+            self.control_icon(icon, hint, 24.0, 4.0, if enabled { p.text_normal } else { p.text_muted },
                 None, enabled.then_some(Msg::NavigateHistory(forward)))
         };
-        let context = text(context).size(ts(13.0)).font(semibold()).color(p.text_header)
-            .wrapping(iced::widget::text::Wrapping::None);
-        let unread = !self.unread_channels.is_empty();
-        container(row![
+        let left = container(row![
             history_button(false, icons::Icon::Back, "Back (Alt+Left)"),
             history_button(true, icons::Icon::Forward, "Forward (Alt+Right)"),
-            container(context).width(Length::Fill).clip(true),
-            self.control_icon(icons::Icon::Inbox, "Unread conversations", 28.0, 5.0,
-                if unread { p.brand_blurple } else { p.text_muted }, None,
-                Some(Msg::SetWorkspacePanel(Some(WorkspacePanel::Unread)))),
-            self.control_icon(icons::Icon::Help, "Keyboard shortcuts", 28.0, 5.0,
-                p.text_muted, None, Some(Msg::SetWorkspacePanel(Some(WorkspacePanel::Shortcuts)))),
-            button(text("Find conversation").size(ts(12.0)).color(p.text_normal))
-                .padding([4, 8]).on_press(Msg::OpenSwitcher)
-                .style(self.sidebar_button_style(false, p.text_normal)),
-        ].spacing(6).align_y(Alignment::Center))
-        .padding([4, 10]).width(Length::Fill).style(bg(p.bg_secondary_alt)).into()
+        ].spacing(4)).padding(iced::Padding::ZERO.left(12.0));
+        let title = container(row![
+            icons::icon(icon, 16.0, p.text_muted),
+            text(label).size(ts(12.0)).font(semibold()).color(p.text_header)
+                .wrapping(iced::widget::text::Wrapping::None),
+        ].spacing(6).align_y(Alignment::Center)).center(Length::Fill).clip(true);
+        #[cfg(windows)]
+        let title = mouse_area(title).on_press(Msg::WindowAction(WindowAction::Move))
+            .on_double_click(Msg::WindowAction(WindowAction::ToggleMaximize));
+        let right = row![
+            self.control_icon(icons::Icon::Inbox, "Unread conversations", 32.0, 4.0,
+                if self.unread_channels.is_empty() { p.text_muted } else { p.brand_blurple }, None,
+                ready.then_some(Msg::SetWorkspacePanel(Some(WorkspacePanel::Unread)))),
+            self.control_icon(icons::Icon::Help, "Keyboard shortcuts", 32.0, 4.0, p.text_muted, None,
+                ready.then_some(Msg::SetWorkspacePanel(Some(WorkspacePanel::Shortcuts)))),
+        ];
+        #[cfg(windows)]
+        let right = right
+            .push(self.window_control(icons::Icon::Minimize, WindowAction::Minimize))
+            .push(self.window_control(icons::Icon::Maximize, WindowAction::ToggleMaximize))
+            .push(self.window_control(icons::Icon::Close, WindowAction::Close));
+        container(row![left, title, right].align_y(Alignment::Center))
+            .width(Length::Fill).height(Length::Fixed(TITLE_HEIGHT)).style(bg(p.bg_tertiary)).into()
     }
 
     fn unread_destinations(&self) -> Vec<(String, String, Target)> {
@@ -3808,6 +3901,8 @@ impl App {
         list = list.push(rail_button(
             p,
             RailIcon::Home,
+            "home".to_owned(),
+            self.hover_rail.as_deref() == Some("home"),
             self.section == Section::Home,
             home_unread,
             home_badge,
@@ -3836,9 +3931,10 @@ impl App {
                 label: initials(author.map_or_else(|| dm.label(), |user| user.display().to_owned()).as_str()),
                 progress,
             };
+            let key = format!("dm:{}", dm.id);
+            let hovered = self.hover_rail.as_ref() == Some(&key);
             list = list.push(rail_button(
-                p,
-                icon,
+                p, icon, key, hovered,
                 false,
                 true,
                 self.mentions.get(&dm.id).copied().unwrap_or(0),
@@ -3852,9 +3948,10 @@ impl App {
                 Some(h) => RailIcon::Image(h.clone()),
                 None => RailIcon::Text(initials(&g.name)),
             };
+            let key = format!("guild:{}", g.id);
+            let hovered = self.hover_rail.as_ref() == Some(&key);
             list = list.push(rail_button(
-                p,
-                icon,
+                p, icon, key, hovered,
                 self.section == Section::Guild(g.id.clone()),
                 self.unread_guilds.contains(&g.id),
                 self.guild_mentions.get(&g.id).copied().unwrap_or(0),
@@ -3880,21 +3977,40 @@ impl App {
         container(column![body, self.voice_panel(), self.user_panel()])
             .width(Length::Fixed(self.sidebar_width()))
             .height(Length::Fill)
-            .style(bg(p.bg_secondary))
+            .clip(true)
+            .style(move |_| container::Style {
+                background: Some(Background::Color(p.bg_secondary)),
+                border: border::rounded(iced::border::Radius::default().top_left(8)),
+                ..Default::default()
+            })
             .into()
     }
 
     fn home_sidebar(&self) -> Element<'_, Msg> {
         let p = self.palette;
         let search = workspace_header(
-            text_input("Find or start a conversation", &self.dm_filter)
-                .on_input(Msg::DmFilter)
-                .padding([6, 8])
-                .size(ts(14.0))
-                .style(input_style(p)),
+            button(container(row![
+                icons::icon(icons::Icon::Search, 14.0, p.text_muted),
+                text("Find or start a conversation").size(ts(12.0)).color(p.text_normal)
+                    .wrapping(iced::widget::text::Wrapping::None),
+            ].spacing(6).align_y(Alignment::Center)).center_y(Length::Fill).clip(true))
+                .width(Length::Fill).height(28).padding([0, 8])
+                .on_press(Msg::OpenSwitcher)
+                .style(move |_, state| button::Style {
+                    background: Some(Background::Color(if matches!(state, button::Status::Hovered) {
+                        p.bg_modifier_hover
+                    } else {
+                        p.bg_tertiary
+                    })),
+                    border: border::rounded(4),
+                    ..Default::default()
+                }),
             p.bg_secondary,
             p.border_subtle,
         );
+        let filter = container(text_input("Filter direct messages", &self.dm_filter)
+            .on_input(Msg::DmFilter).padding([4, 6]).size(ts(12.0)).style(input_style(p)))
+            .padding([0, 8]);
 
         let sel = self.show_friends;
         let color = if sel { p.text_header } else { p.text_muted };
@@ -3920,9 +4036,9 @@ impl App {
             .map(|c| self.dm_item(c))
             .collect();
         let list =
-            scrollable(Column::with_children(items).spacing(2).padding([0, 8])).height(Length::Fill);
+            scrollable(Column::with_children(items).spacing(1).padding([0, 8])).height(Length::Fill);
 
-        column![search, friends_btn, label, list].into()
+        column![search, friends_btn, label, filter, list].spacing(3).into()
     }
 
     fn guild_sidebar(&self, id: &str) -> Element<'_, Msg> {
@@ -4081,7 +4197,8 @@ impl App {
         let selected = self.current.as_ref().is_some_and(|cur| cur.id == c.id);
         let unread = self.unread_channels.contains(&c.id);
         let color = if selected || unread { p.text_header } else { p.text_muted };
-        let mut t = typography::channel_item(c.label(), ts(1.0), color);
+        let mut t = typography::channel_item(c.label(), ts(1.0), color)
+            .wrapping(iced::widget::text::Wrapping::None);
         if unread && !selected {
             t = t.font(bold());
         }
@@ -4094,15 +4211,15 @@ impl App {
                     let info = self.presence.get(&u.id);
                     let status = info.map(|i| i.status.as_str()).unwrap_or("offline");
                     (
-                        self.status_avatar(u, 30.0, status, surface),
+                        self.status_avatar(u, 32.0, status, surface),
                         info.and_then(|i| i.activity.clone()),
                     )
                 }
                 _ => (
                     container(icons::icon(icons::Icon::Friends, 17.0, p.text_normal))
-                        .center(Length::Fixed(30.0)).style(move |_| container::Style {
+                        .center(Length::Fixed(32.0)).style(move |_| container::Style {
                             background: Some(Background::Color(p.bg_secondary_alt)),
-                            border: border::rounded(15.0),
+                            border: border::rounded(16.0),
                             ..Default::default()
                         }).into(),
                     Some(format!("{} Members", c.recipients.len() + 1)),
@@ -4122,11 +4239,16 @@ impl App {
         };
         let mut names = Column::new().push(name_row);
         if let Some(s) = subtitle {
-            names = names.push(text(s).size(ts(11.0)).color(p.text_muted));
+            names = names.push(typography::subtext_muted(s, ts(1.0), p.text_muted)
+                .wrapping(iced::widget::text::Wrapping::None));
         }
-        let main = button(row![face, names].spacing(10).align_y(Alignment::Center))
+        let names = container(names).width(Length::Fill).clip(true)
+            .padding(iced::Padding::ZERO.right(if hovered || self.mentions.contains_key(&c.id) { 28.0 } else { 0.0 }));
+        let main = button(container(row![face, names].spacing(8).align_y(Alignment::Center))
+            .center_y(Length::Fill))
             .width(Length::Fill)
-            .padding([4, 8])
+            .height(42)
+            .padding([0, 8])
             .on_press(Msg::SelectChannel(c.clone()))
             .style(self.sidebar_button_style(selected, color));
 
@@ -4266,7 +4388,7 @@ impl App {
             row![
                 icons::icon(icons::Icon::Signal, 14.0, signal_color),
                 text(if self.voice_joined { "Voice Connected" } else { "Connecting..." })
-                    .size(ts(13.0)).font(bold()).color(signal_color),
+                    .size(ts(13.0)).font(semibold()).color(signal_color),
             ].spacing(6).align_y(Alignment::Center),
             text(self.audio_issue.clone().unwrap_or_else(|| {
                 if self.voice_ready || self.voice_status.is_empty() {
@@ -4280,14 +4402,8 @@ impl App {
         ]
         .spacing(2)
         .width(Length::Fill);
-        let hang = button(icons::icon(icons::Icon::Hangup, 18.0, p.text_normal))
-            .padding(7)
-            .on_press(Msg::LeaveVoice)
-            .style(move |_, st| button::Style {
-                background: Some(Background::Color(if matches!(st, button::Status::Hovered) { p.bg_modifier_hover } else { p.bg_modifier_selected })),
-                border: border::rounded(6),
-                ..Default::default()
-            });
+        let hang = self.control_icon(icons::Icon::Hangup, "Disconnect", 32.0, 4.0,
+            p.text_normal, Some(p.bg_modifier_selected), Some(Msg::LeaveVoice));
         let settings = iced::widget::tooltip(
             button(icons::icon(icons::Icon::Gear, 16.0, p.text_muted))
                 .padding(6)
@@ -4299,8 +4415,10 @@ impl App {
             iced::widget::tooltip::Position::Top,
         );
         container(
-            container(row![info, settings, hang].spacing(6).align_y(Alignment::Center))
-                .padding([6, 8])
+            container(column![
+                container(row![info, settings, hang].spacing(4).align_y(Alignment::Center)).padding([8, 10]),
+                container(Space::new()).height(1).width(Length::Fill).style(bg(p.border_subtle)),
+            ])
                 .width(Length::Fill)
                 .style(move |_| container::Style {
                     background: Some(Background::Color(p.bg_secondary_alt)),
@@ -4368,7 +4486,7 @@ impl App {
         };
 
         let info = column![
-            text(name).size(ts(15.0)).font(semibold()).color(p.text_header)
+            text(name).size(ts(14.0)).font(semibold()).color(p.text_header)
                 .wrapping(iced::widget::text::Wrapping::None),
             subtitle,
         ]
@@ -4416,7 +4534,8 @@ impl App {
 
         container(
             container(top)
-                .padding(10)
+                .padding([0, 8])
+                .center_y(Length::Fixed(52.0))
                 .width(Length::Fill)
                 .style(move |_| container::Style {
                     background: Some(Background::Color(p.bg_secondary_alt)),
@@ -4434,7 +4553,7 @@ impl App {
         let tab = |label: &'static str, t: HomeTab| {
             let sel = self.home_tab == t;
             button(text(label).size(ts(15.0)).color(if sel { p.text_header } else { p.text_muted }))
-                .padding([4, 12])
+                .padding([4, 8])
                 .on_press(Msg::SetHomeTab(t))
                 .style(move |_, st| {
                     let bgc = if sel {
@@ -4447,24 +4566,31 @@ impl App {
                     button::Style {
                         background: bgc.map(Background::Color),
                         text_color: p.text_normal,
-                        border: border::rounded(6),
+                        border: border::rounded(4),
                         ..Default::default()
                     }
                 })
         };
 
+        let tabs = row![
+            icons::icon(icons::Icon::Friends, 18.0, p.text_muted),
+            typography::username_header("Friends", ts(1.0), p.text_header),
+            container(Space::new()).width(1).height(24).style(bg(p.border_subtle)),
+            tab("Online", HomeTab::Online),
+            tab("All", HomeTab::All),
+            tab("Pending", HomeTab::Pending),
+            tab("Blocked", HomeTab::Blocked),
+            iced::widget::tooltip(
+                button(text("Add friend").size(ts(13.0)).font(semibold()).color(Color::WHITE))
+                    .padding([4, 8]).on_press(Msg::OpenLink("https://discord.com/channels/@me".into()))
+                    .style(move |_, state| solid_button(p.status_online, state)),
+                text("Open Discord to add a friend").size(ts(12.0)),
+                iced::widget::tooltip::Position::Bottom,
+            ),
+        ].spacing(6).align_y(Alignment::Center);
         let header = workspace_header(
-            row![
-                text("Friends").size(ts(16.0)).font(semibold()).color(p.text_header),
-                tab("Online", HomeTab::Online),
-                tab("All", HomeTab::All),
-                tab("Pending", HomeTab::Pending),
-                tab("Blocked", HomeTab::Blocked),
-            ]
-            .spacing(8)
-            .align_y(Alignment::Center),
-            p.bg_primary,
-            p.bg_tertiary,
+            scrollable(tabs).direction(scrollable::Direction::Horizontal(scrollable::Scrollbar::new().width(0).scroller_width(0))),
+            p.bg_primary, p.border_subtle,
         );
 
         // A row without status or actions (pending requests and blocked users).
@@ -4485,7 +4611,7 @@ impl App {
             .into()
         };
 
-        let mut list = Column::new().spacing(2).padding([8, 16]);
+        let mut list = Column::new().padding([8, 20]);
         match self.home_tab {
             HomeTab::Pending => {
                 list = list.push(
@@ -4566,7 +4692,7 @@ impl App {
                     let row_id = AvatarRow::Friend(u.id.clone());
                     let surface = if self.hover_avatar.as_ref() == Some(&row_id) { p.bg_modifier_hover } else { p.bg_primary };
                     let info = row![
-                        self.status_avatar(u, 36.0, status, surface),
+                        self.status_avatar(u, 32.0, status, surface),
                         column![name_row, text(sub).size(ts(13.0)).color(p.text_muted)]
                             .spacing(1).width(Length::Fill),
                     ].spacing(10).align_y(Alignment::Center);
@@ -4576,15 +4702,19 @@ impl App {
                         .on_press(open_dm.clone()).style(|_, _| button::Style::default());
                     let actions = row![
                         profile,
-                        self.control_icon(icons::Icon::Message, "Message", 36.0, 18.0, p.text_normal, Some(p.bg_secondary_alt), Some(open_dm)),
-                        self.control_icon(icons::Icon::MoreVertical, "More actions", 36.0, 18.0, p.text_normal, Some(p.bg_secondary_alt), Some(menu.clone())),
+                        self.control_icon(icons::Icon::Message, "Message", 36.0, 18.0, p.text_normal, Some(p.bg_secondary), Some(open_dm)),
+                        self.control_icon(icons::Icon::MoreVertical, "More actions", 36.0, 18.0, p.text_normal, Some(p.bg_secondary), Some(menu.clone())),
                     ].spacing(8).align_y(Alignment::Center);
                     list = list.push(mouse_area(
-                        container(actions).width(Length::Fill).padding([9, 10]).style(move |_| container::Style {
-                            background: Some(Background::Color(surface)),
-                            border: border::rounded(7),
-                            ..Default::default()
-                        })
+                        column![
+                            container(Space::new()).width(Length::Fill).height(1).style(bg(p.border_subtle)),
+                            container(actions).width(Length::Fill).center_y(Length::Fixed(61.0))
+                                .padding([0, 10]).style(move |_| container::Style {
+                                    background: Some(Background::Color(surface)),
+                                    border: border::rounded(8),
+                                    ..Default::default()
+                                }),
+                        ]
                     ).on_enter(Msg::HoverAvatar(row_id.clone(), true))
                      .on_exit(Msg::HoverAvatar(row_id, false))
                      .on_right_press(menu));
@@ -4593,8 +4723,9 @@ impl App {
         }
 
         let mut body = row![scrollable(list).width(Length::Fill).height(Length::Fill)];
-        if self.room_for_right_panel() {
-            body = body.push(self.divider(Panel::Right)).push(self.active_now());
+        if load_f(&WIN_W) >= RAIL_WIDTH + self.sidebar_width() + MIN_CHAT_WIDTH + ACTIVE_NOW_WIDTH {
+            body = body.push(container(Space::new()).width(1).height(Length::Fill).style(bg(p.border_subtle)))
+                .push(self.active_now());
         }
 
         container(column![header, body])
@@ -4624,13 +4755,15 @@ impl App {
 
         if active.is_empty() {
             col = col.push(
-                column![
-                    text("It's quiet for now...").size(ts(16.0)).font(bold()).color(p.text_header),
-                    text("When a friend starts an activity, like playing a game, we'll show it here!")
-                        .size(ts(13.0))
-                        .color(p.text_muted),
-                ]
-                .spacing(6),
+                container(column![
+                    text("It's quiet for now").size(ts(16.0)).font(semibold()).color(p.text_header),
+                    typography::subtext_muted("Friends' activities appear here.", ts(1.0), p.text_muted),
+                ].spacing(5).align_x(Alignment::Center))
+                    .center_x(Length::Fill).padding(16).style(move |_| container::Style {
+                        background: Some(Background::Color(p.bg_secondary)),
+                        border: border::rounded(8),
+                        ..Default::default()
+                    }),
             );
         }
         for (u, info) in active {
@@ -4660,9 +4793,9 @@ impl App {
         }
 
         container(col)
-            .width(Length::Fixed(self.right_w))
+            .width(Length::Fixed(ACTIVE_NOW_WIDTH))
             .height(Length::Fill)
-            .padding(20)
+            .padding(16)
             .into()
     }
 
@@ -7945,6 +8078,8 @@ enum RailIcon {
 fn rail_button<'a>(
     p: Palette,
     icon: RailIcon,
+    key: String,
+    hovered: bool,
     selected: bool,
     unread: bool,
     badge: u32,
@@ -7953,7 +8088,9 @@ fn rail_button<'a>(
     ctx: Option<Msg>,
 ) -> Element<'a, Msg> {
     let pill_h = if selected {
-        28.0
+        38.0
+    } else if hovered {
+        20.0
     } else if unread {
         8.0
     } else {
@@ -7964,11 +8101,12 @@ fn rail_button<'a>(
         .height(Length::Fixed(pill_h))
         .style(move |_| container::Style {
             background: Some(Background::Color(p.text_header)),
-            border: border::rounded(2),
+            border: border::rounded(iced::border::Radius::default().right(4)),
             ..Default::default()
         });
 
     let home = matches!(&icon, RailIcon::Home);
+    let radius = if selected || hovered { 14.0 } else { RAIL_ICON_SIZE / 2.0 };
     let face: Element<'a, Msg> = match icon {
         RailIcon::Home => {
             let brightness = 0.299 * p.brand_blurple.r + 0.587 * p.brand_blurple.g + 0.114 * p.brand_blurple.b;
@@ -8003,14 +8141,16 @@ fn rail_button<'a>(
         RailIcon::Image(h) => image(h)
             .width(Length::Fixed(RAIL_ICON_SIZE))
             .height(Length::Fixed(RAIL_ICON_SIZE))
-            .border_radius(if selected { 11.0 } else { 15.0 })
+            .border_radius(radius)
             .into(),
     };
 
     let btn = button(face).padding(0).on_press(msg).style(move |_, status| {
-        let hovered = matches!(status, button::Status::Hovered);
-        let radius = if selected || hovered { 11.0 } else { 15.0 };
-        let color = if home || selected || hovered { p.brand_blurple } else { p.bg_primary };
+        let color = if home || selected || hovered || matches!(status, button::Status::Pressed) {
+            p.brand_blurple
+        } else {
+            p.bg_primary
+        };
         button::Style {
             background: Some(Background::Color(color)),
             text_color: Color::WHITE,
@@ -8056,9 +8196,13 @@ fn rail_button<'a>(
         None => face,
     };
 
-    row![pill, Space::new().width(Length::Fixed(6.0)), face]
-        .align_y(Alignment::Center)
-        .into()
+    let face = mouse_area(face)
+        .on_enter(Msg::HoverRail(key.clone(), true))
+        .on_exit(Msg::HoverRail(key, false));
+    stack![
+        container(face).center(Length::Fill),
+        container(pill).width(Length::Fill).height(Length::Fill).center_y(Length::Fill),
+    ].width(Length::Fixed(RAIL_WIDTH)).height(Length::Fixed(RAIL_ICON_SIZE)).into()
 }
 
 /// Red pill with an unread/mention count.
@@ -8113,6 +8257,15 @@ mod tests {
             last_message_id: None,
             topic: None,
         }
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn frameless_resize_only_captures_window_edges() {
+        use iced::window::Direction::*;
+        assert!(matches!(resize_edge(2.0, 1.0, 900.0, 650.0), Some(NorthWest)));
+        assert!(matches!(resize_edge(898.0, 647.0, 900.0, 650.0), Some(SouthEast)));
+        assert!(resize_edge(450.0, 34.0, 900.0, 650.0).is_none());
     }
 
     #[test]
