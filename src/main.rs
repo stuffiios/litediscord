@@ -333,6 +333,7 @@ enum Msg {
     DownloadEmojiFont,
     OpenAppFolder,
     OpenLink(String),
+    RevealEmbedSpoiler(String),
 
     OpenSettings,
     CloseSettings,
@@ -516,6 +517,7 @@ struct App {
     images_pending: HashSet<String>,
     media: HashMap<String, Handle>,
     media_pending: HashSet<String>,
+    revealed_embed_spoilers: HashSet<String>,
 
     themes: Vec<NamedTheme>,
     theme_name: String,
@@ -702,6 +704,7 @@ impl App {
             images_pending: HashSet::new(),
             media: HashMap::new(),
             media_pending: HashSet::new(),
+            revealed_embed_spoilers: HashSet::new(),
             themes,
             theme_name: cfg.theme.clone(),
             palette,
@@ -1024,6 +1027,53 @@ impl App {
                     StagedAttachment::File("C:/docs/report-final.pdf".into()),
                 ];
                 self.set_composer_text("check these out");
+            }
+            "embeds" => {
+                let icon = "https://cdn.discordapp.com/demo/lite-embed-icon.png";
+                let banner = "https://cdn.discordapp.com/demo/lite-embed-banner.png";
+                self.media.insert(icon.into(), Handle::from_bytes(include_bytes!("../assets/icon.png").as_slice()));
+                let (width, height) = (480u32, 180u32);
+                let mut pixels = Vec::with_capacity((width * height * 4) as usize);
+                for y in 0..height {
+                    for x in 0..width {
+                        let light = ((x + y) * 96 / (width + height)) as u8;
+                        let wave = 62.0 + 24.0 * (x as f32 / 54.0).sin();
+                        let ridge = if y as f32 > wave { 0 } else { 46 };
+                        pixels.extend([20 + light, 39 + light + ridge, 76 + light + ridge, 255]);
+                    }
+                }
+                self.media.insert(banner.into(), Handle::from_rgba(width, height, pixels));
+                self.messages.insert("chat".into(), vec![msg(json!({
+                    "id": "101", "channel_id": "chat", "author": user("7", "statusbot", "Status Bot"),
+                    "timestamp": Local::now().to_rfc3339(), "content": "Embed preview",
+                    "embeds": [
+                        {
+                            "author": {"name": "Status service", "icon_url": icon},
+                            "title": "Service overview", "url": "https://example.com/status",
+                            "description": "All systems operational.", "color": 4113781,
+                            "thumbnail": {"url": icon, "width": 64, "height": 64},
+                            "fields": [
+                                {"name":"Gateway","value":"Online","inline":true},
+                                {"name":"API","value":"42 ms","inline":true},
+                                {"name":"Voice","value":"Available","inline":true},
+                                {"name":"Region","value":"Frankfurt","inline":true},
+                                {"name":"Uptime","value":"99.99%","inline":true},
+                                {"name":"Maintenance","value":"No maintenance scheduled."}
+                            ],
+                            "footer": {"text": "Last checked", "icon_url": icon},
+                            "timestamp": Local::now().to_rfc3339()
+                        },
+                        {
+                            "title": "Release notes", "color": 10450687,
+                            "description": "**Voice updates** · _Preview_\n> Try the new device selector.\n[Release guide](https://example.com/)\n||Early access opens Friday||\n```text\nconnection: ready\n```"
+                        },
+                        {
+                            "title": "Community banner",
+                            "image": {"url": banner, "width": width, "height": height},
+                            "footer": {"text": "Artwork preview"}
+                        }
+                    ]
+                }))]);
             }
             "viewer" => {
                 let (w, h) = (640u32, 400u32);
@@ -1847,6 +1897,7 @@ impl App {
                 self.guilds.clear();
                 self.channels.clear();
                 self.dms.clear();
+                self.revealed_embed_spoilers.clear();
                 self.profile = None;
                 self.emoji_guilds.clear();
                 self.guild_emojis.clear();
@@ -3027,9 +3078,12 @@ impl App {
                 }
             }
             Msg::OpenLink(url) => {
-                if url.starts_with("http://") || url.starts_with("https://") {
-                    config::open_external(&url);
+                if let Some(url) = model::web_link(&url) {
+                    config::open_external(url);
                 }
+            }
+            Msg::RevealEmbedSpoiler(key) => {
+                self.revealed_embed_spoilers.insert(key);
             }
 
             Msg::OpenSettings => self.settings_open = true,
@@ -5027,13 +5081,14 @@ impl App {
             .flat_map(|s| {
                 // Split out emoji so they can use the emoji font.
                 let pieces: Vec<(String, bool)> = match emoji_font {
-                    Some(_) if !s.code && emoji::has_emoji(&s.text) => emoji::split(&s.text)
+                    Some(_) if !s.spoiler && !s.code && emoji::has_emoji(&s.text) => emoji::split(&s.text)
                         .into_iter()
                         .map(|g| match g {
                             emoji::Seg::Text(t) => (t, false),
                             emoji::Seg::Emoji(e) => (e, true),
                         })
                         .collect(),
+                    _ if s.spoiler => vec![(format!("||{}||", s.text), false)],
                     _ => vec![(s.text.clone(), false)],
                 };
                 pieces.into_iter().map(move |(piece, is_emoji)| (s, piece, is_emoji))
@@ -5120,7 +5175,45 @@ impl App {
                 .find(|other| other.author.id == id).map(|other| other.author.display().to_owned()))
     }
 
-    fn embed_markdown(&self, content: &str, message: &Message) -> Element<'static, Msg> {
+    fn embed_rich(
+        &self, spans: &[markdown::Span], key: &str, size: f32, color: Color,
+    ) -> Element<'static, Msg> {
+        if !spans.iter().any(|span| span.spoiler) {
+            return self.rich_colored(spans, size, Some(color));
+        }
+        let p = self.palette;
+        let mut line = iced::widget::Row::new().align_y(Alignment::Center);
+        let mut start = 0;
+        for (index, span) in spans.iter().enumerate().filter(|(_, span)| span.spoiler) {
+            if start < index {
+                line = line.push(self.rich_colored(&spans[start..index], size, Some(color)));
+            }
+            let key = format!("{key}/{index}/{}", span.text);
+            let revealed = self.revealed_embed_spoilers.contains(&key);
+            let label = if revealed { span.text.clone() } else { "Reveal spoiler".into() };
+            line = line.push(
+                button(text(label).size(size).color(p.text))
+                    .padding([1, 5])
+                    .on_press_maybe((!revealed).then_some(Msg::RevealEmbedSpoiler(key)))
+                    .style(move |_, status| button::Style {
+                        background: Some(Background::Color(if revealed || matches!(status, button::Status::Hovered) {
+                            p.selected
+                        } else {
+                            p.rail
+                        })),
+                        border: border::rounded(4),
+                        ..Default::default()
+                    }),
+            );
+            start = index + 1;
+        }
+        if start < spans.len() {
+            line = line.push(self.rich_colored(&spans[start..], size, Some(color)));
+        }
+        line.wrap().into()
+    }
+
+    fn embed_markdown(&self, content: &str, message: &Message, key: &str) -> Element<'static, Msg> {
         let p = self.palette;
         let content = markdown::resolve_tokens(
             content,
@@ -5129,16 +5222,25 @@ impl App {
                 .and_then(|channel| channel.name.clone()),
         );
         let mut lines = Column::new().spacing(3).width(Length::Fill);
-        for block in markdown::parse(&content) {
+        for (index, block) in markdown::parse(&content).into_iter().enumerate() {
             let size = ts(14.0);
+            let key = format!("{key}/{index}");
             lines = lines.push(match block {
-                Block::Text(spans) => self.rich(&spans, size),
-                Block::Blank => Space::new().height(Length::Fixed(size * 0.65)).into(),
-                Block::Spacer => Space::new().height(Length::Fixed(size * CHAT_LINE_HEIGHT)).into(),
-                Block::Heading(_, spans) => self.rich_colored(&spans, ts(16.0), Some(p.header)),
-                Block::Subtext(spans) => self.rich_colored(&spans, ts(12.0), Some(p.muted)),
-                Block::Bullet(_, spans) => row![text("•").color(p.muted), self.rich(&spans, size)].spacing(7).into(),
-                Block::Quote(spans) => self.quote_block(&spans, size, p.muted),
+                Block::Text(spans) => self.embed_rich(&spans, &key, size, p.text),
+                Block::Blank | Block::Spacer => Space::new()
+                    .height(Length::Fixed(size * CHAT_LINE_HEIGHT)).into(),
+                Block::Heading(_, spans) => self.embed_rich(&spans, &key, ts(16.0), p.header),
+                Block::Subtext(spans) => self.embed_rich(&spans, &key, ts(12.0), p.muted),
+                Block::Bullet(_, spans) => row![
+                    text("•").color(p.muted), self.embed_rich(&spans, &key, size, p.text)
+                ].spacing(7).into(),
+                Block::Quote(spans) => {
+                    let quote = self.embed_rich(&spans, &key, size, p.muted);
+                    stack![
+                        container(quote).padding(iced::Padding::ZERO.left(12.0)),
+                        container(Space::new()).width(3).height(Length::Fill).style(bg(p.muted)),
+                    ].into()
+                }
                 Block::Code(code) => container(text(code).font(Font::MONOSPACE).size(ts(13.0)).color(p.text))
                     .padding(8).style(bg(p.input)).into(),
             });
@@ -5146,78 +5248,110 @@ impl App {
         lines.into()
     }
 
-    fn quote_block(&self, spans: &[markdown::Span], size: f32, color: Color) -> Element<'static, Msg> {
-        let rule = Color { a: 0.55, ..self.palette.muted };
-        stack![
-            container(self.rich_colored(spans, size, Some(color)))
-                .padding(iced::Padding::ZERO.left(12.0)),
-            container(Space::new())
-                .width(Length::Fixed(3.0))
-                .height(Length::Fill)
-                .style(move |_| container::Style {
-                    background: Some(Background::Color(rule)),
-                    border: border::rounded(2),
-                    ..Default::default()
-                }),
-        ].into()
+    fn embed_label(&self, label: String, url: Option<&str>, size: f32) -> Element<'static, Msg> {
+        let p = self.palette;
+        let url = url.and_then(model::web_link).map(str::to_owned);
+        let label = text(label).size(size).font(bold()).color(if url.is_some() { p.link } else { p.header });
+        if let Some(url) = url {
+            button(label).on_press(Msg::OpenLink(url)).padding(0)
+                .style(|_, _| button::Style::default()).into()
+        } else {
+            label.into()
+        }
     }
 
-    fn embed_card(&self, embed: &model::Embed, message: &Message) -> Option<Element<'_, Msg>> {
+    fn embed_icon(&self, url: Option<&str>, size: f32) -> Option<Element<'static, Msg>> {
+        let handle = self.media.get(url?)?.clone();
+        Some(image(handle).width(Length::Fixed(size)).height(Length::Fixed(size))
+            .content_fit(iced::ContentFit::Cover).border_radius(size / 2.0).into())
+    }
+
+    fn embed_card(
+        &self, embed: &model::Embed, message: &Message, index: usize, now: &chrono::DateTime<Local>,
+    ) -> Option<Element<'_, Msg>> {
         let p = self.palette;
         if embed.kind == "image" && embed.title.is_none() && embed.description.is_none() {
             let image = embed.image.as_ref().or(embed.thumbnail.as_ref())?;
             return self.embed_image(image, 400.0, 300.0);
         }
-        let mut content = Column::new().spacing(6).width(Length::Fill);
+        let key = format!("{}/{}/{index}", message.channel_id, message.id);
+        let [author_icon, footer_icon] = embed.icons();
+        let mut content = Column::new().spacing(8).width(Length::Fill);
         if let Some(author) = &embed.author {
-            content = content.push(text(author.name.clone()).size(ts(12.0)).color(p.muted));
+            let mut author_row = iced::widget::Row::new().spacing(7).align_y(Alignment::Center);
+            if let Some(icon) = self.embed_icon(author_icon, 22.0) {
+                author_row = author_row.push(icon);
+            }
+            content = content.push(author_row.push(self.embed_label(
+                author.name.chars().take(256).collect(), author.url.as_deref(), ts(13.0),
+            )));
         }
         if let Some(title) = &embed.title {
-            if let Some(url) = embed.url.as_ref().filter(|url| url.starts_with("https://") || url.starts_with("http://")) {
-                content = content.push(
-                    button(text(title.clone()).size(ts(15.0)).font(bold()).color(p.link))
-                        .padding(0)
-                        .on_press(Msg::OpenLink(url.clone()))
-                        .style(|_, _| button::Style::default()),
-                );
-            } else {
-                content = content.push(self.embed_markdown(&format!("**{title}**"), message));
-            }
+            content = content.push(self.embed_label(
+                title.chars().take(256).collect(), embed.url.as_deref(), ts(16.0),
+            ));
         }
         if let Some(description) = &embed.description {
-            content = content.push(self.embed_markdown(description, message));
+            let description: String = description.chars().take(4096).collect();
+            content = content.push(self.embed_markdown(&description, message, &format!("{key}/description")));
         }
-        for field in &embed.fields {
-            if !field.name.trim().is_empty() {
-                content = content.push(self.embed_markdown(&format!("**{}**", field.name), message));
+        let mut field_index = 0;
+        for fields in embed.field_rows() {
+            let mut group = iced::widget::Row::new().spacing(10);
+            for field in fields {
+                let name: String = field.name.chars().take(256).collect();
+                let value: String = field.value.chars().take(1024).collect();
+                let field_key = format!("{key}/field/{field_index}");
+                field_index += 1;
+                let title = self.embed_markdown(&format!("**{name}**"), message, &format!("{field_key}/name"));
+                let value = if value.trim_matches(|ch: char| ch.is_whitespace() || ch == '\u{200b}').is_empty() {
+                    Space::new().height(Length::Fixed(ts(14.0) * CHAT_LINE_HEIGHT)).into()
+                } else {
+                    self.embed_markdown(&value, message, &field_key)
+                };
+                group = group.push(column![title, value].spacing(3).width(Length::FillPortion(1)));
             }
-            content = content.push(self.embed_markdown(&field.value, message));
+            content = content.push(group);
         }
-        if let Some(image) = &embed.image {
-            if let Some(view) = self.embed_image(image, 400.0, 300.0) {
-                content = content.push(view);
+
+        let mut has_content = embed.author.is_some() || embed.title.is_some()
+            || embed.description.is_some() || !embed.fields.is_empty();
+        let mut header = row![content].spacing(12);
+        if let Some(view) = embed.thumbnail.as_ref().and_then(|image| self.embed_image(image, 72.0, 72.0)) {
+            has_content = true;
+            header = header.push(view);
+        }
+        let mut card = Column::new().spacing(9);
+        if has_content {
+            card = card.push(header);
+        }
+        if let Some(view) = embed.image.as_ref().and_then(|image| self.embed_image(image, 400.0, 300.0)) {
+            has_content = true;
+            card = card.push(view);
+        }
+        let timestamp = embed.timestamp_label(now, self.on("clock24"));
+        if embed.footer.is_some() || timestamp.is_some() {
+            has_content = true;
+            let mut footer = iced::widget::Row::new().spacing(6).align_y(Alignment::Center);
+            if let Some(icon) = self.embed_icon(footer_icon, 18.0) {
+                footer = footer.push(icon);
             }
-        }
-        if let Some(footer) = &embed.footer {
-            content = content.push(text(footer.text.clone()).size(ts(11.0)).color(p.muted));
-        }
-        let mut card = row![content].spacing(10);
-        if let Some(thumbnail) = &embed.thumbnail {
-            if let Some(view) = self.embed_image(thumbnail, 72.0, 72.0) {
-                card = card.push(view);
+            let mut label: String = embed.footer.iter().flat_map(|footer| footer.text.chars()).take(2048).collect();
+            if let Some(timestamp) = timestamp {
+                if !label.is_empty() {
+                    label.push_str(" · ");
+                }
+                label.push_str(&timestamp);
             }
+            card = card.push(footer.push(text(label).size(ts(12.0)).color(p.muted)));
         }
-        if embed.title.is_none() && embed.description.is_none() && embed.author.is_none()
-            && embed.footer.is_none() && embed.fields.is_empty()
-            && embed.image.as_ref().and_then(|image| image.trusted_url()).is_none_or(|url| !self.media.contains_key(url))
-            && embed.thumbnail.as_ref().and_then(|image| image.trusted_url()).is_none_or(|url| !self.media.contains_key(url))
-        {
+        if !has_content {
             return None;
         }
-        let accent = embed.color
+        let accent = embed.color.filter(|color| *color <= 0xff_ffff)
             .map(|color| Color::from_rgb8((color >> 16) as u8, (color >> 8) as u8, color as u8))
             .unwrap_or(p.selected);
-        let surface = container(card).padding(12).width(Length::Fill);
+        let surface = container(card).padding([11, 14]).width(Length::Fill);
         let rule = container(Space::new()).width(Length::Fixed(3.0)).height(Length::Fill).style(bg(accent));
         Some(
             container(stack![surface, rule])
@@ -5500,10 +5634,16 @@ impl App {
                     body = body.push(preview);
                 }
             }
-            for embed in &m.embeds {
-                if let Some(card) = self.embed_card(embed, m) {
-                    body = body.push(card);
+            let mut cards = Column::new().spacing(7);
+            let mut has_cards = false;
+            for (index, embed) in m.embeds.iter().take(10).enumerate() {
+                if let Some(card) = self.embed_card(embed, m, index, now) {
+                    cards = cards.push(card);
+                    has_cards = true;
                 }
+            }
+            if has_cards {
+                body = body.push(container(cards).padding(iced::Padding::ZERO.top(4.0)));
             }
         }
 
@@ -7385,6 +7525,7 @@ fn message_preview_urls(message: &Message) -> Vec<String> {
         .filter_map(|image| image.trusted_url())
         .map(str::to_owned)
         .collect();
+    urls.extend(message.embeds.iter().take(10).flat_map(model::Embed::icons).flatten().map(str::to_owned));
     urls.extend(message.content.lines().map(str::trim).filter(|line| model::discord_image_link(line)).take(10).map(str::to_owned));
     urls
 }

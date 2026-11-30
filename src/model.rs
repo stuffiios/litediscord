@@ -304,6 +304,7 @@ pub struct Embed {
     pub description: Option<String>,
     pub url: Option<String>,
     pub color: Option<u32>,
+    pub timestamp: Option<String>,
     pub author: Option<EmbedAuthor>,
     pub footer: Option<EmbedFooter>,
     pub fields: Vec<EmbedField>,
@@ -314,17 +315,72 @@ pub struct Embed {
 #[derive(Debug, Clone, Deserialize)]
 pub struct EmbedAuthor {
     pub name: String,
+    pub url: Option<String>,
+    pub icon_url: Option<String>,
+    pub proxy_icon_url: Option<String>,
 }
 
 #[derive(Debug, Clone, Deserialize)]
 pub struct EmbedFooter {
     pub text: String,
+    pub icon_url: Option<String>,
+    pub proxy_icon_url: Option<String>,
 }
 
 #[derive(Debug, Clone, Deserialize)]
 pub struct EmbedField {
     pub name: String,
     pub value: String,
+    #[serde(default)]
+    pub inline: bool,
+}
+
+impl Embed {
+    pub fn field_rows(&self) -> impl Iterator<Item = &[EmbedField]> {
+        let mut remaining = &self.fields[..self.fields.len().min(25)];
+        std::iter::from_fn(move || {
+            let first = remaining.first()?;
+            let len = if first.inline {
+                remaining.iter().take(3).take_while(|field| field.inline).count()
+            } else {
+                1
+            };
+            let (row, rest) = remaining.split_at(len);
+            remaining = rest;
+            Some(row)
+        })
+    }
+
+    pub fn icons(&self) -> [Option<&str>; 2] {
+        [
+            self.author.as_ref().and_then(|author| trusted_media(author.proxy_icon_url.as_deref(), author.icon_url.as_deref())),
+            self.footer.as_ref().and_then(|footer| trusted_media(footer.proxy_icon_url.as_deref(), footer.icon_url.as_deref())),
+        ]
+    }
+
+    pub fn timestamp_label(&self, now: &DateTime<Local>, use_24h: bool) -> Option<String> {
+        let time = DateTime::parse_from_rfc3339(self.timestamp.as_deref()?).ok()?.with_timezone(&Local);
+        let when = clock(&time, use_24h);
+        Some(match (now.date_naive() - time.date_naive()).num_days() {
+            0 => format!("Today at {when}"),
+            1 => format!("Yesterday at {when}"),
+            _ => format!("{} {when}", time.format("%m/%d/%Y")),
+        })
+    }
+}
+
+pub fn web_link(value: &str) -> Option<&str> {
+    let url = reqwest::Url::parse(value).ok()?;
+    (matches!(url.scheme(), "http" | "https")
+        && url.host_str().is_some()
+        && url.username().is_empty()
+        && url.password().is_none()
+        && !value.chars().any(char::is_control))
+        .then_some(value)
+}
+
+fn trusted_media<'a>(proxy: Option<&'a str>, original: Option<&'a str>) -> Option<&'a str> {
+    proxy.into_iter().chain(original).find(|url| discord_media_url(url).is_some())
 }
 
 #[derive(Debug, Clone, Deserialize)]
@@ -337,8 +393,7 @@ pub struct EmbedImage {
 
 impl EmbedImage {
     pub fn trusted_url(&self) -> Option<&str> {
-        self.proxy_url.as_deref().filter(|url| discord_media_url(url).is_some())
-            .or_else(|| discord_media_url(&self.url).map(|_| self.url.as_str()))
+        trusted_media(self.proxy_url.as_deref(), Some(&self.url))
     }
 
     pub fn display_size(&self, max_width: f32, max_height: f32) -> (f32, f32) {
@@ -510,5 +565,31 @@ impl GuildInfo {
 
     pub fn role_name(&self, id: &str) -> Option<&str> {
         self.roles.iter().find(|r| r.id == id).map(|r| r.name.as_str())
+    }
+}
+
+#[cfg(test)]
+mod embed_tests {
+    use super::*;
+
+    #[test]
+    fn inline_embed_fields_group_in_order() {
+        let mut embed = Embed::default();
+        for (index, inline) in [true, true, true, true, true, false, true, false].into_iter().enumerate() {
+            embed.fields.push(EmbedField { name: index.to_string(), value: "\u{200b}".into(), inline });
+        }
+        let rows: Vec<_> = embed.field_rows().map(|row| row.len()).collect();
+        assert_eq!(rows, [3, 2, 1, 1, 1]);
+        let fields: Vec<_> = embed.field_rows().flatten().map(|field| field.name.as_str()).collect();
+        assert_eq!(fields, ["0", "1", "2", "3", "4", "5", "6", "7"]);
+    }
+
+    #[test]
+    fn embed_links_and_media_use_distinct_checks() {
+        assert!(web_link("https://example.com/").is_some());
+        assert!(web_link("javascript:alert(1)").is_none());
+        assert!(web_link("https://example.com@other.example/").is_none());
+        assert!(trusted_media(None, Some("https://example.com/a.png")).is_none());
+        assert!(trusted_media(Some("https://media.discordapp.net/a.png"), None).is_some());
     }
 }

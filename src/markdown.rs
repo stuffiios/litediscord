@@ -22,6 +22,7 @@ pub struct Span {
     pub url: Option<String>,
     pub mention: bool,
     pub custom_emoji: Option<CustomEmoji>,
+    pub spoiler: bool,
 }
 
 #[derive(Debug, Clone, PartialEq)]
@@ -199,6 +200,7 @@ fn push(buf: &mut String, st: Style, out: &mut Vec<Span>) {
             url: None,
             mention: false,
             custom_emoji: None,
+            spoiler: false,
         });
     }
 }
@@ -231,6 +233,7 @@ fn inline(s: &str, st: Style, out: &mut Vec<Span>) {
                 url: None,
                 mention: false,
                 custom_emoji: Some(emoji),
+                spoiler: false,
             });
             i += length;
             prev = Some('>');
@@ -252,6 +255,7 @@ fn inline(s: &str, st: Style, out: &mut Vec<Span>) {
                             url: Some(url.to_string()),
                             mention: false,
                             custom_emoji: None,
+                            spoiler: false,
                         });
                         i += mid + 2 + close + 1;
                         prev = Some(')');
@@ -275,6 +279,7 @@ fn inline(s: &str, st: Style, out: &mut Vec<Span>) {
                         url: None,
                         mention: false,
                         custom_emoji: None,
+                        spoiler: false,
                     });
                     i += end + 1;
                     prev = Some('>');
@@ -294,6 +299,7 @@ fn inline(s: &str, st: Style, out: &mut Vec<Span>) {
                     url: None,
                     mention: true,
                     custom_emoji: None,
+                    spoiler: false,
                 });
                 i += end + MENTION_END.len_utf8();
                 prev = Some(MENTION_END);
@@ -313,11 +319,26 @@ fn inline(s: &str, st: Style, out: &mut Vec<Span>) {
                         url: None,
                         mention: false,
                         custom_emoji: None,
+                        spoiler: false,
                     });
                     i += end + 2;
                     prev = Some('`');
                     continue;
                 }
+            }
+        }
+
+        if let Some(after) = rest.strip_prefix("||") {
+            if let Some(end) = after.find("||").filter(|end| *end > 0) {
+                push(&mut buf, st, out);
+                out.push(Span {
+                    text: after[..end].to_owned(), style: st, code: false,
+                    link: false, url: None, mention: false, custom_emoji: None,
+                    spoiler: true,
+                });
+                i += end + 4;
+                prev = Some('|');
+                continue;
             }
         }
 
@@ -376,6 +397,7 @@ fn inline(s: &str, st: Style, out: &mut Vec<Span>) {
                 url: None,
                 mention: false,
                 custom_emoji: None,
+                spoiler: false,
             });
             i += end;
             prev = Some('/');
@@ -558,6 +580,14 @@ mod tests {
         assert_eq!(custom_emojis("<:broken:x> <a:valid:456>").count(), 1);
         assert_eq!(standalone_custom_emojis("<:one:1><a:two:2>").unwrap().len(), 2);
         assert!(standalone_custom_emojis("<:one:1> text").is_none());
+    }
+
+    #[test]
+    fn spoilers_are_separate_from_code() {
+        let parsed = parse("start ||hidden|| and `||literal||`");
+        let Block::Text(spans) = &parsed[0] else { panic!() };
+        assert_eq!(spans.iter().find(|span| span.spoiler).unwrap().text, "hidden");
+        assert!(spans.iter().any(|span| span.code && !span.spoiler));
     }
 
     #[test]
