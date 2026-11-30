@@ -67,19 +67,25 @@ unsafe fn apply_icon(hwnd: HWND, icon: HICON) {
     }
 }
 
-fn badged_icon(count: u32) -> Option<OwnedIcon> {
+fn badge_pixels(count: u32) -> Option<RgbaImage> {
     static BASE: OnceLock<Option<RgbaImage>> = OnceLock::new();
     let base = BASE.get_or_init(|| {
         let decoded = image::load_from_memory_with_format(
             include_bytes!("../assets/icon.png"), image::ImageFormat::Png,
         ).ok()?;
-        let mut canvas = RgbaImage::new(SIZE as u32, SIZE as u32);
-        let logo = imageops::resize(&decoded.to_rgba8(), 54, 54, imageops::FilterType::Lanczos3);
-        imageops::overlay(&mut canvas, &logo, 0, 10);
-        Some(canvas)
+        Some(imageops::resize(
+            &decoded.to_rgba8(), SIZE as u32, SIZE as u32, imageops::FilterType::Lanczos3,
+        ))
     }).as_ref()?;
     let mut pixels = base.clone();
-    draw_count(&mut pixels, count);
+    if count > 0 {
+        draw_count(&mut pixels, count);
+    }
+    Some(pixels)
+}
+
+fn badged_icon(count: u32) -> Option<OwnedIcon> {
+    let pixels = badge_pixels(count)?;
     let resource = icon_resource(&pixels);
     // The buffer uses the RT_ICON bitmap format and must remain live for this call.
     unsafe {
@@ -165,6 +171,24 @@ fn icon_resource(image: &RgbaImage) -> IconResource {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn unread_badge_keeps_the_logo_at_its_original_size_and_position() {
+        let source = image::load_from_memory_with_format(
+            include_bytes!("../assets/icon.png"), image::ImageFormat::Png,
+        ).unwrap().to_rgba8();
+        let original = imageops::resize(
+            &source, SIZE as u32, SIZE as u32, imageops::FilterType::Lanczos3,
+        );
+        assert_eq!(badge_pixels(0).unwrap(), original);
+        let badged = badge_pixels(5).unwrap();
+        assert_ne!(badged, original);
+        for (x, y, pixel) in badged.enumerate_pixels() {
+            if x < SIZE as u32 / 2 || y >= SIZE as u32 / 2 {
+                assert_eq!(pixel, original.get_pixel(x, y), "logo changed at ({x}, {y})");
+            }
+        }
+    }
 
     #[test]
     fn counts_change_the_icon_and_cap_at_99_plus() {
