@@ -102,3 +102,9 @@ Process names are matched case-insensitively. The built-in list lives in `src/ga
 ## Credits
 
 UI layout ideas (Friends tabs, Active Now, quick switcher) are inspired by the MIT-licensed [rediscord](https://github.com/igorm84/rediscord) project. No code or assets were copied. Discord's name and branding belong to Discord Inc.
+
+### UI font assets
+
+Builds use the bundled Noto Sans and JetBrains Mono fonts. To restore the assets from their pinned upstream versions, run `powershell -File scripts/fetch-fonts.ps1` from the repository root (use `pwsh` on other platforms). Pass `-Force` to replace existing files. If a font family is unavailable at build time, LiteDiscord uses Iced's default sans-serif or monospace font. Licenses are in `assets/fonts/`.
+
+Custom JSON themes accept the semantic names in `src/theme.rs`, including `bg_primary`, `bg_floating`, `border_subtle`, and `status_idle`. Existing keys such as `chat`, `panel`, and `green` remain supported. A valid semantic value takes precedence when both keys are present.

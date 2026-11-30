@@ -41,6 +41,11 @@ pub enum Icon {
     Message,
     MoreVertical,
     Channel,
+    ChevronDown,
+    ChevronRight,
+    Friends,
+    Signal,
+    Bullet,
 }
 
 const DESKTOP: &str = r##"<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 24 24"><path fill="#fff" fill-rule="evenodd" d="M3 4h18a1 1 0 0 1 1 1v11a1 1 0 0 1-1 1h-7v2h3v2H7v-2h3v-2H3a1 1 0 0 1-1-1V5a1 1 0 0 1 1-1zM4 6v9h16V6z"/></svg>"##;
@@ -106,6 +111,11 @@ fn handles() -> &'static Vec<Handle> {
             stroke_path("M20.5 11.5c0 4.1-3.8 7.5-8.5 7.5-1.2 0-2.3-.2-3.4-.6L4 20l1.3-3.6a7 7 0 0 1-1.8-4.9C3.5 7.4 7.3 4 12 4s8.5 3.4 8.5 7.5Z"),
             r##"<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 24 24"><g fill="#fff"><circle cx="12" cy="5" r="1.8"/><circle cx="12" cy="12" r="1.8"/><circle cx="12" cy="19" r="1.8"/></g></svg>"##.into(),
             stroke_path("M9 4 6 20M17 4l-3 16M4 9h16M3 15h16"),
+            stroke_path("m5 9 7 7 7-7"),
+            stroke_path("m9 5 7 7-7 7"),
+            stroke_path("M15 20v-2a4 4 0 0 0-4-4H7a4 4 0 0 0-4 4v2M13 8a4 4 0 1 1-8 0 4 4 0 0 1 8 0ZM21 20v-2a4 4 0 0 0-3-3.9M17 4.2a4 4 0 0 1 0 7.6"),
+            stroke_path("M5 19v-4m5 4v-8m5 8V7m5 12V3"),
+            path("M12 9a3 3 0 1 0 0 6 3 3 0 1 0 0-6z"),
         ];
         v.extend(controls.into_iter().map(|svg| Handle::from_memory(svg.into_bytes())));
         v
