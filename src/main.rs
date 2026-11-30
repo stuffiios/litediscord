@@ -13,6 +13,7 @@ mod voice;
 mod icons;
 mod markdown;
 mod model;
+mod navigation;
 mod nitro;
 mod plugins;
 mod theme;
@@ -23,6 +24,7 @@ mod window_icon;
 use api::{Api, PAGE_SIZE, StagedAttachment};
 use chrono::Local;
 use gateway::{GatewayCommand, GatewayEvent};
+use navigation::{History, Route};
 use iced::widget::image::Handle;
 use iced::widget::scrollable::Viewport;
 use iced::widget::{
@@ -98,6 +100,13 @@ fn track_events(
             if !repeat && modifiers.is_empty() {
                 if let Some(key) = talk_key(&key) {
                     return Some(Msg::VoiceTalkKey(key, true));
+                }
+            }
+            if !repeat && modifiers == iced::keyboard::Modifiers::ALT {
+                match &key {
+                    K::Named(Named::ArrowLeft) => return Some(Msg::NavigateHistory(false)),
+                    K::Named(Named::ArrowRight) => return Some(Msg::NavigateHistory(true)),
+                    _ => {}
                 }
             }
             if !repeat && modifiers.command() {
@@ -288,6 +297,7 @@ enum Msg {
     Logout,
 
     SelectHome,
+    NavigateHistory(bool),
     SelectGuild(String),
     ChannelsLoaded(String, Result<Vec<Channel>, String>),
     SelectChannel(Channel),
@@ -489,6 +499,7 @@ struct App {
     unread_dm_pops: HashMap<String, (User, Instant)>,
     pending_unread_dms: HashSet<String>,
     section: Section,
+    navigation: History,
     current: Option<Channel>,
     messages: HashMap<String, Vec<Message>>,
     loading_older: HashSet<String>,
@@ -681,6 +692,7 @@ impl App {
             unread_dm_pops: HashMap::new(),
             pending_unread_dms: HashSet::new(),
             section: Section::Home,
+            navigation: History::default(),
             current: None,
             messages: HashMap::new(),
             loading_older: HashSet::new(),
@@ -791,6 +803,9 @@ impl App {
         #[cfg(debug_assertions)]
         if let Ok(mode) = std::env::var("DISCORD_LITE_DEMO") {
             app.load_demo(&mode);
+            if let Some(route) = app.route() {
+                app.navigation.record(route);
+            }
             return (app, Task::none());
         }
 
@@ -1793,12 +1808,84 @@ impl App {
         }
     }
 
+    fn first_text_channel(channels: &[Channel]) -> Option<Channel> {
+        channel_rows(channels).into_iter().find_map(|row| match row {
+            Row::Channel(channel) => Some(channel),
+            Row::Category { .. } => None,
+        })
+    }
+
+    fn active_channel(&self) -> Option<&Channel> {
+        let channel = self.current.as_ref()?;
+        match &self.section {
+            Section::Home => (!self.show_friends && channel.is_dm()).then_some(channel),
+            Section::Guild(guild) => self.channels.get(guild)?
+                .iter().any(|member| member.id == channel.id).then_some(channel),
+        }
+    }
+
+    fn route(&self) -> Option<Route> {
+        if self.phase != Phase::Ready {
+            return None;
+        }
+        let channel = self.active_channel().map(|channel| channel.id.clone());
+        Some(match &self.section {
+            Section::Home => channel.map_or(Route::Friends, Route::DirectMessage),
+            Section::Guild(guild) => Route::Server { guild: guild.clone(), channel },
+        })
+    }
+
+    fn history_target(&self, forward: bool) -> Option<(usize, Route)> {
+        self.navigation.target(forward, |route| match route {
+            Route::Friends => true,
+            Route::DirectMessage(id) => self.dms.iter().any(|dm| dm.id == *id),
+            Route::Server { guild, channel } => self.guilds.iter().any(|server| server.id == *guild)
+                && channel.as_ref().is_none_or(|id| self.channels.get(guild)
+                    .is_some_and(|channels| channels.iter().any(|channel| channel.id == *id))),
+        })
+    }
+
+    fn navigate_history(&mut self, forward: bool) -> Task<Msg> {
+        if self.phase != Phase::Ready || self.viewer.is_some() || self.switcher.is_some() {
+            return Task::none();
+        }
+        let Some((index, route)) = self.history_target(forward) else {
+            return Task::none();
+        };
+        self.popup = None;
+        self.profile = None;
+        let task = match &route {
+            Route::Friends => self.handle_message(Msg::SelectHome),
+            Route::DirectMessage(id) => {
+                let channel = self.dms.iter().find(|channel| channel.id == *id).cloned().unwrap();
+                self.handle_message(Msg::SelectChannel(channel))
+            }
+            Route::Server { guild, channel: Some(id) } => {
+                let channel = self.channels[guild].iter().find(|channel| channel.id == *id).cloned().unwrap();
+                self.section = Section::Guild(guild.clone());
+                self.handle_message(Msg::SelectChannel(channel))
+            }
+            Route::Server { guild, channel: None } => self.handle_message(Msg::SelectGuild(guild.clone())),
+        };
+        let destination = self.route().unwrap_or(route);
+        self.navigation.visit(index, destination);
+        task
+    }
+
     // ---- update --------------------------------------------------------------------
 
     fn update(&mut self, msg: Msg) -> Task<Msg> {
         #[cfg(windows)]
         let previous = self.notification_count();
-        let task = self.handle_message(msg);
+        let task = if let Msg::NavigateHistory(forward) = msg {
+            self.navigate_history(forward)
+        } else {
+            let task = self.handle_message(msg);
+            if let Some(route) = self.route() {
+                self.navigation.record(route);
+            }
+            task
+        };
         #[cfg(windows)]
         if self.notification_count() != previous {
             return Task::batch([task, self.refresh_taskbar_badge()]);
@@ -1897,6 +1984,7 @@ impl App {
                 self.guilds.clear();
                 self.channels.clear();
                 self.dms.clear();
+                self.navigation = History::default();
                 self.revealed_embed_spoilers.clear();
                 self.profile = None;
                 self.emoji_guilds.clear();
@@ -1924,6 +2012,7 @@ impl App {
                 self.guild_mentions.clear();
             }
 
+            Msg::NavigateHistory(forward) => return self.navigate_history(forward),
             Msg::SelectHome | Msg::ShowFriends => {
                 self.close_dm_profile();
                 self.settings_open = false;
@@ -1933,6 +2022,8 @@ impl App {
             Msg::SelectGuild(id) => {
                 self.close_dm_profile();
                 self.settings_open = false;
+                self.show_friends = false;
+                self.chat_error = None;
                 self.section = Section::Guild(id.clone());
                 let mut tasks = Vec::new();
                 if !self.channels.contains_key(&id) {
@@ -1962,14 +2053,16 @@ impl App {
                         ));
                     }
                 }
+                if self.active_channel().is_none() {
+                    if let Some(channel) = self.channels.get(&id).and_then(|channels| Self::first_text_channel(channels)) {
+                        tasks.push(self.handle_message(Msg::SelectChannel(channel)));
+                    }
+                }
                 return Task::batch(tasks);
             }
             Msg::ChannelsLoaded(id, result) => match result {
                 Ok(chs) => {
-                    let first = channel_rows(&chs).into_iter().find_map(|r| match r {
-                        Row::Channel(c) => Some(c),
-                        Row::Category { .. } => None,
-                    });
+                    let first = Self::first_text_channel(&chs);
                     self.channels.insert(id.clone(), chs);
                     self.refresh_guild_unread(&id);
                     let viewing = self.section == Section::Guild(id.clone());
@@ -1983,9 +2076,13 @@ impl App {
                         }
                     }
                 }
-                Err(e) => self.chat_error = Some(e),
+                Err(e) if self.section == Section::Guild(id) => self.chat_error = Some(e),
+                Err(_) => {}
             },
             Msg::SelectChannel(ch) => {
+                if ch.is_dm() {
+                    self.section = Section::Home;
+                }
                 self.settings_open = false;
                 self.show_friends = false;
                 self.mark_read(&ch.id);
@@ -3376,13 +3473,15 @@ impl App {
                 .style(bg(p.chat))
                 .into(),
             Phase::Ready => {
-                let base: Element<'_, Msg> = row![
-                    self.rail(),
-                    self.sidebar(),
-                    self.divider(Panel::Sidebar),
-                    self.main_pane()
-                ]
-                .into();
+                let base: Element<'_, Msg> = column![
+                    self.navigation_bar(),
+                    row![
+                        self.rail(),
+                        self.sidebar(),
+                        self.divider(Panel::Sidebar),
+                        self.main_pane()
+                    ].height(Length::Fill),
+                ].height(Length::Fill).into();
                 let mut layers = vec![base];
                 if let Some(pv) = &self.profile {
                     if !pv.in_sidebar || (!self.settings_open && !self.room_for_right_panel()) {
@@ -3401,6 +3500,42 @@ impl App {
                 stack(layers).into()
             }
         }
+    }
+
+    fn navigation_bar(&self) -> Element<'_, Msg> {
+        let p = self.palette;
+        let context = match &self.section {
+            _ if self.settings_open => "Settings".to_owned(),
+            Section::Home => self.active_channel().map_or_else(|| "Direct messages".into(), Channel::label),
+            Section::Guild(id) => {
+                let server = self.guilds.iter().find(|guild| guild.id == *id)
+                    .map_or("Server", |guild| guild.name.as_str());
+                match self.active_channel() {
+                    Some(channel) => format!("{server}  /  #{}", channel.label()),
+                    None => server.to_owned(),
+                }
+            }
+        };
+        let history_button = |forward, label, hint| {
+            let enabled = self.history_target(forward).is_some();
+            let button = button(text(label).size(ts(17.0)).color(if enabled { p.text } else { p.muted }))
+                .padding([2, 8])
+                .on_press_maybe(enabled.then_some(Msg::NavigateHistory(forward)))
+                .style(self.sidebar_button_style(false, p.text));
+            iced::widget::tooltip(button, text(hint).size(ts(12.0)).color(p.text),
+                iced::widget::tooltip::Position::Bottom)
+        };
+        let context = text(context).size(ts(13.0)).font(bold()).color(p.header)
+            .wrapping(iced::widget::text::Wrapping::None);
+        container(row![
+            history_button(false, "←", "Back (Alt+Left)"),
+            history_button(true, "→", "Forward (Alt+Right)"),
+            container(context).width(Length::Fill).clip(true),
+            button(text("Find conversation").size(ts(12.0)).color(p.text))
+                .padding([4, 8]).on_press(Msg::OpenSwitcher)
+                .style(self.sidebar_button_style(false, p.text)),
+        ].spacing(6).align_y(Alignment::Center))
+        .padding([4, 10]).width(Length::Fill).style(bg(p.panel)).into()
     }
 
     fn login_view(&self) -> Element<'_, Msg> {
@@ -4448,7 +4583,7 @@ impl App {
 
     fn chat(&self) -> Element<'_, Msg> {
         let guild = match &self.section {
-            Section::Guild(g) if self.current.as_ref().is_some_and(|c| !c.is_dm()) => Some(g.clone()),
+            Section::Guild(g) if self.active_channel().is_some() => Some(g.clone()),
             _ => None,
         };
         if self.room_for_right_panel() {
@@ -4485,9 +4620,9 @@ impl App {
 
     fn chat_column(&self) -> Element<'_, Msg> {
         let p = self.palette;
-        let Some(ch) = &self.current else {
+        let Some(ch) = self.active_channel() else {
             return container(
-                text("Select a channel to start chatting")
+                text(self.chat_error.as_deref().unwrap_or("Select a channel to start chatting"))
                     .size(ts(18.0))
                     .color(p.muted),
             )
@@ -5732,18 +5867,29 @@ impl App {
                     .unwrap_or_else(|| "Unknown".into());
                 let mut preview: String = r.content.replace('\n', " ").chars().take(90).collect();
                 if preview.is_empty() && !r.attachments.is_empty() {
-                    preview = "Click to see attachment".into();
+                    preview = "Attachment".into();
                 }
                 let face: Element<'a, Msg> = match r.author.as_ref() {
                     Some(u) => self.avatar(u, 16.0),
                     None => Space::new().width(Length::Fixed(16.0)).into(),
                 };
+                let connector = container(
+                    column![
+                        container(Space::new())
+                            .width(Length::Fixed(MESSAGE_AVATAR_SIZE / 2.0 + MESSAGE_GAP))
+                            .height(1).style(bg(p.muted)),
+                        container(Space::new()).width(1).height(7).style(bg(p.muted)),
+                    ],
+                )
+                .width(Length::Fixed(MESSAGE_AVATAR_SIZE + MESSAGE_GAP))
+                .align_x(iced::alignment::Horizontal::Right);
                 outer = outer.push(
                     row![
-                        Space::new().width(Length::Fixed(MESSAGE_AVATAR_SIZE + MESSAGE_GAP)),
+                        connector,
                         face,
                         text(format!("@{who}")).size(ts(13.0)).font(bold()).color(p.muted),
-                        text(preview).size(ts(13.0)).color(p.muted),
+                        container(text(preview).size(ts(13.0)).color(p.muted)
+                            .wrapping(iced::widget::text::Wrapping::None)).width(Length::Fill).clip(true),
                     ]
                     .spacing(6)
                     .align_y(Alignment::Center),
@@ -7904,6 +8050,28 @@ mod tests {
             "id": "42", "username": "username", "global_name": "Owner"
         })).unwrap());
         assert_eq!(app.message_user_name(&app.messages["c1"][0], "42").as_deref(), Some("Owner"));
+    }
+
+    #[test]
+    fn history_reopens_dms_without_losing_unsent_drafts() {
+        let mut app = App::new().0;
+        app.phase = Phase::Ready;
+        let dm = ch("dm1", model::CH_DM, "one", None, 0);
+        let other = ch("dm2", model::CH_DM, "two", None, 0);
+        app.dms = vec![dm.clone(), other.clone()];
+        let _ = app.update(Msg::SelectHome);
+        let _ = app.update(Msg::SelectChannel(dm));
+        app.set_composer_text("Draft for one");
+        let _ = app.update(Msg::SelectChannel(other));
+        app.set_composer_text("Draft for two");
+        let _ = app.update(Msg::NavigateHistory(false));
+        assert_eq!(app.route(), Some(Route::DirectMessage("dm1".into())));
+        assert_eq!(app.input.text(), "Draft for one");
+        let _ = app.update(Msg::NavigateHistory(true));
+        assert_eq!(app.route(), Some(Route::DirectMessage("dm2".into())));
+        assert_eq!(app.input.text(), "Draft for two");
+        let _ = app.update(Msg::DmClosed("dm2".into(), Ok(())));
+        assert!(app.history_target(false).is_some());
     }
 
     #[test]
