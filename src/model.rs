@@ -1,7 +1,7 @@
 use chrono::{DateTime, Local, TimeZone};
 use serde::{Deserialize, Serialize};
 
-#[derive(Debug, Clone, Deserialize, Serialize)]
+#[derive(Debug, Clone, Deserialize, Serialize, PartialEq, Eq)]
 pub struct User {
     pub id: String,
     pub username: String,
