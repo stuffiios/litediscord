@@ -1,6 +1,10 @@
 #![cfg_attr(all(not(debug_assertions), target_os = "windows"), windows_subsystem = "windows")]
 
 mod api;
+#[path = "auth/account_store.rs"]
+mod account_store;
+#[path = "ui/account_switcher.rs"]
+mod account_switcher;
 mod appicon;
 #[cfg(windows)]
 mod clipboard_media;
@@ -379,6 +383,16 @@ enum Msg {
     RememberToggled(bool),
     Login,
     Loaded(Result<Bootstrap, String>),
+    SessionEvent(u64, Box<Msg>),
+    ManageAccounts,
+    CloseAccounts,
+    AddAccount,
+    SwitchAccount(String),
+    ReplaceAccount(String),
+    RemoveSavedAccount(String),
+    AccountLabel(String),
+    ToggleAccountToken,
+    ClearAccountNotice(u64),
     Logout,
 
     SelectHome,
@@ -588,6 +602,19 @@ struct App {
     window_id: Option<iced::window::Id>,
     token_input: String,
     remember: bool,
+    accounts: account_store::AccountStore,
+    account_store_unreadable: bool,
+    account_open: bool,
+    account_adding: bool,
+    account_busy: bool,
+    account_target: Option<String>,
+    account_label: String,
+    account_show_token: bool,
+    account_error: Option<String>,
+    account_notice: Option<String>,
+    session_epoch: u64,
+    login_candidate: Option<Api>,
+    login_secret: Option<String>,
     error: Option<String>,
 
     token: Option<String>,
@@ -794,7 +821,20 @@ impl App {
             #[cfg(windows)]
             window_id: None,
             token_input: String::new(),
-            remember: cfg.token.is_some(),
+            remember: cfg!(windows) && cfg.token.is_some(),
+            accounts: account_store::AccountStore::default(),
+            account_store_unreadable: false,
+            account_open: false,
+            account_adding: false,
+            account_busy: false,
+            account_target: None,
+            account_label: String::new(),
+            account_show_token: false,
+            account_error: None,
+            account_notice: None,
+            session_epoch: 0,
+            login_candidate: None,
+            login_secret: None,
             error: None,
             token: None,
             api: None,
@@ -934,9 +974,23 @@ impl App {
             return (app, Task::none());
         }
 
-        let task = match saved.filter(|t| !t.trim().is_empty()) {
-            Some(token) => app.start_login(token),
-            None => Task::none(),
+        if !cfg!(test) {
+            match account_store::AccountStore::load() {
+                Ok(accounts) => app.accounts = accounts,
+                Err(_) => {
+                    app.account_store_unreadable = true;
+                    app.account_error = Some("Couldn't read saved accounts.".into());
+                }
+            }
+        }
+        let task = if let Some(token) = saved.filter(|token| !token.trim().is_empty()) {
+            app.start_login(token)
+        } else if let Some(id) = app.accounts.active_user_id.clone().filter(|id| {
+            app.accounts.accounts.iter().any(|account| account.user.id == *id && account.token_valid)
+        }) {
+            app.switch_account(id)
+        } else {
+            Task::none()
         };
         let detect = Task::perform(games::load_detectable(), Msg::DetectableLoaded);
         (app, Task::batch([task, detect]))
@@ -1314,13 +1368,89 @@ impl App {
         }
     }
 
+    fn clear_session(&mut self) {
+        self.send_voice_state_leave();
+        self.reset_voice();
+        self.phase = Phase::Login;
+        self.settings_open = false;
+        self.token = None;
+        self.api = None;
+        self.me = None;
+        self.guilds.clear();
+        self.channels.clear();
+        self.dms.clear();
+        self.profile_notes.clear();
+        self.navigation = History::default();
+        self.workspace_panel = None;
+        self.revealed_embed_spoilers.clear();
+        self.profile = None;
+        self.emoji_guilds.clear();
+        self.guild_emojis.clear();
+        self.emojis.clear();
+        self.input = text_editor::Content::new();
+        self.drafts.clear();
+        self.pending_sends.clear();
+        self.failed_sends.clear();
+        self.reply_to = None;
+        self.staged.clear();
+        self.editing = None;
+        self.unread_dm_pops.clear();
+        self.pending_unread_dms.clear();
+        self.messages.clear();
+        self.exhausted.clear();
+        self.message_search = None;
+        self.pins = None;
+        self.loading_older.clear();
+        self.current = None;
+        self.gw = None;
+        self.unread_channels.clear();
+        self.unread_guilds.clear();
+        self.mentions.clear();
+        self.guild_mentions.clear();
+        self.session_epoch = self.session_epoch.wrapping_add(1);
+        self.section = Section::Home;
+        self.show_friends = true;
+        self.gw_status = "Connecting…".into();
+        self.voice_error = None;
+        self.voice_users.clear();
+        self.friends.clear();
+        self.pending.clear();
+        self.blocked.clear();
+        self.presence.clear();
+        self.typing.clear();
+        self.member_lists.clear();
+        self.guild_info.clear();
+        self.owners.clear();
+        self.images.clear();
+        self.media.clear();
+        self.images_pending.clear();
+        self.media_pending.clear();
+        self.collapsed.clear();
+        self.dm_filter.clear();
+        self.switcher = None;
+        self.popup = None;
+        self.viewer = None;
+        self.hover_msg = None;
+        self.hover_dm = None;
+        self.chat_error = None;
+        self.account_notice = None;
+    }
+
     fn start_login(&mut self, token: String) -> Task<Msg> {
         let token = token.trim().trim_matches('"').to_string();
+        if token.is_empty() || token.len() > 512 || !token.bytes().all(|byte| byte.is_ascii_graphic()) {
+            self.account_error = Some("Enter a valid token without spaces.".into());
+            return Task::none();
+        }
         let api = Api::new(token.clone());
-        self.token = Some(token);
-        self.api = Some(api.clone());
-        self.phase = Phase::Loading;
+        self.login_secret = Some(token);
+        self.login_candidate = Some(api.clone());
+        self.account_busy = true;
+        if self.phase != Phase::Ready && !self.account_open {
+            self.phase = Phase::Loading;
+        }
         self.error = None;
+        self.account_error = None;
         Task::perform(bootstrap(api), Msg::Loaded)
     }
 
@@ -1329,7 +1459,7 @@ impl App {
             return;
         }
         config::save(&config::Config {
-            token: if self.remember { self.token.clone() } else { None },
+            token: None,
             report_games: self.report_games,
             theme: self.theme_name.clone(),
             plugins: {
@@ -2070,6 +2200,11 @@ impl App {
     // ---- update --------------------------------------------------------------------
 
     fn update(&mut self, msg: Msg) -> Task<Msg> {
+        let msg = match msg {
+            Msg::SessionEvent(epoch, message) if epoch == self.session_epoch => *message,
+            Msg::SessionEvent(..) => return Task::none(),
+            message => message,
+        };
         #[cfg(windows)]
         let previous = self.notification_count();
         let task = if let Msg::NavigateHistory(forward) = msg {
@@ -2085,7 +2220,8 @@ impl App {
         if self.notification_count() != previous {
             return Task::batch([task, self.refresh_taskbar_badge()]);
         }
-        task
+        let epoch = self.session_epoch;
+        task.map(move |message| Msg::SessionEvent(epoch, Box::new(message)))
     }
 
     #[cfg(windows)]
@@ -2136,17 +2272,79 @@ impl App {
                 #[cfg(windows)]
                 return self.refresh_taskbar_badge();
             }
-            Msg::TokenChanged(t) => self.token_input = t,
-            Msg::RememberToggled(v) => self.remember = v,
+            Msg::TokenChanged(t) if !self.account_busy => self.token_input = t,
+            Msg::TokenChanged(_) => {}
+            Msg::RememberToggled(v) => self.remember = cfg!(windows) && v,
+            Msg::SessionEvent(..) => {}
+            Msg::ManageAccounts if !self.account_busy => {
+                self.close_account_manager();
+                self.popup = None;
+                self.account_open = true;
+                self.account_adding = false;
+                self.account_error = None;
+            }
+            Msg::CloseAccounts if !self.account_busy => self.close_account_manager(),
+            Msg::AddAccount if !self.account_busy => {
+                self.token_input.clear();
+                self.account_show_token = false;
+                self.account_open = true;
+                self.account_adding = true;
+                self.account_error = None;
+                self.account_target = None;
+                self.account_label.clear();
+            }
+            Msg::SwitchAccount(id) if !self.account_busy => return self.switch_account(id),
+            Msg::ReplaceAccount(id) if !self.account_busy => {
+                self.token_input.clear();
+                self.account_show_token = false;
+                self.account_adding = true;
+                self.account_target = Some(id.clone());
+                self.account_error = None;
+                self.account_label = self.accounts.accounts.iter().find(|account| account.user.id == id)
+                    .map(|account| account.label.clone()).unwrap_or_default();
+            }
+            Msg::RemoveSavedAccount(id) if !self.account_busy => {
+                let active = self.me.as_ref().is_some_and(|user| user.id == id);
+                if self.remove_saved(&id) && active {
+                    self.clear_session();
+                }
+            }
+            Msg::AccountLabel(label) if !self.account_busy => self.account_label = label.chars().take(40).collect(),
+            Msg::ToggleAccountToken => self.account_show_token = !self.account_show_token,
+            Msg::ClearAccountNotice(epoch) if epoch == self.session_epoch => self.account_notice = None,
+            Msg::ManageAccounts | Msg::CloseAccounts | Msg::AddAccount | Msg::SwitchAccount(_)
+            | Msg::ReplaceAccount(_) | Msg::RemoveSavedAccount(_) | Msg::AccountLabel(_) | Msg::ClearAccountNotice(_) => {}
+            Msg::Login if self.account_busy => {}
             Msg::Login => {
-                if self.token_input.trim().is_empty() {
-                    self.error = Some("Paste your account token first.".into());
+                if self.token_input.trim().trim_matches('"').is_empty() {
+                    self.account_error = Some("Paste your account token first.".into());
                 } else {
                     let token = std::mem::take(&mut self.token_input);
                     return self.start_login(token);
                 }
             }
             Msg::Loaded(Ok(b)) => {
+                self.account_busy = false;
+                let Some(api) = self.login_candidate.take() else { return Task::none() };
+                let Some(token) = self.login_secret.take() else { return Task::none() };
+                if self.account_target.as_ref().is_some_and(|id| *id != b.me.id) {
+                    if self.phase == Phase::Loading { self.phase = Phase::Login; }
+                    self.account_error = Some("That token belongs to a different account.".into());
+                    return Task::none();
+                }
+                if cfg!(windows) && (self.remember || self.account_adding || self.account_target.is_some())
+                    && !self.save_login(&b.me, &token)
+                {
+                    if self.phase == Phase::Loading { self.phase = Phase::Login; }
+                    return Task::none();
+                }
+                let notice = self.me.is_some().then(|| format!("Switched to @{}", b.me.username));
+                self.clear_session();
+                self.close_account_manager();
+                self.account_notice = notice;
+                self.api = Some(api);
+                self.token = Some(token);
+                self.remember = false;
                 let mut urls: Vec<String> = vec![b.me.avatar_url()];
                 urls.extend(b.guilds.iter().filter_map(|g| g.icon_url()));
                 urls.extend(
@@ -2170,55 +2368,43 @@ impl App {
                     None => Task::none(),
                 };
                 let font = self.load_emoji_font();
-                return Task::batch([self.want_images(urls), friends, font]);
+                let notice = if self.account_notice.is_some() {
+                    let epoch = self.session_epoch;
+                    Task::perform(async { tokio::time::sleep(Duration::from_secs(2)).await },
+                        move |_| Msg::ClearAccountNotice(epoch))
+                } else { Task::none() };
+                return Task::batch([self.want_images(urls), friends, font, notice]);
             }
-            Msg::Loaded(Err(e)) => {
-                self.phase = Phase::Login;
-                self.token = None;
-                self.api = None;
-                self.error = Some(e);
+            Msg::Loaded(Err(error)) => {
+                if self.phase == Phase::Loading {
+                    self.phase = Phase::Login;
+                }
+                self.account_busy = false;
+                self.login_candidate = None;
+                self.login_secret = None;
+                if error.contains("(401)") {
+                    if let Some(id) = &self.account_target {
+                        if let Some(account) = self.accounts.accounts.iter_mut().find(|a| a.user.id == *id) {
+                            account.token_valid = false;
+                            let _ = self.accounts.save();
+                        }
+                    }
+                    self.account_error = Some("Session expired or token invalid. Enter the token again.".into());
+                } else {
+                    self.account_error = Some("Couldn't connect to Discord. Try again.".into());
+                }
             }
+            Msg::Logout if self.account_busy => {}
             Msg::Logout => {
-                self.send_voice_state_leave();
-                self.reset_voice();
-                self.phase = Phase::Login;
-                self.settings_open = false;
+                if let Some(id) = self.me.as_ref().map(|user| user.id.clone()) {
+                    if self.accounts.accounts.iter().any(|account| account.user.id == id) {
+                        if !self.remove_saved(&id) { return Task::none() }
+                    }
+                }
+                self.clear_session();
+                self.close_account_manager();
                 self.remember = false;
                 self.save_config();
-                self.token = None;
-                self.api = None;
-                self.me = None;
-                self.guilds.clear();
-                self.channels.clear();
-                self.dms.clear();
-                self.profile_notes.clear();
-                self.navigation = History::default();
-                self.workspace_panel = None;
-                self.revealed_embed_spoilers.clear();
-                self.profile = None;
-                self.emoji_guilds.clear();
-                self.guild_emojis.clear();
-                self.emojis.clear();
-                self.input = text_editor::Content::new();
-                self.drafts.clear();
-                self.pending_sends.clear();
-                self.failed_sends.clear();
-                self.reply_to = None;
-                self.staged.clear();
-                self.editing = None;
-                self.unread_dm_pops.clear();
-                self.pending_unread_dms.clear();
-                self.messages.clear();
-                self.exhausted.clear();
-                self.message_search = None;
-                self.pins = None;
-                self.loading_older.clear();
-                self.current = None;
-                self.gw = None;
-                self.unread_channels.clear();
-                self.unread_guilds.clear();
-                self.mentions.clear();
-                self.guild_mentions.clear();
             }
 
             Msg::NavigateHistory(forward) => return self.navigate_history(forward),
@@ -3101,7 +3287,7 @@ impl App {
                 }
                 let urls = ch.recipients.iter().map(|u| u.avatar_url()).collect();
                 let task = self.want_images(urls);
-                return Task::batch([task, self.update(Msg::SelectChannel(ch))]);
+                return Task::batch([task, self.handle_message(Msg::SelectChannel(ch))]);
             }
             Msg::DmOpened(Err(e)) => self.chat_error = Some(format!("Couldn't open DM: {e}")),
             Msg::UnreadDmLoaded(id, channel) => {
@@ -3665,6 +3851,9 @@ impl App {
             }
             Msg::SwitcherInput(v) => self.switcher = Some(v),
             Msg::Escape => {
+                if self.account_open {
+                    return self.handle_message(Msg::CloseAccounts);
+                }
                 #[cfg(debug_assertions)]
                 if self.demo_incoming_call {
                     return self.handle_message(Msg::ShowDemoIncomingCall(false));
@@ -3751,7 +3940,8 @@ impl App {
             if let Some(token) = &self.token {
                 subs.push(
                     Subscription::run_with(token.clone(), |t| gateway::connect(t.clone()))
-                        .map(Msg::Gateway),
+                        .with(self.session_epoch)
+                        .map(|(epoch, event)| Msg::SessionEvent(epoch, Box::new(Msg::Gateway(event))),
                 );
             }
         }
@@ -3798,6 +3988,9 @@ impl App {
                     self.rail(), self.sidebar(), self.divider(Panel::Sidebar), self.main_pane(),
                 ].height(Length::Fill).into();
                 let mut layers = vec![base];
+                if let Some(notice) = &self.account_notice {
+                    layers.push(self.account_notice_view(notice));
+                }
                 if let Some(call) = self.voice.as_ref() {
                     if !self.call_is_visible(call) && !self.hide_call_preview {
                         layers.push(self.mini_call(call));
@@ -3828,6 +4021,9 @@ impl App {
                 stack(layers).into()
             }
         };
+        let content = if self.account_open {
+            stack![content, self.account_layer()].into()
+        } else { content };
         if cfg!(windows) || self.phase == Phase::Ready {
             column![self.navigation_bar(), content].height(Length::Fill).into()
         } else {
@@ -4032,20 +4228,23 @@ impl App {
                     .style(input_style(p)),
             )
             .push(
-                checkbox(self.remember)
+                checkbox(cfg!(windows) && self.remember)
                     .label("Remember me on this PC")
                     .on_toggle(Msg::RememberToggled)
                     .text_size(14),
             )
             .push(
-                button(text("Log in").color(Color::WHITE).center())
+                button(text(if self.account_busy { "Signing in…" } else { "Log in" }).color(Color::WHITE).center())
                     .width(Length::Fill)
                     .padding(10)
                     .on_press(Msg::Login)
                     .style(move |_, status| solid_button(p.brand_blurple, status)),
             );
 
-        if let Some(e) = &self.error {
+        if cfg!(windows) && !self.accounts.accounts.is_empty() {
+            card = card.push(self.manage_accounts_button());
+        }
+        if let Some(e) = self.account_error.as_ref().or(self.error.as_ref()) {
             card = card.push(text(e.clone()).size(ts(14.0)).color(p.status_dnd));
         }
 
@@ -6224,7 +6423,7 @@ impl App {
             Menu::Status => {
                 let rows = 4.0 * (ts(14.0) * 1.3 + ts(12.0) * 1.3 + 22.0);
                 let activity = if self.current_activity().is_some() { 84.0 } else { 0.0 };
-                (270.0, rows + activity + 24.0)
+                (270.0, rows + activity + 68.0)
             }
             Menu::Emoji(..) | Menu::ComposerEmoji => (8.0 * 38.0 + 32.0, 5.0 * 38.0 + 32.0),
             other => {
@@ -6436,6 +6635,7 @@ impl App {
                     }),
             );
         }
+        col = col.push(self.manage_accounts_button());
         col.into()
     }
 
@@ -7110,6 +7310,16 @@ mod tests {
         assert!(matches!(resize_edge(2.0, 1.0, 900.0, 650.0), Some(NorthWest)));
         assert!(matches!(resize_edge(898.0, 647.0, 900.0, 650.0), Some(SouthEast)));
         assert!(resize_edge(450.0, 34.0, 900.0, 650.0).is_none());
+    }
+
+    #[test]
+    fn account_switch_rejects_queued_messages_from_the_previous_account() {
+        let mut app = App::new().0;
+        let previous = app.session_epoch;
+        app.clear_session();
+        let event = Msg::SessionEvent(previous, Box::new(Msg::TokenChanged("stale".into())));
+        let _ = app.update(event);
+        assert!(app.token_input.is_empty());
     }
 
     #[test]
