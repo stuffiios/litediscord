@@ -61,20 +61,19 @@ impl App {
     fn participant_tile<'a>(&'a self, channel: &'a Channel, id: &str) -> Element<'a, Msg> {
         let local = self.is_me(id);
         let state = self.voice_users.get(id);
-        let user = self.me.iter().chain(channel.recipients.iter())
-            .chain(self.friends.iter()).chain(self.member_lists.values().flatten().flatten().filter_map(|entry| {
-                match entry { ListItem::Member(member) => Some(&member.user), _ => None }
-            })).find(|user| user.id == id);
-        let name = user.map(User::display)
-            .or_else(|| state.map(|state| state.name.as_str()).filter(|name| !name.is_empty()))
+        let (user, avatar_url) = self.voice_identity(channel, id);
+        let user = user.or_else(|| channel.recipients.iter().find(|user| user.id == id));
+        let name = state.map(|state| state.name.as_str()).filter(|name| !name.is_empty())
+            .or_else(|| user.map(User::display))
             .unwrap_or("Participant");
         let speaking = self.speaking.contains(id);
         let color = if speaking { CONNECTED } else { Color::TRANSPARENT };
-        let avatar = user.map_or_else(|| letter_avatar(id, &initials(name), 74.0), |user| self.avatar(user, 74.0));
-        let avatar: Element<'a, Msg> = if let Some(user) = user {
-            mouse_area(avatar).on_press(Msg::OpenProfile(user.clone())).into()
-        } else { avatar };
-        let avatar = container(avatar).padding(3).style(move |_| container::Style {
+        let avatar = user.map_or_else(
+            || letter_avatar(id, &initials(name), 74.0),
+            |user| self.avatar_with_image(user, 74.0, avatar_url.as_deref()),
+        );
+        let profile = voice_profile_user(user, id, name);
+        let avatar = container(mouse_area(avatar).on_press(Msg::OpenMemberProfile(profile, avatar_url))).padding(3).style(move |_| container::Style {
             border: Border { color, width: 2.0, radius: 42.0.into() },
             ..Default::default()
         });
@@ -154,12 +153,19 @@ impl App {
             .filter(|state| state.channel_id.as_deref() == Some(call.channel.id.as_str()))
             .filter(|state| self.speaking.contains(&state.user_id))
             .min_by(|left, right| left.user_id.cmp(&right.user_id));
-        let participant = speaker.and_then(|state| call.channel.recipients.iter()
-            .chain(self.friends.iter()).chain(self.me.iter()).find(|user| user.id == state.user_id))
-            .or_else(|| call.channel.recipients.first()).or(self.me.as_ref());
+        let (participant, avatar_url) = speaker
+            .map(|state| self.voice_identity(&call.channel, &state.user_id))
+            .unwrap_or_default();
+        let participant = participant.or_else(|| {
+            speaker.and_then(|state| call.channel.recipients.iter().find(|user| user.id == state.user_id))
+        }).or_else(|| call.channel.recipients.first()).or(self.me.as_ref());
         let avatar = participant.map_or_else(
             || letter_avatar(&call.channel.id, &initials(&call.channel.label()), 32.0),
-            |user| self.avatar(user, 32.0),
+            |user| {
+                let preferred = speaker.filter(|state| state.user_id == user.id)
+                    .and(avatar_url.as_deref());
+                self.avatar_with_image(user, 32.0, preferred)
+            },
         );
         let speaking = participant.is_some_and(|user| self.speaking.contains(&user.id));
         let face = container(avatar).padding(2).style(move |_| container::Style {

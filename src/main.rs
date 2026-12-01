@@ -320,6 +320,7 @@ struct Popup {
 #[derive(Debug, Clone)]
 struct ProfileView {
     user: User,
+    avatar_url: Option<String>,
     in_sidebar: bool,
     full_tab: Option<ProfileTab>,
     data: Option<model::Profile>,
@@ -543,6 +544,7 @@ enum Msg {
     ToggleDmProfile,
     SetProfileTab(ProfileTab),
     ProfileNoteChanged(String, String),
+    OpenMemberProfile(User, Option<String>),
     ProfileLoaded(String, Result<model::Profile, String>),
     CloseProfile,
     RemoveFriend(String),
@@ -1158,6 +1160,7 @@ impl App {
                     ListItem::Member(ListMember {
                         user: serde_json::from_value(json!({"id": id, "username": name})).unwrap(),
                         nick: None,
+                        avatar: None,
                         roles: roles.iter().map(|r| r.to_string()).collect(),
                         info: PresenceInfo {
                             status: status.into(),
@@ -1211,7 +1214,7 @@ impl App {
                 for (i, (n, m, d)) in [("luna", false, false), ("kai", true, false), ("mo", true, true)].iter().enumerate() {
                     self.voice_users.insert(format!("u{i}"), gateway::VoiceUserState {
                         user_id: format!("u{i}"), guild_id: Some("g1".into()), channel_id: Some("vc1".into()),
-                        name: n.to_string(), session_id: None, muted: *m, deafened: *d,
+                        name: n.to_string(), user: None, avatar: None, session_id: None, muted: *m, deafened: *d,
                     });
                 }
                 self.mic_muted = true;
@@ -1336,7 +1339,7 @@ impl App {
                     connections: vec![("spotify".into(), "luna".into())],
                     ..Default::default()
                 };
-                self.profile = Some(ProfileView { user: u, in_sidebar: false, full_tab: None, data: Some(data), error: None });
+                self.profile = Some(ProfileView { user: u, avatar_url: None, in_sidebar: false, full_tab: None, data: Some(data), error: None });
             }
             "pending" => {
                 self.enabled.insert("platform_indicators".into());
@@ -1914,16 +1917,21 @@ impl App {
         }
     }
 
-    fn apply_list_ops(&mut self, guild: &str, ops: Vec<ListOp>) {
+    fn apply_list_ops(&mut self, guild: &str, ops: Vec<ListOp>) -> Task<Msg> {
+        let mut urls = Vec::new();
         for op in &ops {
-            let touch = |item: &ListItem, presence: &mut HashMap<String, PresenceInfo>| {
-                if let ListItem::Member(m) = item {
-                    presence.insert(m.user.id.clone(), m.info.clone());
+            let mut touch = |item: &ListItem| {
+                if let ListItem::Member(member) = item {
+                    self.presence.insert(member.user.id.clone(), member.info.clone());
+                    urls.push(member.user.avatar_url());
+                    if let Some(hash) = &member.avatar {
+                        urls.push(User::guild_avatar_url(guild, &member.user.id, hash));
+                    }
                 }
             };
             match op {
-                ListOp::Sync { items, .. } => items.iter().for_each(|i| touch(i, &mut self.presence)),
-                ListOp::Insert(_, i) | ListOp::Update(_, i) => touch(i, &mut self.presence),
+                ListOp::Sync { items, .. } => items.iter().for_each(touch),
+                ListOp::Insert(_, item) | ListOp::Update(_, item) => touch(item),
                 ListOp::Delete(_) => {}
             }
         }
@@ -1957,6 +1965,7 @@ impl App {
                 }
             }
         }
+        self.want_images(urls)
     }
 
     fn on(&self, id: &str) -> bool {
@@ -3055,17 +3064,38 @@ impl App {
                         }
                     }
                 }
-                GatewayEvent::Voice(v) => {
-                    let mine = self.me.as_ref().is_some_and(|me| me.id == v.user_id);
+                GatewayEvent::Voice(mut v) => {
+                    let mine = self.is_me(&v.user_id);
+                    let mut urls = Vec::new();
                     if v.channel_id.is_none() {
                         self.voice_users.remove(&v.user_id);
                         self.speaking.remove(&v.user_id);
                     } else {
+                        if let Some(previous) = self.voice_users.get(&v.user_id)
+                            .filter(|previous| previous.guild_id == v.guild_id && v.user.is_none())
+                        {
+                            v.user.clone_from(&previous.user);
+                            if v.avatar.is_none() {
+                                v.avatar.clone_from(&previous.avatar);
+                            }
+                            if v.name.is_empty() {
+                                v.name.clone_from(&previous.name);
+                            }
+                        }
+                        if let Some(user) = &v.user {
+                            urls.push(user.avatar_url());
+                        }
+                        if let (Some(guild), Some(hash)) = (&v.guild_id, &v.avatar) {
+                            urls.push(User::guild_avatar_url(guild, &v.user_id, hash));
+                        }
                         self.voice_users.insert(v.user_id.clone(), v.clone());
                     }
-                    if mine {
-                        return self.voice_state_changed(&v);
-                    }
+                    let images = self.want_images(urls);
+                    return if mine {
+                        Task::batch([images, self.voice_state_changed(&v)])
+                    } else {
+                        images
+                    };
                 }
                 GatewayEvent::VoiceServer { id, token, endpoint } => {
                     let matches_call = self.voice.as_ref().is_some_and(|call| {
@@ -3096,7 +3126,7 @@ impl App {
                     self.voice_status = "Waiting for Discord to move the voice server…".into();
                     return self.voice_join_watchdog();
                 }
-                GatewayEvent::MemberList { guild_id, ops } => self.apply_list_ops(&guild_id, ops),
+                GatewayEvent::MemberList { guild_id, ops } => return self.apply_list_ops(&guild_id, ops),
                 GatewayEvent::Presence { user_id, info } => {
                     if info.online() {
                         let artwork = self.profile.as_ref().filter(|profile| profile.user.id == user_id)
@@ -3565,6 +3595,9 @@ impl App {
                 self.mark_read(&id);
             }
             Msg::OpenProfile(user) => return self.open_profile(user, false),
+            Msg::OpenMemberProfile(user, avatar) => {
+                return self.open_profile_with_avatar(user, false, avatar);
+            }
             Msg::SetProfileTab(tab) => {
                 if let Some(profile) = &mut self.profile {
                     profile.full_tab = Some(tab);
@@ -3595,6 +3628,10 @@ impl App {
                     match r {
                         Ok(d) => {
                             urls.extend(d.banner_url.clone());
+                            if let Some(user) = d.user.as_ref().filter(|user| user.id == id) {
+                                pv.user = user.clone();
+                                urls.push(user.avatar_url());
+                            }
                             pv.data = Some(d);
                         }
                         Err(e) => pv.error = Some(e),
@@ -3659,6 +3696,7 @@ impl App {
             }
 
             Msg::ImageLoaded(url, handle) => {
+                self.images_pending.remove(&url);
                 if let Some(h) = handle {
                     self.images.insert(url, h);
                 }
@@ -4551,6 +4589,26 @@ impl App {
         }
     }
 
+    fn voice_identity(&self, channel: &Channel, id: &str) -> (Option<&User>, Option<String>) {
+        let state = self.voice_users.get(id).filter(|state| state.channel_id.as_deref() == Some(channel.id.as_str()));
+        let guild = state.and_then(|state| state.guild_id.as_ref()).or_else(|| {
+            self.voice.as_ref().filter(|call| call.channel.id == channel.id)
+                .and_then(|call| call.guild_id.as_ref())
+        });
+        let member = guild.and_then(|guild| self.member_lists.get(guild))
+            .into_iter().flatten().flatten().find_map(|entry| match entry {
+                ListItem::Member(member) if member.user.id == id => Some(member),
+                _ => None,
+            });
+        let user = state.and_then(|state| state.user.as_ref())
+            .or_else(|| member.map(|member| &member.user))
+            .or_else(|| self.me.iter().chain(self.friends.iter()).find(|user| user.id == id));
+        let hash = state.and_then(|state| state.avatar.as_deref())
+            .or_else(|| member.and_then(|member| member.avatar.as_deref()));
+        let avatar = guild.zip(hash).map(|(guild, hash)| User::guild_avatar_url(guild, id, hash));
+        (user, avatar)
+    }
+
     fn voice_item(&self, c: &Channel) -> Element<'_, Msg> {
         let p = self.palette;
         let joined = self.voice.as_ref().is_some_and(|v| v.channel.id == c.id);
@@ -4575,10 +4633,14 @@ impl App {
             .collect();
         users.sort_by(|a, b| a.name.to_lowercase().cmp(&b.name.to_lowercase()));
         for u in users {
-            let name = if u.name.is_empty() { "User".to_string() } else { u.name.clone() };
+            let (user, avatar) = self.voice_identity(c, &u.user_id);
+            let name = if u.name.is_empty() { user.map_or("Participant", User::display) } else { &u.name };
             let ring = self.speaking.contains(&u.user_id);
             let green = p.status_online;
-            let face = container(letter_avatar(&u.user_id, &name.chars().take(1).collect::<String>().to_uppercase(), 22.0))
+            let face = container(match user {
+                Some(user) => self.avatar_with_image(user, 22.0, avatar.as_deref()),
+                None => letter_avatar(&u.user_id, &initials(name), 22.0),
+            })
                 .padding(1)
                 .style(move |_| container::Style {
                     border: Border { color: if ring { green } else { Color::TRANSPARENT }, width: 2.0, radius: 13.0.into() },
@@ -4586,7 +4648,7 @@ impl App {
                 });
             let mut r = row![
                 face,
-                text(name).size(ts(14.0)).color(p.text_muted).width(Length::Fill),
+                text(name.to_owned()).size(ts(14.0)).color(p.text_muted).width(Length::Fill),
             ]
             .spacing(8)
             .align_y(Alignment::Center);
@@ -4595,7 +4657,10 @@ impl App {
             } else if u.muted {
                 r = r.push(icons::icon(icons::Icon::MicOff, 14.0, p.text_muted));
             }
-            col = col.push(container(r).padding([2, 10]).padding(iced::Padding { left: 30.0, ..iced::Padding::new(2.0) }));
+            let target = voice_profile_user(user, &u.user_id, name);
+            col = col.push(mouse_area(container(r).padding(iced::Padding {
+                left: 30.0, ..iced::Padding::new(2.0)
+            })).on_press(Msg::OpenMemberProfile(target, avatar)));
         }
         col.into()
     }
@@ -4725,7 +4790,13 @@ impl App {
 
     /// The cutout takes the color of the surface directly behind the avatar.
     fn status_avatar(&self, u: &User, size: f32, status: &str, surface: Color) -> Element<'_, Msg> {
-        let face = self.avatar(u, size);
+        self.status_avatar_with_image(u, size, status, surface, None)
+    }
+
+    fn status_avatar_with_image(
+        &self, u: &User, size: f32, status: &str, surface: Color, preferred: Option<&str>,
+    ) -> Element<'_, Msg> {
+        let face = self.avatar_with_image(u, size, preferred);
         let dot_color = self.palette.status_color(status);
         let d = size * 0.38;
         let dot = container(Space::new())
@@ -4754,7 +4825,11 @@ impl App {
     }
 
     fn avatar(&self, u: &User, size: f32) -> Element<'_, Msg> {
-        match self.images.get(&u.avatar_url()) {
+        self.avatar_with_image(u, size, None)
+    }
+
+    fn avatar_with_image(&self, u: &User, size: f32, preferred: Option<&str>) -> Element<'_, Msg> {
+        match preferred.and_then(|url| self.images.get(url)).or_else(|| self.images.get(&u.avatar_url())) {
             Some(h) => image(h.clone())
                 .width(Length::Fixed(size))
                 .height(Length::Fixed(size))
@@ -5282,16 +5357,23 @@ impl App {
     }
 
     fn open_profile(&mut self, user: User, in_sidebar: bool) -> Task<Msg> {
+        self.open_profile_with_avatar(user, in_sidebar, None)
+    }
+
+    fn open_profile_with_avatar(&mut self, user: User, in_sidebar: bool, avatar_url: Option<String>) -> Task<Msg> {
         self.popup = None;
-        if let Some(profile) = self.profile.as_mut().filter(|profile| profile.user.id == user.id) {
+        if let Some(profile) = self.profile.as_mut()
+            .filter(|profile| profile.user.id == user.id && profile.avatar_url == avatar_url && profile.error.is_none())
+        {
             profile.in_sidebar = in_sidebar;
             profile.full_tab = None;
             return Task::none();
         }
         let id = user.id.clone();
         let avatar = user.avatar_url();
-        self.profile = Some(ProfileView { user, in_sidebar, full_tab: None, data: None, error: None });
-        let mut urls = vec![avatar.clone(), avatar.replace("size=64", "size=128")];
+        let mut urls = vec![avatar];
+        urls.extend(avatar_url.iter().cloned());
+        self.profile = Some(ProfileView { user, avatar_url, in_sidebar, full_tab: None, data: None, error: None });
         urls.extend(self.presence.get(&id).and_then(|presence| presence.game.as_ref())
             .and_then(|game| game.artwork.clone()));
         let avatars = self.want_images(urls);
@@ -6135,7 +6217,8 @@ impl App {
         }
         let row_id = AvatarRow::Member(m.user.id.clone());
         let surface = if self.hover_avatar.as_ref() == Some(&row_id) { p.bg_modifier_hover } else { p.bg_secondary };
-        let face = self.status_avatar(&m.user, 32.0, &m.info.status, surface);
+        let avatar = m.avatar.as_ref().map(|hash| User::guild_avatar_url(guild, &m.user.id, hash));
+        let face = self.status_avatar_with_image(&m.user, 32.0, &m.info.status, surface, avatar.as_deref());
         let face: Element<'a, Msg> = if offline {
             container(face).style(|_| container::Style::default()).into()
         } else {
@@ -6145,7 +6228,7 @@ impl App {
             button(row![face, names].spacing(10).align_y(Alignment::Center))
                 .width(Length::Fill)
                 .padding([5, 8])
-                .on_press(Msg::OpenProfile(m.user.clone()))
+                .on_press(Msg::OpenMemberProfile(m.user.clone(), avatar))
                 .style(move |_, st| button::Style {
                     background: matches!(st, button::Status::Hovered)
                         .then(|| Background::Color(p.bg_modifier_hover)),
@@ -7099,6 +7182,15 @@ fn avatar_color(id: &str) -> Color {
     COLORS[(n % COLORS.len() as u64) as usize]
 }
 
+fn voice_profile_user(user: Option<&User>, id: &str, name: &str) -> User {
+    user.cloned().unwrap_or_else(|| User {
+        id: id.to_owned(),
+        username: name.to_owned(),
+        global_name: None,
+        avatar: None,
+    })
+}
+
 fn letter_avatar<'a>(id: &str, letter: &str, size: f32) -> Element<'a, Msg> {
     let color = avatar_color(id);
     container(
@@ -7304,6 +7396,20 @@ mod tests {
             last_message_id: None,
             topic: None,
         }
+    }
+
+    #[test]
+    fn member_list_queues_account_and_server_avatars() {
+        let (mut app, _) = App::new();
+        let ops = gateway::parse_list_ops(&serde_json::json!([
+            {"op": "INSERT", "index": 0, "item": {"member": {
+                "user": {"id": "42", "username": "member", "avatar": "account_hash"},
+                "avatar": "server_hash"
+            }}}
+        ]));
+        let _ = app.apply_list_ops("9", ops);
+        assert!(app.images_pending.contains("https://cdn.discordapp.com/avatars/42/account_hash.png?size=64"));
+        assert!(app.images_pending.contains("https://cdn.discordapp.com/guilds/9/users/42/avatars/server_hash.png?size=64"));
     }
 
     #[cfg(windows)]
@@ -7780,7 +7886,7 @@ mod tests {
         let old_attempt = app.voice_attempt;
         let change = gateway::VoiceUserState {
             user_id: "1".into(), guild_id: Some("guild".into()),
-            channel_id: Some("next".into()), name: "Local".into(),
+            channel_id: Some("next".into()), name: "Local".into(), user: None, avatar: None,
             session_id: Some("session".into()), muted: false, deafened: false,
         };
         let _ = app.voice_state_changed(&change);
@@ -7803,7 +7909,7 @@ mod tests {
         app.voice_server_pending = true;
         let change = gateway::VoiceUserState {
             user_id: "1".into(), guild_id: Some("guild".into()),
-            channel_id: Some("next".into()), name: "Local".into(),
+            channel_id: Some("next".into()), name: "Local".into(), user: None, avatar: None,
             session_id: Some("session".into()), muted: false, deafened: false,
         };
         let _ = app.voice_state_changed(&change);

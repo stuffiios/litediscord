@@ -31,7 +31,7 @@ impl App {
                     .height(Length::Fixed(cover_height)).style(bg(tint)).into()
             }
         };
-        let face = container(self.status_avatar(&profile.user, 80.0, status, surface))
+        let face = container(self.status_avatar_with_image(&profile.user, 80.0, status, surface, profile.avatar_url.as_deref()))
             .padding(5).style(move |_| container::Style {
                 background: Some(Background::Color(surface)),
                 border: border::rounded(45),

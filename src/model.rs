@@ -19,6 +19,10 @@ impl User {
             .unwrap_or(&self.username)
     }
 
+    pub fn guild_avatar_url(guild: &str, user: &str, hash: &str) -> String {
+        format!("https://cdn.discordapp.com/guilds/{guild}/users/{user}/avatars/{hash}.png?size=64")
+    }
+
     pub fn avatar_url(&self) -> String {
         match &self.avatar {
             Some(hash) => format!(
@@ -482,6 +486,7 @@ impl Emoji {
 /// Extra details from `/users/{id}/profile`.
 #[derive(Debug, Clone, Default)]
 pub struct Profile {
+    pub user: Option<User>,
     pub bio: String,
     pub pronouns: String,
     pub banner_url: Option<String>,
@@ -496,6 +501,7 @@ impl Profile {
         let uid = v["user"]["id"].as_str().unwrap_or_default();
         let prof = &v["user_profile"];
         Profile {
+            user: serde_json::from_value(v["user"].clone()).ok(),
             bio: prof["bio"].as_str().unwrap_or_default().to_string(),
             pronouns: prof["pronouns"].as_str().unwrap_or_default().to_string(),
             banner_url: v["user"]["banner"].as_str().map(|h| {

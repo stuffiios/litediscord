@@ -118,7 +118,7 @@ fn handles() -> &'static Vec<Handle> {
             stroke_path("M15 20v-2a4 4 0 0 0-4-4H7a4 4 0 0 0-4 4v2M13 8a4 4 0 1 1-8 0 4 4 0 0 1 8 0ZM21 20v-2a4 4 0 0 0-3-3.9M17 4.2a4 4 0 0 1 0 7.6"),
             stroke_path("M5 19v-4m5 4v-8m5 8V7m5 12V3"),
             path("M12 9a3 3 0 1 0 0 6 3 3 0 1 0 0-6z"),
-            stroke_path("M5 12h14"),
+            path("M4 11h16v2H4z"),
             stroke_path("M5 5h14v14H5z"),
         ];
         v.extend(controls.into_iter().map(|svg| Handle::from_memory(svg.into_bytes())));

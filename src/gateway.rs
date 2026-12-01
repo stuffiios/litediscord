@@ -41,14 +41,19 @@ pub struct VoiceUserState {
     pub guild_id: Option<String>,
     pub channel_id: Option<String>,
     pub name: String,
+    pub user: Option<User>,
+    pub avatar: Option<String>,
     pub session_id: Option<String>,
     pub muted: bool,
     pub deafened: bool,
 }
 
 pub fn parse_voice_state(d: &Value, guild: Option<&str>) -> Option<VoiceUserState> {
+    parse_voice_member(d, guild, &d["member"])
+}
+
+fn parse_voice_member(d: &Value, guild: Option<&str>, m: &Value) -> Option<VoiceUserState> {
     let user_id = d["user_id"].as_str()?.to_string();
-    let m = &d["member"];
     let name = m["nick"]
         .as_str()
         .or_else(|| m["user"]["global_name"].as_str())
@@ -61,6 +66,8 @@ pub fn parse_voice_state(d: &Value, guild: Option<&str>) -> Option<VoiceUserStat
         guild_id: d["guild_id"].as_str().or(guild).map(String::from),
         channel_id: d["channel_id"].as_str().map(String::from),
         name,
+        user: serde_json::from_value(m["user"].clone()).ok(),
+        avatar: m["avatar"].as_str().map(String::from),
         session_id: d["session_id"].as_str().map(String::from),
         muted: flag("self_mute", "mute"),
         deafened: flag("self_deaf", "deaf"),
@@ -71,6 +78,7 @@ pub fn parse_voice_state(d: &Value, guild: Option<&str>) -> Option<VoiceUserStat
 pub struct ListMember {
     pub user: User,
     pub nick: Option<String>,
+    pub avatar: Option<String>,
     pub roles: Vec<String>,
     pub info: PresenceInfo,
 }
@@ -285,6 +293,7 @@ fn parse_list_item(v: &Value) -> Option<ListItem> {
     Some(ListItem::Member(ListMember {
         user,
         nick: m["nick"].as_str().map(String::from),
+        avatar: m["avatar"].as_str().map(String::from),
         roles: m["roles"]
             .as_array()
             .map(|a| a.iter().filter_map(|r| r.as_str().map(String::from)).collect())
@@ -379,14 +388,25 @@ pub fn parse_ready_presences(d: &Value) -> Vec<(String, PresenceInfo)> {
     out
 }
 
+fn snapshot_voice_states(guild: &Value) -> impl Iterator<Item = VoiceUserState> + '_ {
+    let members: std::collections::HashMap<&str, &Value> = guild["members"]
+        .as_array().into_iter().flatten()
+        .filter_map(|member| Some((member["user"]["id"].as_str()?, member)))
+        .collect();
+    guild["voice_states"].as_array().into_iter().flatten().filter_map(move |state| {
+        let member = state.get("member").filter(|member| member.is_object())
+            .or_else(|| members.get(state["user_id"].as_str()?).copied())
+            .unwrap_or(&Value::Null);
+        parse_voice_member(state, guild["id"].as_str(), member)
+    })
+}
+
 async fn dispatch(payload: &Value, out: &mut futures::channel::mpsc::Sender<GatewayEvent>) {
     let d = payload["d"].clone();
     if payload["t"].as_str() == Some("READY") {
         for guild in d["guilds"].as_array().into_iter().flatten() {
-            for vs in guild["voice_states"].as_array().into_iter().flatten() {
-                if let Some(v) = parse_voice_state(vs, guild["id"].as_str()) {
-                    let _ = out.send(GatewayEvent::Voice(v)).await;
-                }
+            for state in snapshot_voice_states(guild) {
+                let _ = out.send(GatewayEvent::Voice(state)).await;
             }
         }
         for (user_id, info) in parse_ready_presences(&d) {
@@ -416,10 +436,8 @@ async fn dispatch(payload: &Value, out: &mut futures::channel::mpsc::Sender<Gate
             })
         }
         Some("GUILD_CREATE") => {
-            for vs in d["voice_states"].as_array().into_iter().flatten() {
-                if let Some(v) = parse_voice_state(vs, d["id"].as_str()) {
-                    let _ = out.send(GatewayEvent::Voice(v)).await;
-                }
+            for state in snapshot_voice_states(&d) {
+                let _ = out.send(GatewayEvent::Voice(state)).await;
             }
             None
         }
@@ -464,13 +482,28 @@ mod tests {
     #[test]
     fn parses_voice_states() {
         let d = json!({"user_id":"5","guild_id":"9","channel_id":"7","self_mute":true,
-            "member":{"nick":"Zed","user":{"username":"z"}}});
+            "member":{"nick":"Zed","avatar":"server_hash","user":{"id":"5","username":"z","avatar":"user_hash"}}});
         let v = parse_voice_state(&d, None).unwrap();
         assert_eq!((v.user_id.as_str(), v.channel_id.as_deref(), v.muted, v.deafened), ("5", Some("7"), true, false));
         assert_eq!(v.name, "Zed");
+        assert_eq!(v.avatar.as_deref(), Some("server_hash"));
+        assert_eq!(v.user.unwrap().avatar.as_deref(), Some("user_hash"));
         let left = parse_voice_state(&json!({"user_id":"5","channel_id":null}), Some("9")).unwrap();
         assert!(left.channel_id.is_none());
         assert_eq!(left.guild_id.as_deref(), Some("9"));
+    }
+
+    #[test]
+    fn snapshot_voice_states_use_guild_member_profiles() {
+        let guild = json!({
+            "id": "9",
+            "members": [{"user": {"id": "5", "username": "zed"}, "avatar": "server_hash"}],
+            "voice_states": [{"user_id": "5", "channel_id": "7"}]
+        });
+        let voice = snapshot_voice_states(&guild).next().unwrap();
+        assert_eq!(voice.guild_id.as_deref(), Some("9"));
+        assert_eq!(voice.user.unwrap().username, "zed");
+        assert_eq!(voice.avatar.as_deref(), Some("server_hash"));
     }
 
     #[test]
@@ -603,7 +636,7 @@ mod tests {
         let ops = parse_list_ops(&json!([
             {"op": "SYNC", "range": [0, 99], "items": [
                 {"group": {"id": "online", "count": 2}},
-                {"member": {"user": {"id": "1", "username": "a"}, "roles": ["9"], "nick": "Al",
+                {"member": {"user": {"id": "1", "username": "a"}, "roles": ["9"], "nick": "Al", "avatar": "server_hash",
                             "presence": {"status": "dnd", "client_status": {"desktop": "dnd"}}}},
                 {"member": {"user": {"id": "2", "username": "b"}, "roles": [],
                             "presence": {"status": "online", "activities": [{"type": 0, "name": "Game"}]}}}
@@ -617,6 +650,7 @@ mod tests {
         let ListItem::Member(m) = &items[1] else { panic!() };
         assert_eq!((m.user.id.as_str(), m.nick.as_deref(), m.info.status.as_str()), ("1", Some("Al"), "dnd"));
         assert_eq!(m.roles, vec!["9".to_string()]);
+        assert_eq!(m.avatar.as_deref(), Some("server_hash"));
         let ListItem::Member(m2) = &items[2] else { panic!() };
         assert_eq!(m2.info.activity.as_deref(), Some("Game"));
         assert!(matches!(ops[1], ListOp::Delete(1)));
