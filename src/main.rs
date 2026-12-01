@@ -802,13 +802,15 @@ fn all_themes() -> Vec<NamedTheme> {
 impl App {
     fn new() -> (Self, Task<Msg>) {
         #[cfg(not(test))]
-        let (cfg, saved, themes) = {
+        let (cfg, saved, migrate_token, themes) = {
             let cfg = config::load();
-            let saved = std::env::var("DISCORD_TOKEN").ok().or(cfg.token.clone());
-            (cfg, saved, all_themes())
+            let env_token = std::env::var("DISCORD_TOKEN").ok().filter(|token| !token.trim().is_empty());
+            let migrate_token = env_token.is_none() && cfg.token.is_some();
+            let saved = env_token.or_else(|| cfg.token.clone());
+            (cfg, saved, migrate_token, all_themes())
         };
         #[cfg(test)]
-        let (cfg, saved, themes) = (config::Config::default(), None::<String>, theme::presets());
+        let (cfg, saved, migrate_token, themes) = (config::Config::default(), None::<String>, false, theme::presets());
         let palette = themes
             .iter()
             .find(|t| t.name == cfg.theme)
@@ -821,7 +823,7 @@ impl App {
             #[cfg(windows)]
             window_id: None,
             token_input: String::new(),
-            remember: cfg!(windows) && cfg.token.is_some(),
+            remember: cfg!(windows) && migrate_token,
             accounts: account_store::AccountStore::default(),
             account_store_unreadable: false,
             account_open: false,
@@ -2216,12 +2218,13 @@ impl App {
             }
             task
         };
+        let epoch = self.session_epoch;
+        let task = task.map(move |message| Msg::SessionEvent(epoch, Box::new(message)));
         #[cfg(windows)]
         if self.notification_count() != previous {
             return Task::batch([task, self.refresh_taskbar_badge()]);
         }
-        let epoch = self.session_epoch;
-        task.map(move |message| Msg::SessionEvent(epoch, Box::new(message)))
+        task
     }
 
     #[cfg(windows)]
@@ -3941,7 +3944,7 @@ impl App {
                 subs.push(
                     Subscription::run_with(token.clone(), |t| gateway::connect(t.clone()))
                         .with(self.session_epoch)
-                        .map(|(epoch, event)| Msg::SessionEvent(epoch, Box::new(Msg::Gateway(event))),
+                        .map(|(epoch, event)| Msg::SessionEvent(epoch, Box::new(Msg::Gateway(event)))),
                 );
             }
         }
