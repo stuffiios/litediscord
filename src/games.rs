@@ -83,7 +83,6 @@ const BUILTIN: &[(&str, &str, bool)] = &[
     ("powerpnt.exe", "Microsoft PowerPoint", false),
     ("musicbee.exe", "MusicBee", false),
     ("foobar2000.exe", "foobar2000", false),
-    ("spotify.exe", "Spotify", false),
     ("vlc.exe", "VLC media player", false),
     ("obs64.exe", "OBS Studio", false),
     ("blender.exe", "Blender", false),
@@ -238,6 +237,9 @@ fn pick<'a>(entries: &'a [Entry], path: &str) -> Option<&'a Entry> {
 
 fn detected_match(local: Option<&Entry>, catalog: Option<&Entry>) -> Option<(Detected, bool)> {
     let entry = local.or(catalog)?;
+    if [local, catalog].into_iter().flatten().any(|entry| entry.name.eq_ignore_ascii_case("Spotify")) {
+        return None;
+    }
     let mut detected = entry.detected();
     if let Some(catalog) = catalog {
         let artwork = catalog.detected();
@@ -264,6 +266,9 @@ fn scan(local: &Table) -> Option<Detected> {
     let mut selected: Option<((bool, bool, u64), Detected)> = None;
     for process in sys.processes().values() {
         let name = process.name().to_string_lossy().to_lowercase();
+        if matches!(name.as_str(), "spotify.exe" | "spotify") {
+            continue;
+        }
         let path = process
             .exe()
             .map(|e| e.to_string_lossy().replace('\\', "/").to_lowercase())
@@ -349,6 +354,15 @@ mod tests {
         assert!(matched.icon_url.is_some());
         assert!(!is_game);
         assert!(pick(&table["deep.exe"], "c:/testbin/win64/deep.exe").is_none());
+    }
+
+    #[test]
+    fn spotify_is_not_reported_from_the_catalog_or_local_overrides() {
+        let spotify = entry("Spotify", false);
+        let override_name = entry("Custom name", false);
+        assert!(detected_match(None, Some(&spotify)).is_none());
+        assert!(detected_match(Some(&override_name), Some(&spotify)).is_none());
+        assert!(detected_match(Some(&spotify), None).is_none());
     }
 
     #[test]
