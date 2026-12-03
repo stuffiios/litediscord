@@ -58,6 +58,24 @@ impl App {
             }).into()
     }
 
+    pub(super) fn live_stream_badge(&self) -> Element<'_, Msg> {
+        container(text("LIVE").size(ts(10.0)).font(bold()).color(Color::WHITE))
+            .padding([2, 5])
+            .style(|_| container::Style {
+                background: Some(Background::Color(Color::from_rgb8(166, 38, 59))),
+                border: border::rounded(4),
+                ..Default::default()
+            })
+            .into()
+    }
+
+    fn discord_screen_share(&self, call: &VoiceSession) -> Element<'_, Msg> {
+        let guild = call.guild_id.as_deref().unwrap_or("@me");
+        let url = format!("https://discord.com/channels/{guild}/{}", call.channel.id);
+        self.call_action(icons::Icon::Desktop, "Open this call in Discord to share or watch a screen",
+            Msg::OpenLink(url), 44.0, TILE)
+    }
+
     fn participant_tile<'a>(&'a self, channel: &'a Channel, id: &str) -> Element<'a, Msg> {
         let local = self.is_me(id);
         let state = self.voice_users.get(id);
@@ -84,7 +102,10 @@ impl App {
         if (local && self.deafened) || state.is_some_and(|state| state.deafened) {
             label = label.push(icons::icon(icons::Icon::HeadsetOff, 14.0, self.palette.status_dnd));
         }
-        let label = label.push(text(name.to_owned()).size(ts(13.0)).font(semibold()).color(INK));
+        let mut label = label.push(text(name.to_owned()).size(ts(13.0)).font(semibold()).color(INK));
+        if state.is_some_and(|state| state.channel_id.as_deref() == Some(channel.id.as_str()) && state.streaming) {
+            label = label.push(self.live_stream_badge());
+        }
         container(iced::widget::column![
             container(avatar).center(Length::Fill),
             container(label).padding([4, 8]).style(bg(THEATER)),
@@ -132,12 +153,17 @@ impl App {
         }
         let (audio_icon, label) = if self.deafened { (icons::Icon::HeadsetOff, "Undeafen") }
             else { (icons::Icon::Headset, "Deafen") };
-        let controls = iced::widget::row![
+        let mut controls = iced::widget::row![
             self.call_mic(44.0),
             self.call_action(audio_icon, label, Msg::ToggleDeafen, 44.0,
                 if self.deafened { self.palette.status_dnd } else { TILE }),
-            self.call_action(icons::Icon::Hangup, "Disconnect", Msg::LeaveVoice, 44.0, self.palette.status_dnd),
         ].spacing(10);
+        if let Some(call) = self.voice.as_ref().filter(|call| call.channel.id == channel.id) {
+            controls = controls.push(self.discord_screen_share(call));
+        }
+        let controls = controls.push(self.call_action(
+            icons::Icon::Hangup, "Disconnect", Msg::LeaveVoice, 44.0, self.palette.status_dnd,
+        ));
         container(iced::widget::column![
             header,
             text(self.call_status()).size(ts(12.0)).color(if self.voice_joined { CONNECTED } else { INK }),

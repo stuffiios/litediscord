@@ -46,6 +46,7 @@ pub struct VoiceUserState {
     pub session_id: Option<String>,
     pub muted: bool,
     pub deafened: bool,
+    pub streaming: bool,
 }
 
 pub fn parse_voice_state(d: &Value, guild: Option<&str>) -> Option<VoiceUserState> {
@@ -71,6 +72,7 @@ fn parse_voice_member(d: &Value, guild: Option<&str>, m: &Value) -> Option<Voice
         session_id: d["session_id"].as_str().map(String::from),
         muted: flag("self_mute", "mute"),
         deafened: flag("self_deaf", "deaf"),
+        streaming: d["self_stream"].as_bool().unwrap_or(false),
     })
 }
 
@@ -481,15 +483,17 @@ mod tests {
 
     #[test]
     fn parses_voice_states() {
-        let d = json!({"user_id":"5","guild_id":"9","channel_id":"7","self_mute":true,
+        let d = json!({"user_id":"5","guild_id":"9","channel_id":"7","self_mute":true,"self_stream":true,
             "member":{"nick":"Zed","avatar":"server_hash","user":{"id":"5","username":"z","avatar":"user_hash"}}});
         let v = parse_voice_state(&d, None).unwrap();
         assert_eq!((v.user_id.as_str(), v.channel_id.as_deref(), v.muted, v.deafened), ("5", Some("7"), true, false));
         assert_eq!(v.name, "Zed");
+        assert!(v.streaming);
         assert_eq!(v.avatar.as_deref(), Some("server_hash"));
         assert_eq!(v.user.unwrap().avatar.as_deref(), Some("user_hash"));
         let left = parse_voice_state(&json!({"user_id":"5","channel_id":null}), Some("9")).unwrap();
         assert!(left.channel_id.is_none());
+        assert!(!left.streaming);
         assert_eq!(left.guild_id.as_deref(), Some("9"));
     }
 

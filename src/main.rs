@@ -1214,7 +1214,7 @@ impl App {
                 for (i, (n, m, d)) in [("luna", false, false), ("kai", true, false), ("mo", true, true)].iter().enumerate() {
                     self.voice_users.insert(format!("u{i}"), gateway::VoiceUserState {
                         user_id: format!("u{i}"), guild_id: Some("g1".into()), channel_id: Some("vc1".into()),
-                        name: n.to_string(), user: None, avatar: None, session_id: None, muted: *m, deafened: *d,
+                        name: n.to_string(), user: None, avatar: None, session_id: None, muted: *m, deafened: *d, streaming: i == 0,
                     });
                 }
                 self.mic_muted = true;
@@ -4652,6 +4652,9 @@ impl App {
             ]
             .spacing(8)
             .align_y(Alignment::Center);
+            if u.streaming {
+                r = r.push(self.live_stream_badge());
+            }
             if u.deafened {
                 r = r.push(icons::icon(icons::Icon::HeadsetOff, 14.0, p.text_muted));
             } else if u.muted {
@@ -7887,7 +7890,7 @@ mod tests {
         let change = gateway::VoiceUserState {
             user_id: "1".into(), guild_id: Some("guild".into()),
             channel_id: Some("next".into()), name: "Local".into(), user: None, avatar: None,
-            session_id: Some("session".into()), muted: false, deafened: false,
+            session_id: Some("session".into()), muted: false, deafened: false, streaming: false,
         };
         let _ = app.voice_state_changed(&change);
         assert_eq!(app.voice.as_ref().unwrap().channel.id, "next");
@@ -7910,7 +7913,7 @@ mod tests {
         let change = gateway::VoiceUserState {
             user_id: "1".into(), guild_id: Some("guild".into()),
             channel_id: Some("next".into()), name: "Local".into(), user: None, avatar: None,
-            session_id: Some("session".into()), muted: false, deafened: false,
+            session_id: Some("session".into()), muted: false, deafened: false, streaming: false,
         };
         let _ = app.voice_state_changed(&change);
         assert_eq!(app.voice_server.as_ref(), Some(&server));
