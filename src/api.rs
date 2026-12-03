@@ -1,9 +1,32 @@
 use crate::model::{Channel, Guild, Message, User};
 use anyhow::{Context, Result, anyhow};
 use serde::de::DeserializeOwned;
+use std::time::Duration;
 
 const BASE: &str = "https://discord.com/api/v9";
+const PINS_BASE: &str = "https://discord.com/api/v10";
 pub const PAGE_SIZE: usize = 50;
+
+#[derive(serde::Deserialize)]
+struct RateLimit {
+    retry_after: f64,
+}
+
+fn retry_delay(seconds: f64) -> Option<Duration> {
+    Duration::try_from_secs_f64(seconds).ok()
+}
+
+#[derive(Debug, Clone, serde::Deserialize)]
+pub struct Pin {
+    pub message: Message,
+    pub pinned_at: String,
+}
+
+#[derive(Debug, Clone, serde::Deserialize)]
+pub struct PinsPage {
+    pub items: Vec<Pin>,
+    pub has_more: bool,
+}
 
 #[derive(Clone)]
 pub struct Api {
@@ -21,14 +44,47 @@ impl Api {
     }
 
     async fn get<T: DeserializeOwned>(&self, path: &str) -> Result<T> {
-        let resp = self
-            .client
-            .get(format!("{BASE}{path}"))
-            .header("Authorization", &self.token)
-            .send()
-            .await
-            .context("network error")?;
-        Self::decode(resp).await
+        self.get_url(format!("{BASE}{path}")).await
+    }
+
+    async fn get_url<T: DeserializeOwned>(&self, url: impl reqwest::IntoUrl + Clone) -> Result<T> {
+        let request = || {
+            self.client
+                .get(url.clone())
+                .header("Authorization", &self.token)
+                .timeout(Duration::from_secs(15))
+        };
+        let response = request().send().await.context("network error")?;
+        if response.status() != reqwest::StatusCode::TOO_MANY_REQUESTS {
+            return Self::decode(response).await;
+        }
+
+        let header_delay = response
+            .headers()
+            .get(reqwest::header::RETRY_AFTER)
+            .and_then(|value| value.to_str().ok())
+            .and_then(|value| value.parse::<f64>().ok())
+            .and_then(retry_delay);
+        let delay = match header_delay {
+            Some(delay) => Some(delay),
+            None => response
+                .json::<RateLimit>()
+                .await
+                .ok()
+                .and_then(|limit| retry_delay(limit.retry_after)),
+        };
+        match delay {
+            Some(delay) if delay <= Duration::from_secs(5) => {
+                tokio::time::sleep(delay).await;
+                let response = request().send().await.context("network error")?;
+                Self::decode(response).await
+            }
+            Some(delay) => Err(anyhow!(
+                "Rate limited (429). Try again in {:.1} seconds.",
+                delay.as_secs_f64()
+            )),
+            None => Err(anyhow!("Rate limited, slow down (429)")),
+        }
     }
 
     async fn decode<T: DeserializeOwned>(resp: reqwest::Response) -> Result<T> {
@@ -51,6 +107,13 @@ impl Api {
 
     pub async fn guilds(&self) -> Result<Vec<Guild>> {
         self.get("/users/@me/guilds").await
+    }
+
+    pub async fn channel(&self, id: &str) -> Result<Channel> {
+        if id.is_empty() || !id.bytes().all(|byte| byte.is_ascii_digit()) {
+            return Err(anyhow!("Invalid channel ID"));
+        }
+        self.get(&format!("/channels/{id}")).await
     }
 
     pub async fn guild_channels(&self, guild_id: &str) -> Result<Vec<Channel>> {
@@ -117,9 +180,18 @@ impl Api {
 
     /// Send a request that returns no useful body.
     async fn call(&self, method: reqwest::Method, path: &str, body: Option<serde_json::Value>) -> Result<()> {
+        self.call_url(method, format!("{BASE}{path}"), body).await
+    }
+
+    async fn call_url(
+        &self,
+        method: reqwest::Method,
+        url: String,
+        body: Option<serde_json::Value>,
+    ) -> Result<()> {
         let mut req = self
             .client
-            .request(method, format!("{BASE}{path}"))
+            .request(method, url)
             .header("Authorization", &self.token);
         if let Some(b) = body {
             req = req.json(&b);
@@ -151,8 +223,18 @@ impl Api {
         self.call(reqwest::Method::PATCH, &format!("/channels/{channel}/messages/{msg}"), Some(serde_json::json!({ "content": content }))).await
     }
 
-    pub async fn pin(&self, channel: &str, msg: &str) -> Result<()> {
-        self.call(reqwest::Method::PUT, &format!("/channels/{channel}/pins/{msg}"), None).await
+    pub async fn pins(&self, channel: &str, before: Option<&str>) -> Result<PinsPage> {
+        let mut url = reqwest::Url::parse(&format!("{PINS_BASE}/channels/{channel}/messages/pins"))?;
+        if let Some(before) = before {
+            url.query_pairs_mut().append_pair("before", before);
+        }
+        self.get_url(url).await
+    }
+
+    pub async fn set_pin(&self, channel: &str, message: &str, pinned: bool) -> Result<()> {
+        let method = if pinned { reqwest::Method::PUT } else { reqwest::Method::DELETE };
+        let url = format!("{PINS_BASE}/channels/{channel}/messages/pins/{message}");
+        self.call_url(method, url, None).await
     }
 
     pub async fn close_dm(&self, channel: &str) -> Result<()> {
@@ -183,6 +265,7 @@ impl Api {
             .client
             .post(format!("{BASE}/channels/{channel_id}/messages"))
             .header("Authorization", &self.token)
+            .timeout(Duration::from_secs(30))
             .json(&{
                 let mut body = serde_json::json!({ "content": content, "nonce": nonce });
                 if let Some((id, guild)) = reply_to {
@@ -218,7 +301,9 @@ impl Api {
             atts.push(serde_json::json!({ "id": i, "filename": name }));
             form = form.part(
                 format!("files[{i}]"),
-                reqwest::multipart::Part::bytes(bytes).file_name(name),
+                reqwest::multipart::Part::bytes(bytes)
+                    .mime_str(attachment_content_type(&name))?
+                    .file_name(name),
             );
         }
         payload["attachments"] = serde_json::Value::Array(atts);
@@ -227,6 +312,7 @@ impl Api {
             .client
             .post(format!("{BASE}/channels/{channel_id}/messages"))
             .header("Authorization", &self.token)
+            .timeout(Duration::from_secs(120))
             .multipart(form)
             .send()
             .await
@@ -235,15 +321,61 @@ impl Api {
     }
 }
 
-/// Reads picked files off disk (done off the UI thread).
-pub async fn read_files(paths: Vec<std::path::PathBuf>) -> Result<Vec<(String, Vec<u8>)>> {
-    let mut out = Vec::new();
-    for p in paths {
-        let name = p
-            .file_name()
-            .map(|n| n.to_string_lossy().to_string())
-            .unwrap_or_else(|| "file".into());
-        let bytes = tokio::fs::read(&p).await.with_context(|| format!("can't read {name}"))?;
+fn attachment_content_type(filename: &str) -> &'static str {
+    let Some((_, extension)) = filename.rsplit_once('.') else { return "application/octet-stream" };
+    match extension.to_ascii_lowercase().as_str() {
+        "png" => "image/png",
+        "gif" => "image/gif",
+        "jpg" | "jpeg" => "image/jpeg",
+        "webp" => "image/webp",
+        "avif" => "image/avif",
+        "mp4" | "m4v" => "video/mp4",
+        "webm" => "video/webm",
+        "mov" => "video/quicktime",
+        "mp3" => "audio/mpeg",
+        "wav" => "audio/wav",
+        "pdf" => "application/pdf",
+        _ => "application/octet-stream",
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum StagedAttachment {
+    File(std::path::PathBuf),
+    #[cfg(windows)]
+    ClipboardImage { name: &'static str, bytes: std::sync::Arc<[u8]> },
+}
+
+impl StagedAttachment {
+    pub fn name(&self) -> std::borrow::Cow<'_, str> {
+        match self {
+            Self::File(path) => path.file_name().map(|name| name.to_string_lossy())
+                .unwrap_or_else(|| "file".into()),
+            #[cfg(windows)]
+            Self::ClipboardImage { name, .. } => (*name).into(),
+        }
+    }
+
+    pub fn can_stage(&self) -> bool {
+        match self {
+            Self::File(path) => path.is_file(),
+            #[cfg(windows)]
+            Self::ClipboardImage { .. } => true,
+        }
+    }
+}
+
+/// Reads attached files off disk and takes a snapshot of clipboard image bytes.
+pub async fn read_files(files: Vec<StagedAttachment>) -> Result<Vec<(String, Vec<u8>)>> {
+    let mut out = Vec::with_capacity(files.len());
+    for file in files {
+        let name = file.name().into_owned();
+        let bytes = match file {
+            StagedAttachment::File(path) => tokio::fs::read(path).await
+                .with_context(|| format!("can't read {name}"))?,
+            #[cfg(windows)]
+            StagedAttachment::ClipboardImage { bytes, .. } => bytes.to_vec(),
+        };
         out.push((name, bytes));
     }
     Ok(out)
@@ -264,4 +396,26 @@ pub async fn fetch_bytes(url: &str) -> Option<Vec<u8>> {
         return None;
     }
     resp.bytes().await.ok().map(|b| b.to_vec())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn uploads_preserve_common_media_types() {
+        assert_eq!(attachment_content_type("shot.PNG"), "image/png");
+        assert_eq!(attachment_content_type("clip.mp4"), "video/mp4");
+        assert_eq!(attachment_content_type("loop.gif"), "image/gif");
+        assert_eq!(attachment_content_type("file.abc"), "application/octet-stream");
+    }
+
+    #[test]
+    fn validates_discord_retry_delay() {
+        assert_eq!(retry_delay(0.25), Some(Duration::from_millis(250)));
+        assert_eq!(retry_delay(0.0), Some(Duration::ZERO));
+        assert_eq!(retry_delay(-1.0), None);
+        assert_eq!(retry_delay(f64::NAN), None);
+        assert_eq!(retry_delay(f64::INFINITY), None);
+    }
 }

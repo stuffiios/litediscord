@@ -31,6 +31,23 @@ pub enum Icon {
     HeadsetOff,
     Hangup,
     Gear,
+    Discord,
+    Search,
+    Phone,
+    Back,
+    Forward,
+    Inbox,
+    Help,
+    Message,
+    MoreVertical,
+    Channel,
+    ChevronDown,
+    ChevronRight,
+    Friends,
+    Signal,
+    Bullet,
+    Minimize,
+    Maximize,
 }
 
 const DESKTOP: &str = r##"<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 24 24"><path fill="#fff" fill-rule="evenodd" d="M3 4h18a1 1 0 0 1 1 1v11a1 1 0 0 1-1 1h-7v2h3v2H7v-2h3v-2H3a1 1 0 0 1-1-1V5a1 1 0 0 1 1-1zM4 6v9h16V6z"/></svg>"##;
@@ -42,6 +59,10 @@ const CROWN: &str = r##"<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 24 
 
 fn path(d: &str) -> String {
     format!(r##"<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 24 24"><path fill="#fff" d="{d}"/></svg>"##)
+}
+
+fn stroke_path(d: &str) -> String {
+    format!(r##"<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 24 24"><path d="{d}" fill="none" stroke="#fff" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"/></svg>"##)
 }
 
 fn shapes() -> [String; 19] {
@@ -68,6 +89,9 @@ fn shapes() -> [String; 19] {
     ]
 }
 
+// Foreground from the app's packaged Discord mark. The rail draws the themed tile.
+const DISCORD: &str = r##"<svg xmlns="http://www.w3.org/2000/svg" viewBox="49 66 158 124"><path fill="#fff" fill-rule="evenodd" d="M74 78Q89 72 105 69L110 78Q127 75 142 78L147 69Q164 72 178 78Q204 118 202 166Q185 179 164 186L154 173Q163 170 168 166L165 163Q127 182 91 163L87 166Q92 170 101 173L92 186Q71 180 52 166Q49 121 74 78ZM115 133a13 15 0 1 0-26 0 13 15 0 1 0 26 0Zm50 0a13 15 0 1 0-26 0 13 15 0 1 0 26 0Z"/></svg>"##;
+
 fn handles() -> &'static Vec<Handle> {
     static CELL: OnceLock<Vec<Handle>> = OnceLock::new();
     CELL.get_or_init(|| {
@@ -76,6 +100,28 @@ fn handles() -> &'static Vec<Handle> {
             .map(|s| Handle::from_memory(s.as_bytes().to_vec()))
             .collect();
         v.extend(shapes().into_iter().map(|s| Handle::from_memory(s.into_bytes())));
+        v.push(Handle::from_memory(DISCORD.as_bytes().to_vec()));
+        v.push(Handle::from_memory(br#"<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 24 24"><g fill="none" stroke="white" stroke-width="2" stroke-linecap="round"><circle cx="10.5" cy="10.5" r="6"/><path d="m15 15 5 5"/></g></svg>"#.to_vec()));
+        v.push(Handle::from_memory(
+            path("M5 3h4l2 5-2.6 2a14.3 14.3 0 0 0 5.7 5.7l2-2.6 5 2v4c0 1.1-.9 2-2 2C10.2 20.5 3.5 13.8 3 5c0-1.1.9-2 2-2z").into_bytes()
+        ));
+        let controls = [
+            stroke_path("M10 5 3 12l7 7M4 12h17"),
+            stroke_path("m14 5 7 7-7 7M20 12H3"),
+            stroke_path("M5 4h14l3 10v5a1 1 0 0 1-1 1H3a1 1 0 0 1-1-1v-5L5 4ZM2 14h5l2 2h6l2-2h5"),
+            stroke_path("M21 12a9 9 0 1 1-18 0 9 9 0 0 1 18 0ZM9.5 9a2.5 2.5 0 1 1 4 2c-1 .7-1.5 1.2-1.5 2.5M12 17h.01"),
+            stroke_path("M20.5 11.5c0 4.1-3.8 7.5-8.5 7.5-1.2 0-2.3-.2-3.4-.6L4 20l1.3-3.6a7 7 0 0 1-1.8-4.9C3.5 7.4 7.3 4 12 4s8.5 3.4 8.5 7.5Z"),
+            r##"<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 24 24"><g fill="#fff"><circle cx="12" cy="5" r="1.8"/><circle cx="12" cy="12" r="1.8"/><circle cx="12" cy="19" r="1.8"/></g></svg>"##.into(),
+            stroke_path("M9 4 6 20M17 4l-3 16M4 9h16M3 15h16"),
+            stroke_path("m5 9 7 7 7-7"),
+            stroke_path("m9 5 7 7-7 7"),
+            stroke_path("M15 20v-2a4 4 0 0 0-4-4H7a4 4 0 0 0-4 4v2M13 8a4 4 0 1 1-8 0 4 4 0 0 1 8 0ZM21 20v-2a4 4 0 0 0-3-3.9M17 4.2a4 4 0 0 1 0 7.6"),
+            stroke_path("M5 19v-4m5 4v-8m5 8V7m5 12V3"),
+            path("M12 9a3 3 0 1 0 0 6 3 3 0 1 0 0-6z"),
+            path("M4 11h16v2H4z"),
+            stroke_path("M5 5h14v14H5z"),
+        ];
+        v.extend(controls.into_iter().map(|svg| Handle::from_memory(svg.into_bytes())));
         v
     })
 }

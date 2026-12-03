@@ -1,4 +1,11 @@
-# UI progress (matching the Discord desktop layout)
+# LiteDiscord UI progress
+
+## Desktop refresh
+
+- Added a dark teal Lite preset as the default for new configurations. Saved theme choices still load normally.
+- Narrowed the server rail and adapted the channel sidebar to reserve space for chat. Members and Active Now appear when the window can fit them.
+- Added Send and Save controls that use the same action as Enter.
+- Pending verification: Rust build, live interactions, and the requested desktop dimensions.
 
 Rules we follow: real data only (the demo screens are debug-only), no buttons that do nothing, everything below keeps working together.
 
@@ -15,8 +22,8 @@ Done: header with name, **channel topic** and members toggle, history with scrol
 Todo: search, pins, notification settings button, embeds, video attachments, threads, pinned indicator, message arrival animation.
 
 ## D. Composer
-Done: Enter to send, reply state, editing state.
-Todo: attachment button and upload progress, emoji/GIF/sticker pickers in the box, mention and slash autocomplete, Shift+Enter newline (needs a multi-line input).
+Done: Enter and Send button, reply state, editing and Save button, file staging and upload status.
+Todo: numeric upload progress, emoji/GIF/sticker pickers in the composer, mention and slash autocomplete, Shift+Enter newline.
 
 ## E. Member list
 Done: role groups, colors, status dots, activity, crown, platform icons, context menu, profile card, resizable, hide/show.
@@ -27,7 +34,8 @@ Done: Friends tabs, Active Now, DM list with search, group DMs, status and activ
 Todo: new message button, call buttons (voice).
 
 ## Voice UI
-Todo, all of it. It will be built together with voice itself so no button is decorative.
+Implemented: voice channels, connected panel, connection status, and disconnect.
+Todo: verify live voice interactions and document the remaining gaps.
 
 ## Menus and popovers
 Done: user, message, DM, server, channel menus, status menu, emoji picker, profile card, switcher.

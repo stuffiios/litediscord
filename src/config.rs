@@ -3,7 +3,7 @@ use std::path::PathBuf;
 
 #[derive(Debug, Serialize, Deserialize)]
 pub struct Config {
-    #[serde(default)]
+    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub token: Option<String>,
     #[serde(default = "yes")]
     pub report_games: bool,
@@ -26,6 +26,10 @@ pub struct Config {
     pub status: String,
     #[serde(default = "yes")]
     pub notifications: bool,
+    #[serde(default)]
+    pub reduce_motion: bool,
+    #[serde(default)]
+    pub voice: crate::audio::Settings,
 }
 
 fn online() -> String {
@@ -58,6 +62,8 @@ impl Default for Config {
             right_w: 300.0,
             status: online(),
             notifications: true,
+            reduce_motion: false,
+            voice: crate::audio::Settings::default(),
         }
     }
 }
@@ -67,7 +73,7 @@ fn yes() -> bool {
 }
 
 fn default_theme() -> String {
-    "Discord".into()
+    "Lite".into()
 }
 
 pub fn dir() -> PathBuf {

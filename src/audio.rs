@@ -7,6 +7,7 @@
 
 use std::collections::{HashMap, VecDeque};
 use std::sync::{Arc, Mutex};
+use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, Ordering};
 
 /// Discord voice runs at 48 kHz, 20 ms frames.
 pub const RATE: u32 = 48_000;
@@ -113,6 +114,10 @@ impl Vad {
         Self { threshold, hang: 12, left: 0 }
     }
 
+    pub fn set_threshold(&mut self, threshold: f32) {
+        self.threshold = threshold;
+    }
+
     /// Returns true while the frame should be transmitted.
     pub fn update(&mut self, frame: &[i16]) -> bool {
         if rms(frame) >= self.threshold {
@@ -131,141 +136,260 @@ pub fn f32_to_i16(x: f32) -> i16 {
     (x.clamp(-1.0, 1.0) * 32767.0) as i16
 }
 
-// ---------------------------------------------------------------------------
-// Devices
-// ---------------------------------------------------------------------------
-
-/// Running audio streams; dropping this stops them.
-pub struct Devices {
-    #[allow(dead_code)]
-    keep: Vec<Box<dyn std::any::Any>>,
+#[derive(Debug, Clone, PartialEq, Eq, Default, serde::Serialize, serde::Deserialize)]
+pub enum Device {
+    #[default]
+    System,
+    Named(String),
 }
 
-/// Microphone frames arrive on the returned channel as 960 mono i16 samples.
+impl std::fmt::Display for Device {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            Self::System => f.write_str("System default"),
+            Self::Named(name) => f.write_str(name),
+        }
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, serde::Serialize, serde::Deserialize)]
+pub enum NoiseFilter {
+    None,
+    #[default]
+    NoiseGate,
+}
+
+impl std::fmt::Display for NoiseFilter {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(match self {
+            Self::None => "None",
+            Self::NoiseGate => "Noise gate",
+        })
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, serde::Serialize, serde::Deserialize)]
+pub enum InputMode {
+    #[default]
+    VoiceActivation,
+    PushToTalk,
+}
+
+impl std::fmt::Display for InputMode {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(match self {
+            Self::VoiceActivation => "Voice activation",
+            Self::PushToTalk => "Push-to-talk",
+        })
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, serde::Serialize, serde::Deserialize)]
+pub enum TalkKey {
+    F7,
+    #[default]
+    F8,
+    F9,
+}
+
+impl std::fmt::Display for TalkKey {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(match self {
+            Self::F7 => "F7",
+            Self::F8 => "F8",
+            Self::F9 => "F9",
+        })
+    }
+}
+
+#[derive(Debug, Clone, serde::Serialize, serde::Deserialize)]
+#[serde(default)]
+pub struct Settings {
+    pub input: Device,
+    pub output: Device,
+    pub input_volume: u32,
+    pub output_volume: u32,
+    pub participant_volumes: HashMap<String, u32>,
+    pub noise_filter: NoiseFilter,
+    pub sensitivity: u32,
+    pub input_mode: InputMode,
+    pub talk_key: TalkKey,
+}
+
+impl Default for Settings {
+    fn default() -> Self {
+        Self {
+            input: Device::System,
+            output: Device::System,
+            input_volume: 100,
+            output_volume: 100,
+            participant_volumes: HashMap::new(),
+            noise_filter: NoiseFilter::NoiseGate,
+            sensitivity: 1,
+            input_mode: InputMode::default(),
+            talk_key: TalkKey::default(),
+        }
+    }
+}
+
+impl Settings {
+    pub fn normalize(&mut self) {
+        self.input_volume = self.input_volume.min(200);
+        self.output_volume = self.output_volume.min(200);
+        self.participant_volumes.retain(|_, volume| {
+            *volume = (*volume).min(200);
+            *volume != 100
+        });
+        self.sensitivity = self.sensitivity.clamp(1, 25);
+    }
+}
+
+#[derive(Default)]
+pub struct LiveSettings {
+    input_gain: AtomicU32,
+    output_gain: AtomicU32,
+    participant_volumes: Mutex<HashMap<String, u32>>,
+    gate: AtomicU32,
+    push_to_talk: AtomicBool,
+    talk_key_down: AtomicBool,
+    pub mic_level: AtomicU32,
+    pub speaker_level: AtomicU32,
+    pub udp_packets: AtomicU64,
+    pub decoded_frames: AtomicU64,
+}
+
+impl LiveSettings {
+    pub fn apply(&self, settings: &Settings) {
+        self.input_gain.store(settings.input_volume.min(200), Ordering::Relaxed);
+        self.output_gain.store(settings.output_volume.min(200), Ordering::Relaxed);
+        if let Ok(mut volumes) = self.participant_volumes.lock() {
+            volumes.clone_from(&settings.participant_volumes);
+        }
+        let gate = match settings.noise_filter {
+            NoiseFilter::None => 0,
+            NoiseFilter::NoiseGate => settings.sensitivity.clamp(1, 25),
+        };
+        self.gate.store(gate, Ordering::Relaxed);
+        self.push_to_talk.store(settings.input_mode == InputMode::PushToTalk, Ordering::Relaxed);
+    }
+
+    pub fn set_talk_key(&self, held: bool) {
+        self.talk_key_down.store(held, Ordering::Relaxed);
+    }
+
+    pub fn push_to_talk(&self) -> bool {
+        self.push_to_talk.load(Ordering::Relaxed)
+    }
+
+    pub fn capture_allowed(&self) -> bool {
+        !self.push_to_talk() || self.talk_key_down.load(Ordering::Relaxed)
+    }
+
+    pub fn participant_gain(&self, user_id: &str) -> f32 {
+        self.participant_volumes.lock().ok()
+            .and_then(|volumes| volumes.get(user_id).copied())
+            .unwrap_or(100).min(200) as f32 / 100.0
+    }
+
+    pub fn gate_threshold(&self) -> Option<f32> {
+        let gate = self.gate.load(Ordering::Relaxed);
+        (gate > 0).then_some(32768.0 * gate as f32 / 100.0)
+    }
+
+    fn input_gain(&self) -> f32 {
+        self.input_gain.load(Ordering::Relaxed) as f32 / 100.0
+    }
+
+    fn output_gain(&self) -> f32 {
+        self.output_gain.load(Ordering::Relaxed) as f32 / 100.0
+    }
+}
+
+#[derive(Debug, Clone)]
+pub struct DeviceList {
+    pub input: Vec<Device>,
+    pub output: Vec<Device>,
+}
+
+#[derive(Debug, Clone, Copy)]
+pub enum Test {
+    Microphone,
+    Speaker,
+}
+
 #[cfg(windows)]
-pub fn start(
-    mixer: SharedMixer,
-    deafened: Arc<std::sync::atomic::AtomicBool>,
-) -> Result<(Devices, tokio::sync::mpsc::UnboundedReceiver<Vec<i16>>), String> {
-    use cpal::traits::{DeviceTrait, HostTrait, StreamTrait};
-    use std::sync::atomic::Ordering;
+mod windows_devices;
+#[cfg(windows)]
+pub use windows_devices::{list_devices, run_devices, test_device};
 
-    let host = cpal::default_host();
-    let mut keep: Vec<Box<dyn std::any::Any>> = Vec::new();
-
-    // ---- microphone ----
-    let (tx, rx) = tokio::sync::mpsc::unbounded_channel::<Vec<i16>>();
-    let input = host.default_input_device().ok_or("no microphone found")?;
-    let cfg = input.default_input_config().map_err(|e| format!("microphone: {e}"))?;
-    let in_rate = cfg.sample_rate().0;
-    let in_ch = cfg.channels() as usize;
-    let mut rs = Resampler::new(in_rate, RATE);
-    let mut pending: Vec<i16> = Vec::new();
-    let mut handle = move |mono: Vec<f32>| {
-        rs.push(&mono);
-        let mut out = Vec::new();
-        rs.drain(&mut out);
-        pending.extend(out.into_iter().map(f32_to_i16));
-        while pending.len() >= FRAME {
-            let frame: Vec<i16> = pending.drain(..FRAME).collect();
-            let _ = tx.send(frame);
-        }
-    };
-    let err_fn = |e| eprintln!("mic stream error: {e}");
-    let stream = match cfg.sample_format() {
-        cpal::SampleFormat::F32 => input.build_input_stream(
-            &cfg.clone().into(),
-            move |data: &[f32], _| {
-                handle(data.chunks(in_ch).map(|c| c.iter().sum::<f32>() / in_ch as f32).collect())
-            },
-            err_fn,
-            None,
-        ),
-        cpal::SampleFormat::I16 => input.build_input_stream(
-            &cfg.clone().into(),
-            move |data: &[i16], _| {
-                handle(
-                    data.chunks(in_ch)
-                        .map(|c| c.iter().map(|&s| s as f32 / 32768.0).sum::<f32>() / in_ch as f32)
-                        .collect(),
-                )
-            },
-            err_fn,
-            None,
-        ),
-        other => return Err(format!("unsupported microphone format {other:?}")),
-    }
-    .map_err(|e| format!("microphone: {e}"))?;
-    stream.play().map_err(|e| format!("microphone: {e}"))?;
-    keep.push(Box::new(stream));
-
-    // ---- speakers ----
-    let output = host.default_output_device().ok_or("no speakers found")?;
-    let ocfg = output.default_output_config().map_err(|e| format!("speakers: {e}"))?;
-    let out_rate = ocfg.sample_rate().0;
-    let out_ch = ocfg.channels() as usize;
-    let mut ors = Resampler::new(RATE, out_rate);
-    let mut ready: VecDeque<f32> = VecDeque::new();
-    let mut fill = move |frames: usize| -> Vec<f32> {
-        while ready.len() < frames {
-            let chunk = if deafened.load(Ordering::Relaxed) {
-                let _ = mixer.lock().map(|mut m| m.pull(480, 0.0));
-                vec![0.0; 480]
-            } else {
-                mixer.lock().map(|mut m| m.pull(480, 1.0)).unwrap_or_else(|_| vec![0.0; 480])
-            };
-            ors.push(&chunk);
-            let mut out = Vec::new();
-            ors.drain(&mut out);
-            ready.extend(out);
-        }
-        ready.drain(..frames).collect()
-    };
-    let stream = match ocfg.sample_format() {
-        cpal::SampleFormat::F32 => output.build_output_stream(
-            &ocfg.clone().into(),
-            move |data: &mut [f32], _| {
-                let mono = fill(data.len() / out_ch);
-                for (i, f) in data.chunks_mut(out_ch).enumerate() {
-                    f.iter_mut().for_each(|s| *s = mono[i]);
-                }
-            },
-            |e| eprintln!("speaker stream error: {e}"),
-            None,
-        ),
-        cpal::SampleFormat::I16 => output.build_output_stream(
-            &ocfg.clone().into(),
-            move |data: &mut [i16], _| {
-                let mono = fill(data.len() / out_ch);
-                for (i, f) in data.chunks_mut(out_ch).enumerate() {
-                    f.iter_mut().for_each(|s| *s = f32_to_i16(mono[i]));
-                }
-            },
-            |e| eprintln!("speaker stream error: {e}"),
-            None,
-        ),
-        other => return Err(format!("unsupported speaker format {other:?}")),
-    }
-    .map_err(|e| format!("speakers: {e}"))?;
-    stream.play().map_err(|e| format!("speakers: {e}"))?;
-    keep.push(Box::new(stream));
-
-    Ok((Devices { keep }, rx))
+#[cfg(not(windows))]
+pub fn list_devices() -> DeviceList {
+    DeviceList { input: vec![Device::System], output: vec![Device::System] }
 }
 
-/// Non-Windows builds have no audio devices (used for tests and the Linux dev build).
 #[cfg(not(windows))]
-pub fn start(
+pub fn run_devices(
+    _settings: Settings,
     _mixer: SharedMixer,
-    _deafened: Arc<std::sync::atomic::AtomicBool>,
-) -> Result<(Devices, tokio::sync::mpsc::UnboundedReceiver<Vec<i16>>), String> {
-    let (_tx, rx) = tokio::sync::mpsc::unbounded_channel();
-    Ok((Devices { keep: Vec::new() }, rx))
+    _deafened: Arc<AtomicBool>,
+    _live: Arc<LiveSettings>,
+    _mic: tokio::sync::mpsc::Sender<Vec<i16>>,
+    _updates: std::sync::mpsc::Receiver<Settings>,
+    report: impl Fn(Option<String>) + Send + Sync + 'static,
+) {
+    report(Some("Voice devices are available on Windows builds.".into()));
+}
+
+#[cfg(not(windows))]
+pub fn test_device(_settings: Settings, _test: Test) -> Result<String, String> {
+    Err("Voice device tests are available on Windows builds.".into())
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn voice_settings_apply_volume_and_gate() {
+        let live = LiveSettings::default();
+        let mut settings = Settings { input_volume: 250, output_volume: 40, ..Settings::default() };
+        settings.normalize();
+        live.apply(&settings);
+        assert_eq!(live.input_gain(), 2.0);
+        assert_eq!(live.output_gain(), 0.4);
+        assert!(live.gate_threshold().is_some());
+        settings.noise_filter = NoiseFilter::None;
+        live.apply(&settings);
+        assert!(live.gate_threshold().is_none());
+    }
+
+    #[test]
+    fn participant_gain_changes_are_independent_of_master_volume() {
+        let live = LiveSettings::default();
+        let mut settings = Settings { output_volume: 40, ..Settings::default() };
+        settings.participant_volumes.insert("1".into(), 0);
+        settings.participant_volumes.insert("2".into(), 160);
+        settings.normalize();
+        live.apply(&settings);
+        assert_eq!(live.participant_gain("1"), 0.0);
+        assert_eq!(live.participant_gain("2"), 1.6);
+        assert_eq!(live.participant_gain("3"), 1.0);
+        assert_eq!(live.output_gain(), 0.4);
+    }
+
+    #[test]
+    fn push_to_talk_starts_closed_and_only_opens_while_held() {
+        let live = LiveSettings::default();
+        let settings = Settings { input_mode: InputMode::PushToTalk, ..Settings::default() };
+        live.apply(&settings);
+        assert!(!live.capture_allowed());
+        live.set_talk_key(true);
+        assert!(live.capture_allowed());
+        live.set_talk_key(false);
+        assert!(!live.capture_allowed());
+        live.apply(&Settings::default());
+        assert!(live.capture_allowed());
+    }
 
     #[test]
     fn resampler_keeps_duration_and_dc() {
