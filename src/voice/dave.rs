@@ -9,6 +9,9 @@ pub struct Encryption {
     session: Option<DaveSession>,
     roster: HashSet<u64>,
     established: bool,
+    external_sender: Option<Vec<u8>>,
+    recovery_pending: bool,
+    prepared: bool,
 }
 
 impl Encryption {
@@ -21,11 +24,17 @@ impl Encryption {
             .filter(|version| version.get() <= DAVE_PROTOCOL_VERSION)
             .context("voice server did not negotiate a supported DAVE version")?;
         self.established = false;
+        self.prepared = false;
+        self.recovery_pending = false;
         self.roster.insert(user);
         if let Some(session) = &mut self.session {
             session.reinit(version, user, channel, None)?;
         } else {
-            self.session = Some(DaveSession::new(version, user, channel, None)?);
+            let mut session = DaveSession::new(version, user, channel, None)?;
+            if let Some(sender) = &self.external_sender {
+                session.set_external_sender(sender)?;
+            }
+            self.session = Some(session);
         }
 
         let session = self.session.as_mut().context("missing DAVE session")?;
@@ -58,6 +67,7 @@ impl Encryption {
             bail!("Voice server requested an unsupported DAVE protocol transition");
         }
         session.prepare_transition(transition, version)?;
+        self.prepared = true;
         if transition == 0 {
             self.established = true;
             Ok(None)
@@ -74,15 +84,37 @@ impl Encryption {
         Ok(())
     }
 
+    pub fn setup_reason(&self) -> &'static str {
+        if self.recovery_pending {
+            "Discord did not complete the encryption key retry"
+        } else if self.external_sender.is_none() {
+            "Discord did not supply the stream encryption sender key"
+        } else if self.prepared {
+            "Discord did not activate the stream encryption keys"
+        } else {
+            "The stream encryption group did not finish forming"
+        }
+    }
+
     pub fn handle_binary(&mut self, opcode: u8, payload: &[u8]) -> Result<Vec<Message>> {
+        if opcode == 25 {
+            // A gateway can deliver the sender package before Session Description.
+            if self.external_sender.as_deref() == Some(payload) {
+                return Ok(Vec::new());
+            }
+            if let Some(session) = &mut self.session {
+                session.set_external_sender(payload)?;
+            }
+            self.external_sender = Some(payload.to_vec());
+            return Ok(Vec::new());
+        }
         let Some(session) = &mut self.session else {
-            if matches!(opcode, 25 | 27 | 29 | 30) {
+            if matches!(opcode, 27 | 29 | 30) {
                 bail!("DAVE message received before session description");
             }
             return Ok(Vec::new());
         };
         match opcode {
-            25 => session.set_external_sender(payload)?,
             27 => {
                 let (operation, proposals) = payload.split_first().context("empty DAVE proposal")?;
                 let operation = match operation {
@@ -113,10 +145,16 @@ impl Encryption {
                 let version = session.protocol_version().get();
                 match accepted {
                     Ok(false) => {}
-                    Ok(true) => return Ok(self.prepare(version, transition)?.into_iter().collect()),
+                    Ok(true) => {
+                        self.recovery_pending = false;
+                        return Ok(self.prepare(version, transition)?.into_iter().collect());
+                    }
+                    // Queued commits for the previous key package can still arrive during recovery.
+                    Err(_) if self.recovery_pending => {}
                     Err(_) => {
                         let (user, channel) = (session.user_id(), session.channel_id());
                         let key_package = self.start(version, user, channel)?;
+                        self.recovery_pending = true;
                         return Ok(vec![transition_message(31, transition), key_package]);
                     }
                 }
@@ -171,6 +209,29 @@ mod tests {
         encryption.add_participants(&json!({ "user_ids": ["1", "2", "2"] }));
         encryption.remove_participant(1);
         assert_eq!(encryption.participant_ids(), vec!["2".to_string()]);
+    }
+
+    #[test]
+    fn accepts_a_sender_package_before_session_description_and_after_replay() {
+        let public = davey::SigningKeyPair::generate().public;
+        let mut sender = vec![0x40, public.len() as u8];
+        sender.extend(public);
+        sender.extend([0, 1, 1, 7]);
+        let mut encryption = Encryption::default();
+        assert!(encryption.handle_binary(25, &sender).unwrap().is_empty());
+        encryption.start(DAVE_PROTOCOL_VERSION, 1, 2).unwrap();
+        assert!(encryption.handle_binary(25, &sender).unwrap().is_empty());
+        assert!(!encryption.ready());
+    }
+
+    #[test]
+    fn retains_the_new_key_package_when_a_stale_welcome_arrives() {
+        let mut encryption = Encryption::default();
+        encryption.start(DAVE_PROTOCOL_VERSION, 1, 2).unwrap();
+        let invalid_welcome = [0, 1, 0];
+        assert_eq!(encryption.handle_binary(30, &invalid_welcome).unwrap().len(), 2);
+        assert!(encryption.handle_binary(30, &invalid_welcome).unwrap().is_empty());
+        assert!(!encryption.ready());
     }
 
     #[test]

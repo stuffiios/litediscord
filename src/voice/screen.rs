@@ -83,6 +83,27 @@ fn encode_screen(tx: &tokio::sync::mpsc::Sender<Result<ScreenFrame, String>>) ->
     Ok(())
 }
 
+pub(super) fn sender_report(ssrc: u32, timestamp: u32, packets: u32, octets: u32, now: Duration) -> [u8; 28] {
+    const NTP_EPOCH_OFFSET: u64 = 2_208_988_800;
+    let seconds = now.as_secs().wrapping_add(NTP_EPOCH_OFFSET) as u32;
+    let fraction = ((u64::from(now.subsec_nanos()) << 32) / 1_000_000_000) as u32;
+    let mut packet = [0; 28];
+    packet[..4].copy_from_slice(&[0x80, 200, 0, 6]);
+    for (bytes, value) in packet[4..].chunks_exact_mut(4)
+        .zip([ssrc, seconds, fraction, timestamp, packets, octets])
+    {
+        bytes.copy_from_slice(&value.to_be_bytes());
+    }
+    packet
+}
+
+pub(super) fn rtp_extensions(now: Duration) -> [u8; 16] {
+    let abs_send_time = ((now.as_secs() & 63) << 18)
+        | ((u64::from(now.subsec_nanos()) << 18) / 1_000_000_000);
+    let [_, hi, mid, low] = (abs_send_time as u32).to_be_bytes();
+    [0x32, hi, mid, low, 0x62, 0, 0, 0, 0x70, 1, 0xb2, b'1', b'0', b'0', 0, 0]
+}
+
 /// RFC 6184 single NAL and FU-A payloads. The RTP marker belongs to the last
 /// packet of the access unit, including when that packet is a fragment.
 pub(super) fn packetize(annex_b: &[u8]) -> Vec<Vec<u8>> {
@@ -126,6 +147,20 @@ pub(super) fn packetize(annex_b: &[u8]) -> Vec<Vec<u8>> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn timing_packets_include_video_clock_and_network_time() {
+        let now = Duration::from_millis(2500);
+        let sr = sender_report(42, 90_000, 4, 500, now);
+        assert_eq!(&sr[..8], &[0x80, 200, 0, 6, 0, 0, 0, 42]);
+        assert_eq!(u32::from_be_bytes(sr[8..12].try_into().unwrap()), 2_208_988_802);
+        assert_eq!(u32::from_be_bytes(sr[12..16].try_into().unwrap()), 0x8000_0000);
+        assert_eq!(u32::from_be_bytes(sr[16..20].try_into().unwrap()), 90_000);
+        assert_eq!(&rtp_extensions(now)[..4], &[0x32, 10, 0, 0]);
+        let packet = seal_packet(&[7; 32], &sr[..8], 19, &sr[8..]).unwrap();
+        assert_eq!(&packet[..8], &sr[..8]);
+        assert_eq!(packet.len(), 28 + 16 + 4);
+    }
 
     #[test]
     fn splits_annex_b_and_fragments_a_large_idr() {

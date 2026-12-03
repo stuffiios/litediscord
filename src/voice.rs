@@ -331,6 +331,8 @@ async fn run_transport(
     let mut screen_sent = false;
     #[cfg(windows)]
     let mut wait_keyframe = true;
+    #[cfg(windows)]
+    let (mut last_report, mut video_packets, mut video_octets) = (None, 0u32, 0u32);
 
     loop {
         let next = SetupPhase::for_call(
@@ -364,6 +366,7 @@ async fn run_transport(
             } => {
                 match phase {
                     SetupPhase::Transport => bail!("Voice server did not finish transport setup"),
+                    _ if is_screen => bail!("{}", encryption.setup_reason()),
                     _ => bail!("Discord did not finish establishing encrypted audio with the other participant"),
                 }
             }
@@ -404,7 +407,7 @@ async fn run_transport(
                         let every = Duration::from_millis(ms as u64);
                         heartbeat = Some(tokio::time::interval_at(tokio::time::Instant::now() + every, every));
                     }
-                    Some(2) => {
+                    Some(2) if udp.is_none() => {
                         ssrc = d["ssrc"].as_u64().unwrap_or(0) as u32;
                         let ip = d["ip"].as_str().ok_or_else(|| anyhow!("voice Ready without ip"))?
                             .parse::<std::net::IpAddr>().context("invalid voice UDP address")?;
@@ -428,6 +431,15 @@ async fn run_transport(
                             video_ssrc = layer["ssrc"].as_u64().and_then(|id| u32::try_from(id).ok())
                                 .filter(|id| *id > 0).context("Discord did not allocate a video SSRC")?;
                             video_rtx_ssrc = layer["rtx_ssrc"].as_u64().and_then(|id| u32::try_from(id).ok()).unwrap_or(0);
+                            let id = p.server_id.parse::<u64>().context("invalid Discord stream server ID")?;
+                            let time = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH)
+                                .unwrap_or_default().as_nanos() as u64;
+                            select["d"]["rtc_connection_id"] = json!(format!(
+                                "{:08x}-{:04x}-{:04x}-{:04x}-{:012x}", time >> 32,
+                                (time >> 16) & 0xffff, 0x4000 | (time & 0xfff),
+                                0x8000 | ((id >> 48) & 0x3fff), id & 0xffff_ffff_ffff
+                            ));
+                            select["d"]["experiments"] = json!([]);
                             select["d"]["codecs"] = json!([
                                 {"name":"opus","type":"audio","priority":1000,"payload_type":120},
                                 {"name":"H264","type":"video","priority":1000,
@@ -454,6 +466,12 @@ async fn run_transport(
                         }
                         #[cfg(windows)]
                         if is_screen {
+                            if d["video_codec"].as_str().is_some_and(|codec| !codec.eq_ignore_ascii_case("H264")) {
+                                bail!("Discord selected an unsupported screen sharing video codec");
+                            }
+                            write.send(Ws::text(json!({"op":5,"d":{
+                                "speaking":0,"delay":0,"ssrc":ssrc
+                            }}).to_string())).await?;
                             let announce = json!({"op":12,"d":{
                                 "audio_ssrc":ssrc,"video_ssrc":video_ssrc,"rtx_ssrc":video_rtx_ssrc,
                                 "streams":[{"type":"screen","rid":"100","quality":100,"active":true,
@@ -534,20 +552,20 @@ async fn run_transport(
                     if wait_keyframe && !frame.keyframe {
                         continue;
                     }
-                    let Ok(encrypted) = encryption.encrypt_screen(&frame.annex_b) else {
-                        wait_keyframe = true;
-                        continue;
-                    };
+                    let encrypted = encryption.encrypt_screen(&frame.annex_b)
+                        .context("Could not encrypt the screen video frame")?;
                     let packets = screen::packetize(&encrypted);
+                    let now = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap_or_default();
                     let count = packets.len();
                     for (index, packet) in packets.into_iter().enumerate() {
                         let mut header = [0u8; 16];
                         header[..12].copy_from_slice(&rtp_header(seq, frame.timestamp, video_ssrc));
                         header[0] |= 0x10;
                         header[1] = screen::H264_PT | if index + 1 == count { 0x80 } else { 0 };
-                        header[12..].copy_from_slice(&[0xbe, 0xde, 0, 3]);
-                        // One-byte RTP extensions: playout delay, screen content type, RID.
-                        let mut payload = vec![0x62, 0, 0, 0, 0x70, 1, 0xb2, b'1', b'0', b'0', 0, 0];
+                        header[12..].copy_from_slice(&[0xbe, 0xde, 0, 4]);
+                        let mut payload = screen::rtp_extensions(now).to_vec();
+                        video_packets = video_packets.wrapping_add(1);
+                        video_octets = video_octets.wrapping_add(packet.len() as u32);
                         payload.extend(packet);
                         let sealed = seal_packet(key, &header, counter, &payload)?;
                         socket.send(&sealed).await?;
@@ -555,6 +573,14 @@ async fn run_transport(
                         counter = counter.checked_add(1).context("Screen session encryption counter exhausted")?;
                     }
                     if count != 0 {
+                        let tick = tokio::time::Instant::now();
+                        if last_report.is_none_or(|last| tick.duration_since(last) >= Duration::from_secs(1)) {
+                            let report = screen::sender_report(video_ssrc, frame.timestamp, video_packets, video_octets, now);
+                            let sealed = seal_packet(key, &report[..8], counter, &report[8..])?;
+                            socket.send(&sealed).await?;
+                            counter = counter.checked_add(1).context("Screen session encryption counter exhausted")?;
+                            last_report = Some(tick);
+                        }
                         wait_keyframe = false;
                         if !screen_sent {
                             screen_sent = true;
