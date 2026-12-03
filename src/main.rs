@@ -8,6 +8,8 @@ mod account_switcher;
 mod appicon;
 #[cfg(windows)]
 mod clipboard_media;
+#[cfg(windows)]
+mod screen_capture;
 mod config;
 mod emoji;
 mod games;
@@ -503,6 +505,10 @@ enum Msg {
     #[cfg(debug_assertions)]
     AnswerDemoCall(bool),
     LeaveVoice,
+    #[cfg(windows)]
+    ToggleScreenPreview,
+    #[cfg(windows)]
+    ScreenPreviewFrame(u64, Result<Handle, String>),
     ToggleMute,
     ToggleDeafen,
     PickFiles,
@@ -689,6 +695,14 @@ struct App {
     server_call_stage: bool,
     call_focus: bool,
     call_expanded: bool,
+    #[cfg(windows)]
+    screen_preview: Option<String>,
+    #[cfg(windows)]
+    screen_preview_generation: u64,
+    #[cfg(windows)]
+    screen_preview_frame: Option<Handle>,
+    #[cfg(windows)]
+    screen_preview_error: Option<String>,
     hide_call_preview: bool,
     server_call_chat: bool,
     #[cfg(debug_assertions)]
@@ -902,6 +916,14 @@ impl App {
             server_call_stage: false,
             call_focus: false,
             call_expanded: false,
+            #[cfg(windows)]
+            screen_preview: None,
+            #[cfg(windows)]
+            screen_preview_generation: 0,
+            #[cfg(windows)]
+            screen_preview_frame: None,
+            #[cfg(windows)]
+            screen_preview_error: None,
             hide_call_preview: false,
             server_call_chat: false,
             #[cfg(debug_assertions)]
@@ -1746,6 +1768,8 @@ impl App {
     }
 
     fn reset_voice(&mut self) {
+        #[cfg(windows)]
+        self.stop_screen_preview();
         self.stop_voice_transport();
         self.voice = None;
         self.server_call_stage = false;
@@ -1784,6 +1808,9 @@ impl App {
             if target.guild_id.is_none() || self.voice_session_id.is_none() {
                 return Task::none();
             }
+            #[cfg(windows)]
+            self.stop_screen_preview();
+            let Some(target) = &self.voice else { return Task::none() };
             let guild = target.guild_id.as_deref().unwrap_or_default();
             let channel = self.channels.get(guild).and_then(|channels| {
                 channels.iter().find(|channel| channel.id == *channel_id)
@@ -2227,6 +2254,10 @@ impl App {
             }
             task
         };
+        #[cfg(windows)]
+        if self.screen_preview.is_some() && !self.voice.as_ref().is_some_and(|call| self.call_is_visible(call)) {
+            self.stop_screen_preview();
+        }
         let epoch = self.session_epoch;
         let task = task.map(move |message| Msg::SessionEvent(epoch, Box::new(message)));
         #[cfg(windows)]
@@ -2855,6 +2886,28 @@ impl App {
                     self.reset_voice();
                     self.voice_retry = target;
                     self.voice_error = Some(error);
+                }
+            }
+            #[cfg(windows)]
+            Msg::ToggleScreenPreview => {
+                let target = self.voice.as_ref().filter(|_| self.voice_joined)
+                    .map(|call| call.channel.id.clone());
+                let start = self.screen_preview.is_none();
+                self.stop_screen_preview();
+                if start {
+                    self.screen_preview = target;
+                }
+            }
+            #[cfg(windows)]
+            Msg::ScreenPreviewFrame(generation, result) => {
+                if self.screen_preview_generation == generation && self.screen_preview.is_some() {
+                    match result {
+                        Ok(frame) => self.screen_preview_frame = Some(frame),
+                        Err(error) => {
+                            self.stop_screen_preview();
+                            self.screen_preview_error = Some(error);
+                        }
+                    }
                 }
             }
             Msg::LeaveVoice => {
@@ -3977,6 +4030,14 @@ impl App {
         let mut subs = vec![Subscription::run(games::watch).map(Msg::GameTick)];
         #[cfg(windows)]
         subs.push(iced::window::open_events().map(Msg::WindowOpened));
+        #[cfg(windows)]
+        if self.screen_preview.as_ref().is_some_and(|channel| {
+            self.voice.as_ref().is_some_and(|call| &call.channel.id == channel)
+        }) {
+            subs.push(Subscription::run(screen_capture::preview)
+                .with(self.screen_preview_generation)
+                .map(|(generation, frame)| Msg::ScreenPreviewFrame(generation, frame)));
+        }
         if self.phase == Phase::Ready {
             if let Some(token) = &self.token {
                 subs.push(

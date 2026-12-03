@@ -69,11 +69,12 @@ impl App {
             .into()
     }
 
-    fn discord_screen_share(&self, call: &VoiceSession) -> Element<'_, Msg> {
-        let guild = call.guild_id.as_deref().unwrap_or("@me");
-        let url = format!("https://discord.com/channels/{guild}/{}", call.channel.id);
-        self.call_action(icons::Icon::Desktop, "Open this call in Discord to share or watch a screen",
-            Msg::OpenLink(url), 44.0, TILE)
+    #[cfg(windows)]
+    pub(super) fn stop_screen_preview(&mut self) {
+        self.screen_preview = None;
+        self.screen_preview_frame = None;
+        self.screen_preview_error = None;
+        self.screen_preview_generation = self.screen_preview_generation.wrapping_add(1);
     }
 
     fn participant_tile<'a>(&'a self, channel: &'a Channel, id: &str) -> Element<'a, Msg> {
@@ -153,17 +154,36 @@ impl App {
         }
         let (audio_icon, label) = if self.deafened { (icons::Icon::HeadsetOff, "Undeafen") }
             else { (icons::Icon::Headset, "Deafen") };
-        let mut controls = iced::widget::row![
+        let controls = iced::widget::row![
             self.call_mic(44.0),
             self.call_action(audio_icon, label, Msg::ToggleDeafen, 44.0,
                 if self.deafened { self.palette.status_dnd } else { TILE }),
         ].spacing(10);
-        if let Some(call) = self.voice.as_ref().filter(|call| call.channel.id == channel.id) {
-            controls = controls.push(self.discord_screen_share(call));
-        }
+        #[cfg(windows)]
+        let controls = if self.voice_joined {
+            let title = if self.screen_preview.is_some() { "Stop local preview" } else { "Preview primary screen" };
+            controls.push(self.call_button(title, Msg::ToggleScreenPreview))
+        } else {
+            controls
+        };
         let controls = controls.push(self.call_action(
             icons::Icon::Hangup, "Disconnect", Msg::LeaveVoice, 44.0, self.palette.status_dnd,
         ));
+        #[cfg(windows)]
+        if let Some(error) = &self.screen_preview_error {
+            grid = grid.push(text(error).size(ts(12.0)).color(INK));
+        }
+        #[cfg(windows)]
+        if self.screen_preview.as_deref() == Some(channel.id.as_str()) {
+            let preview: Element<'_, Msg> = match &self.screen_preview_frame {
+                Some(frame) => image(frame.clone()).height(Length::Fixed(180.0)).into(),
+                None => text("Starting screen capture…").size(ts(13.0)).color(INK).into(),
+            };
+            grid = Column::new().spacing(8)
+                .push(text("Primary screen · Local preview only").size(ts(13.0)).color(INK))
+                .push(preview)
+                .push(grid);
+        }
         container(iced::widget::column![
             header,
             text(self.call_status()).size(ts(12.0)).color(if self.voice_joined { CONNECTED } else { INK }),
