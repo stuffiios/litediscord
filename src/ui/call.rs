@@ -161,8 +161,14 @@ impl App {
         ].spacing(10);
         #[cfg(windows)]
         let controls = if self.voice_joined {
-            let title = if self.screen_preview.is_some() { "Stop local preview" } else { "Preview primary screen" };
-            controls.push(self.call_button(title, Msg::ToggleScreenPreview))
+            let title = if self.screen_preview.is_some() { "Stop local preview" } else { "Local preview" };
+            let share = if self.screen_share.is_some() { "Stop sharing" } else { "Share primary screen" };
+            let controls = controls.push(self.call_button(share, Msg::ToggleScreenShare));
+            if self.screen_share.is_none() {
+                controls.push(self.call_button(title, Msg::ToggleScreenPreview))
+            } else {
+                controls
+            }
         } else {
             controls
         };
@@ -184,12 +190,20 @@ impl App {
                 .push(preview)
                 .push(grid);
         }
-        container(iced::widget::column![
+        let body = iced::widget::column![
             header,
             text(self.call_status()).size(ts(12.0)).color(if self.voice_joined { CONNECTED } else { INK }),
-            scrollable(grid).height(Length::Fill),
-            container(controls).center_x(Length::Fill),
-        ].spacing(8)).padding(12).width(Length::Fill)
+        ].spacing(8);
+        #[cfg(windows)]
+        let body = match (&self.screen_share, &self.screen_share_error) {
+            (Some(share), _) => body.push(text(&share.status).size(ts(12.0)).color(INK)),
+            (_, Some(error)) => body.push(text(error).size(ts(12.0)).color(self.palette.status_dnd)),
+            _ => body,
+        };
+        container(body
+            .push(scrollable(grid).height(Length::Fill))
+            .push(container(controls).center_x(Length::Fill)))
+            .padding(12).width(Length::Fill)
             .height(if expanded { Length::Fill } else { Length::Fixed(306.0) })
             .style(bg(THEATER)).into()
     }

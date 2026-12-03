@@ -23,6 +23,8 @@ pub enum GatewayCommand {
     SetActivity(Option<Activity>),
     /// "online", "idle", "dnd" or "invisible".
     SetStatus(String),
+    StartStream { guild_id: Option<String>, channel_id: String, key: String },
+    StopStream(String),
     /// Ask for the member list of a server, as seen from one channel.
     SubscribeMembers { guild_id: String, channel_id: String },
     /// Join (Some) or leave (None) a voice channel, with self mute/deafen flags.
@@ -102,7 +104,10 @@ pub enum ListOp {
 #[derive(Debug, Clone)]
 pub enum GatewayEvent {
     Connected(mpsc::Sender<GatewayCommand>),
-    Ready(User),
+    Ready(User, Option<String>),
+    StreamCreated { key: String, server_id: String, channel_id: Option<String> },
+    StreamServer { key: String, endpoint: Option<String>, token: String },
+    StreamDeleted { key: String, reason: Option<String> },
     MessageCreate(Message),
     MessageUpdate(MessageUpdate),
     MessageDelete { channel_id: String, id: String },
@@ -216,6 +221,19 @@ async fn session(
                             "self_mute": mute, "self_deaf": deaf, "self_video": false,
                         }});
                         write.send(Ws::text(payload.to_string())).await?;
+                        continue;
+                    }
+                    Some(GatewayCommand::StartStream { guild_id, channel_id, key }) => {
+                        let kind = if guild_id.is_some() { "guild" } else { "call" };
+                        let payload = json!({"op": 18, "d": {
+                            "type": kind, "guild_id": guild_id, "channel_id": channel_id,
+                        }});
+                        write.send(Ws::text(payload.to_string())).await?;
+                        write.send(Ws::text(json!({"op":22,"d":{"stream_key":key,"paused":false}}).to_string())).await?;
+                        continue;
+                    }
+                    Some(GatewayCommand::StopStream(key)) => {
+                        write.send(Ws::text(json!({"op": 19, "d": {"stream_key": key}}).to_string())).await?;
                         continue;
                     }
                     Some(GatewayCommand::SubscribeMembers { guild_id, channel_id }) => {
@@ -418,7 +436,19 @@ async fn dispatch(payload: &Value, out: &mut futures::channel::mpsc::Sender<Gate
     let event = match payload["t"].as_str() {
         Some("READY") => serde_json::from_value(d["user"].clone())
             .ok()
-            .map(GatewayEvent::Ready),
+            .map(|user| GatewayEvent::Ready(user, d["session_id"].as_str().map(String::from))),
+        Some("STREAM_CREATE") => d["stream_key"].as_str().zip(d["rtc_server_id"].as_str())
+            .map(|(key, server)| GatewayEvent::StreamCreated {
+                key: key.into(), server_id: server.into(),
+                channel_id: d["rtc_channel_id"].as_str().map(String::from),
+            }),
+        Some("STREAM_SERVER_UPDATE") => d["stream_key"].as_str().map(|key| GatewayEvent::StreamServer {
+            key: key.into(), endpoint: d["endpoint"].as_str().map(String::from),
+            token: d["token"].as_str().unwrap_or_default().into(),
+        }),
+        Some("STREAM_DELETE") => d["stream_key"].as_str().map(|key| GatewayEvent::StreamDeleted {
+            key: key.into(), reason: d["reason"].as_str().map(String::from),
+        }),
         Some("MESSAGE_CREATE") => serde_json::from_value(d).ok().map(GatewayEvent::MessageCreate),
         Some("MESSAGE_UPDATE") => serde_json::from_value(d).ok().map(GatewayEvent::MessageUpdate),
         Some("CHANNEL_PINS_UPDATE") => d["channel_id"]

@@ -4,6 +4,8 @@
 //! Media frames use DAVE end-to-end encryption inside the RTP transport layer.
 
 mod dave;
+#[cfg(windows)]
+pub mod screen;
 
 use crate::audio::{self, FRAME, SharedMixer, Vad};
 use anyhow::{Context, Result, anyhow, bail};
@@ -81,13 +83,17 @@ fn nonce24(counter: u32) -> [u8; 24] {
 
 /// Builds a full RTP packet: 12-byte header | ciphertext+tag | 4-byte nonce counter.
 pub fn encrypt_packet(key: &[u8; 32], header: [u8; 12], counter: u32, opus: &[u8]) -> Result<Vec<u8>> {
+    seal_packet(key, &header, counter, opus)
+}
+
+fn seal_packet(key: &[u8; 32], header: &[u8], counter: u32, payload: &[u8]) -> Result<Vec<u8>> {
     let cipher = XChaCha20Poly1305::new(key.into());
     let nonce = nonce24(counter);
     let ct = cipher
-        .encrypt((&nonce).into(), Payload { msg: opus, aad: &header })
+        .encrypt((&nonce).into(), Payload { msg: payload, aad: header })
         .map_err(|_| anyhow!("encrypt failed"))?;
-    let mut pkt = Vec::with_capacity(12 + ct.len() + 4);
-    pkt.extend_from_slice(&header);
+    let mut pkt = Vec::with_capacity(header.len() + ct.len() + 4);
+    pkt.extend_from_slice(header);
     pkt.extend_from_slice(&ct);
     pkt.extend_from_slice(&counter.to_be_bytes());
     Ok(pkt)
@@ -247,13 +253,36 @@ impl SetupPhase {
 }
 
 /// Runs until the connection ends. Errors are returned (and reported by the caller).
-pub async fn run(
+async fn run(
+    p: VoiceParams,
+    ev: UnboundedSender<VoiceEvent>,
+    mixer: SharedMixer,
+    mic: Receiver<Vec<i16>>,
+    ctl: VoiceControl,
+) -> Result<()> {
+    run_transport(p, ev, mixer, mic, ctl, #[cfg(windows)] None).await
+}
+
+async fn run_transport(
     p: VoiceParams,
     ev: UnboundedSender<VoiceEvent>,
     mixer: SharedMixer,
     mut mic: Receiver<Vec<i16>>,
     ctl: VoiceControl,
+    #[cfg(windows)] mut screen: Option<screen::ScreenVideo>,
 ) -> Result<()> {
+    #[cfg(not(windows))]
+    let is_screen = false;
+    #[cfg(windows)]
+    let is_screen = screen.is_some();
+    #[cfg(windows)]
+    let dave_group = screen.as_ref().map(|screen| screen.dave_group);
+    #[cfg(not(windows))]
+    let dave_group: Option<u64> = None;
+    #[cfg(windows)]
+    let mut video_ssrc = 0;
+    #[cfg(windows)]
+    let mut video_rtx_ssrc = 0;
     let say = |s: &str| {
         let _ = ev.unbounded_send(VoiceEvent::Status(s.to_string()));
     };
@@ -269,10 +298,15 @@ pub async fn run(
 
     let mut last_seq: i64 = -1;
     let mut heartbeat: Option<tokio::time::Interval> = None;
-    let identify = json!({ "op": 0, "d": {
+    let mut identify = json!({ "op": 0, "d": {
         "server_id": p.server_id, "user_id": p.user_id, "session_id": p.session_id,
         "token": p.token, "max_dave_protocol_version": davey::DAVE_PROTOCOL_VERSION,
     }});
+    if is_screen {
+        identify["d"]["channel_id"] = json!(p.channel_id);
+        identify["d"]["video"] = json!(true);
+        identify["d"]["streams"] = json!([{"type":"screen","rid":"100","quality":100}]);
+    }
     write.send(Ws::text(identify.to_string())).await?;
 
     let mut ssrc: u32 = 0;
@@ -293,6 +327,10 @@ pub async fn run(
     let (mut seq, mut ts, mut counter) = (0u16, 0u32, 0u32);
     let mut buf = vec![0u8; 2048];
     let mut out = vec![0u8; 1500];
+    #[cfg(windows)]
+    let mut screen_sent = false;
+    #[cfg(windows)]
+    let mut wait_keyframe = true;
 
     loop {
         let next = SetupPhase::for_call(
@@ -311,9 +349,10 @@ pub async fn run(
                 SetupPhase::Encryption => {
                     let _ = ev.unbounded_send(VoiceEvent::SettingUp("Setting up end-to-end encryption…"));
                 }
-                SetupPhase::Ready => {
+                SetupPhase::Ready if !is_screen => {
                     let _ = ev.unbounded_send(VoiceEvent::Ready);
                 }
+                SetupPhase::Ready => {}
             }
         }
         tokio::select! {
@@ -381,8 +420,21 @@ pub async fn run(
                         sock.connect(std::net::SocketAddr::new(ip, port)).await.context("couldn't reach the voice UDP endpoint")?;
                         let (my_ip, my_port) = discover_udp(&sock, ssrc, Duration::from_secs(2)).await?;
                         udp = Some(Arc::new(sock));
-                        let select = json!({ "op": 1, "d": { "protocol": "udp", "data": {
+                        let mut select = json!({ "op": 1, "d": { "protocol": "udp", "data": {
                             "address": my_ip, "port": my_port, "mode": MODE }}});
+                        #[cfg(windows)]
+                        if is_screen {
+                            let layer = &d["streams"][0];
+                            video_ssrc = layer["ssrc"].as_u64().and_then(|id| u32::try_from(id).ok())
+                                .filter(|id| *id > 0).context("Discord did not allocate a video SSRC")?;
+                            video_rtx_ssrc = layer["rtx_ssrc"].as_u64().and_then(|id| u32::try_from(id).ok()).unwrap_or(0);
+                            select["d"]["codecs"] = json!([
+                                {"name":"opus","type":"audio","priority":1000,"payload_type":120},
+                                {"name":"H264","type":"video","priority":1000,
+                                 "payload_type":screen::H264_PT,"rtx_payload_type":screen::H264_RTX_PT,
+                                 "encode":true,"decode":false}
+                            ]);
+                        }
                         write.send(Ws::text(select.to_string())).await?;
                     }
                     Some(4) => {
@@ -394,8 +446,22 @@ pub async fn run(
                         if !transport_only {
                             let version = dave::number(d, "dave_protocol_version")?;
                             let user = p.user_id.parse().context("invalid voice user ID")?;
-                            let channel = p.channel_id.parse().context("invalid voice channel ID")?;
+                            let channel = match dave_group {
+                                Some(group) => group,
+                                None => p.channel_id.parse().context("invalid voice channel ID")?,
+                            };
                             write.send(encryption.start(version, user, channel)?).await?;
+                        }
+                        #[cfg(windows)]
+                        if is_screen {
+                            let announce = json!({"op":12,"d":{
+                                "audio_ssrc":ssrc,"video_ssrc":video_ssrc,"rtx_ssrc":video_rtx_ssrc,
+                                "streams":[{"type":"screen","rid":"100","quality":100,"active":true,
+                                    "ssrc":video_ssrc,"rtx_ssrc":video_rtx_ssrc,
+                                    "max_bitrate":screen::BITRATE,"max_framerate":screen::FPS,
+                                    "max_resolution":{"type":"fixed","width":640,"height":360}}]
+                            }});
+                            write.send(Ws::text(announce.to_string())).await?;
                         }
                     }
                     Some(5) => {
@@ -438,17 +504,73 @@ pub async fn run(
                     Some(24) if d["epoch"].as_u64() == Some(1) || d["epoch"].as_str() == Some("1") => {
                         let version = dave::number(d, "protocol_version")?;
                         let user = p.user_id.parse().context("invalid voice user ID")?;
-                        let channel = p.channel_id.parse().context("invalid voice channel ID")?;
+                        let channel = match dave_group {
+                                Some(group) => group,
+                                None => p.channel_id.parse().context("invalid voice channel ID")?,
+                            };
                         write.send(encryption.start(version, user, channel)?).await?;
                     }
                     _ => {}
                 }
+            }
+            frame = async {
+                #[cfg(windows)]
+                if let Some(screen) = screen.as_mut() {
+                    return screen.frames.recv().await;
+                }
+                #[cfg(windows)]
+                return std::future::pending::<Option<Result<screen::ScreenFrame, String>>>().await;
+                #[cfg(not(windows))]
+                std::future::pending::<()>().await
+            }, if is_screen => {
+                #[cfg(windows)]
+                {
+                    let frame = frame.context("Screen capture stopped")?.map_err(anyhow::Error::msg)?;
+                    if !encryption.ready() || !encryption.has_peer() {
+                        wait_keyframe = true;
+                        continue;
+                    }
+                    let (Some(key), Some(socket)) = (key.as_ref(), udp.as_ref()) else { continue };
+                    if wait_keyframe && !frame.keyframe {
+                        continue;
+                    }
+                    let Ok(encrypted) = encryption.encrypt_screen(&frame.annex_b) else {
+                        wait_keyframe = true;
+                        continue;
+                    };
+                    let packets = screen::packetize(&encrypted);
+                    let count = packets.len();
+                    for (index, packet) in packets.into_iter().enumerate() {
+                        let mut header = [0u8; 16];
+                        header[..12].copy_from_slice(&rtp_header(seq, frame.timestamp, video_ssrc));
+                        header[0] |= 0x10;
+                        header[1] = screen::H264_PT | if index + 1 == count { 0x80 } else { 0 };
+                        header[12..].copy_from_slice(&[0xbe, 0xde, 0, 3]);
+                        // One-byte RTP extensions: playout delay, screen content type, RID.
+                        let mut payload = vec![0x62, 0, 0, 0, 0x70, 1, 0xb2, b'1', b'0', b'0', 0, 0];
+                        payload.extend(packet);
+                        let sealed = seal_packet(key, &header, counter, &payload)?;
+                        socket.send(&sealed).await?;
+                        seq = seq.wrapping_add(1);
+                        counter = counter.checked_add(1).context("Screen session encryption counter exhausted")?;
+                    }
+                    if count != 0 {
+                        wait_keyframe = false;
+                        if !screen_sent {
+                            screen_sent = true;
+                            let _ = ev.unbounded_send(VoiceEvent::Ready);
+                        }
+                    }
+                }
+                #[cfg(not(windows))]
+                let _ = frame;
             }
             // incoming audio
             n = async {
                 match &udp { Some(s) => s.recv(&mut buf).await, None => std::future::pending().await }
             } => {
                 let n = n?;
+                if is_screen { continue; }
                 ctl.audio.udp_packets.fetch_add(1, Ordering::Relaxed);
                 if let (Some(k), true) = (key.as_ref(), !ctl.deafened.load(Ordering::Relaxed)) {
                     if let Some((s, opus_data)) = decrypt_packet(k, &buf[..n]) {

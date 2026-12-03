@@ -10,6 +10,10 @@ mod appicon;
 mod clipboard_media;
 #[cfg(windows)]
 mod screen_capture;
+#[cfg(windows)]
+mod screen_share;
+#[cfg(windows)]
+use screen_share::ScreenShare;
 mod config;
 mod emoji;
 mod games;
@@ -508,6 +512,12 @@ enum Msg {
     #[cfg(windows)]
     ToggleScreenPreview,
     #[cfg(windows)]
+    ToggleScreenShare,
+    #[cfg(windows)]
+    ScreenShareTimeout(u64),
+    #[cfg(windows)]
+    ScreenShareEvent(u64, voice::VoiceEvent),
+    #[cfg(windows)]
     ScreenPreviewFrame(u64, Result<Handle, String>),
     ToggleMute,
     ToggleDeafen,
@@ -703,6 +713,14 @@ struct App {
     screen_preview_frame: Option<Handle>,
     #[cfg(windows)]
     screen_preview_error: Option<String>,
+    #[cfg(windows)]
+    screen_share: Option<ScreenShare>,
+    #[cfg(windows)]
+    screen_share_generation: u64,
+    #[cfg(windows)]
+    screen_share_error: Option<String>,
+    #[cfg(windows)]
+    gateway_session_id: Option<String>,
     hide_call_preview: bool,
     server_call_chat: bool,
     #[cfg(debug_assertions)]
@@ -924,6 +942,14 @@ impl App {
             screen_preview_frame: None,
             #[cfg(windows)]
             screen_preview_error: None,
+            #[cfg(windows)]
+            screen_share: None,
+            #[cfg(windows)]
+            screen_share_generation: 0,
+            #[cfg(windows)]
+            screen_share_error: None,
+            #[cfg(windows)]
+            gateway_session_id: None,
             hide_call_preview: false,
             server_call_chat: false,
             #[cfg(debug_assertions)]
@@ -1430,6 +1456,11 @@ impl App {
         self.loading_older.clear();
         self.current = None;
         self.gw = None;
+        #[cfg(windows)]
+        {
+            self.gateway_session_id = None;
+            self.screen_share_error = None;
+        }
         self.unread_channels.clear();
         self.unread_guilds.clear();
         self.mentions.clear();
@@ -1769,7 +1800,10 @@ impl App {
 
     fn reset_voice(&mut self) {
         #[cfg(windows)]
-        self.stop_screen_preview();
+        {
+            self.stop_screen_preview();
+            self.stop_screen_share();
+        }
         self.stop_voice_transport();
         self.voice = None;
         self.server_call_stage = false;
@@ -1809,7 +1843,10 @@ impl App {
                 return Task::none();
             }
             #[cfg(windows)]
-            self.stop_screen_preview();
+            {
+                self.stop_screen_preview();
+                self.stop_screen_share();
+            }
             let Some(target) = &self.voice else { return Task::none() };
             let guild = target.guild_id.as_deref().unwrap_or_default();
             let channel = self.channels.get(guild).and_then(|channels| {
@@ -1825,6 +1862,8 @@ impl App {
         let session_changed = self.voice_session_id.is_some()
             && state.session_id.is_some() && self.voice_session_id != state.session_id;
         if moved || session_changed {
+            #[cfg(windows)]
+            self.stop_screen_share();
             self.stop_voice_transport();
             if !self.voice_server_pending {
                 self.voice_server = None;
@@ -2257,6 +2296,10 @@ impl App {
         #[cfg(windows)]
         if self.screen_preview.is_some() && !self.voice.as_ref().is_some_and(|call| self.call_is_visible(call)) {
             self.stop_screen_preview();
+        }
+        #[cfg(windows)]
+        if self.screen_share.is_some() && !self.voice.as_ref().is_some_and(|call| self.call_is_visible(call)) {
+            self.stop_screen_share();
         }
         let epoch = self.session_epoch;
         let task = task.map(move |message| Msg::SessionEvent(epoch, Box::new(message)));
@@ -2910,6 +2953,16 @@ impl App {
                     }
                 }
             }
+            #[cfg(windows)]
+            Msg::ToggleScreenShare => return self.toggle_screen_share(),
+            #[cfg(windows)]
+            Msg::ScreenShareTimeout(generation) => {
+                if self.screen_share.as_ref().is_some_and(|share| share.generation == generation && share.transport.is_none()) {
+                    self.fail_screen_share("Discord didn't allocate a stream in time.".into());
+                }
+            }
+            #[cfg(windows)]
+            Msg::ScreenShareEvent(generation, event) => self.screen_share_event(generation, event),
             Msg::LeaveVoice => {
                 self.send_voice_state_leave();
                 self.reset_voice();
@@ -3024,7 +3077,11 @@ impl App {
                         return self.load_messages(&c.id);
                     }
                 }
-                GatewayEvent::Ready(u) => {
+                GatewayEvent::Ready(u, _session) => {
+                    #[cfg(windows)]
+                    {
+                        self.gateway_session_id = _session;
+                    }
                     if self.me.is_none() {
                         self.me = Some(u);
                     }
@@ -3150,6 +3207,36 @@ impl App {
                         images
                     };
                 }
+                #[cfg(windows)]
+                GatewayEvent::StreamCreated { key, server_id, channel_id } => {
+                    if let Some(share) = self.screen_share.as_mut().filter(|share| share.key == key) {
+                        share.server = Some((server_id, channel_id));
+                        return self.connect_screen_share();
+                    }
+                }
+                #[cfg(windows)]
+                GatewayEvent::StreamServer { key, endpoint, token } => {
+                    if let Some(share) = self.screen_share.as_mut().filter(|share| share.key == key) {
+                        if let Some(endpoint) = endpoint.filter(|_| !token.is_empty()) {
+                            if share.transport.is_some() {
+                                return Task::none();
+                            }
+                            share.endpoint = Some((endpoint, token));
+                            return self.connect_screen_share();
+                        }
+                        if share.transport.is_some() {
+                            self.fail_screen_share("Discord reset the screen share connection.".into());
+                        }
+                    }
+                }
+                #[cfg(windows)]
+                GatewayEvent::StreamDeleted { key, reason } => {
+                    if self.screen_share.as_ref().is_some_and(|share| share.key == key) {
+                        self.end_screen_share(reason.as_deref());
+                    }
+                }
+                #[cfg(not(windows))]
+                GatewayEvent::StreamCreated { .. } | GatewayEvent::StreamServer { .. } | GatewayEvent::StreamDeleted { .. } => {}
                 GatewayEvent::VoiceServer { id, token, endpoint } => {
                     let matches_call = self.voice.as_ref().is_some_and(|call| {
                         call.guild_id.as_deref().unwrap_or(&call.channel.id) == id.as_str()
@@ -3217,6 +3304,11 @@ impl App {
                 }
                 GatewayEvent::Disconnected(reason) => {
                     self.gw = None;
+                    #[cfg(windows)]
+                    {
+                        self.gateway_session_id = None;
+                        self.stop_screen_share();
+                    }
                     self.gw_status = format!("Reconnecting... ({reason})");
                 }
             },

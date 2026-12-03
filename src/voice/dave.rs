@@ -1,5 +1,5 @@
 use anyhow::{Context, Result, bail};
-use davey::{DAVE_PROTOCOL_VERSION, DaveSession, MediaType, ProposalsOperationType};
+use davey::{DAVE_PROTOCOL_VERSION, Codec, DaveSession, MediaType, ProposalsOperationType};
 use serde_json::{Value, json};
 use std::{borrow::Cow, collections::HashSet, num::NonZeroU16};
 use tokio_tungstenite::tungstenite::Message;
@@ -129,6 +129,11 @@ impl Encryption {
     pub fn encrypt<'a>(&mut self, opus: &'a [u8]) -> Result<Cow<'a, [u8]>> {
         let session = self.session.as_mut().context("missing DAVE session")?;
         Ok(session.encrypt_opus(opus)?)
+    }
+
+    pub fn encrypt_screen<'a>(&mut self, frame: &'a [u8]) -> Result<Cow<'a, [u8]>> {
+        let session = self.session.as_mut().context("missing DAVE session")?;
+        Ok(session.encrypt(MediaType::VIDEO, Codec::H264, frame)?)
     }
 
     pub fn decrypt(&mut self, user: u64, frame: &[u8]) -> Option<Vec<u8>> {

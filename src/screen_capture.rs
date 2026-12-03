@@ -12,7 +12,8 @@ pub fn preview() -> impl Stream<Item = Result<Handle, String>> {
             let frame = tokio::task::spawn_blocking(capture)
                 .await
                 .map_err(|_| "The screen capture worker stopped.".to_owned())
-                .and_then(|frame| frame);
+                .and_then(|frame| frame)
+                .map(|frame| Handle::from_rgba(frame.width, frame.height, frame.rgba));
             let failed = frame.is_err();
             if out.send(frame).await.is_err() || failed {
                 break;
@@ -22,7 +23,13 @@ pub fn preview() -> impl Stream<Item = Result<Handle, String>> {
     })
 }
 
-fn capture() -> Result<Handle, String> {
+pub struct ScreenFrame {
+    pub width: u32,
+    pub height: u32,
+    pub rgba: Vec<u8>,
+}
+
+pub fn capture() -> Result<ScreenFrame, String> {
     // Every GDI handle stays on this worker thread and is released before returning.
     unsafe {
         let (source_width, source_height) = (GetSystemMetrics(SM_CXSCREEN), GetSystemMetrics(SM_CYSCREEN));
@@ -30,8 +37,8 @@ fn capture() -> Result<Handle, String> {
             return Err("Windows couldn't find the primary display.".into());
         }
         let scale = f64::min(640.0 / f64::from(source_width), 360.0 / f64::from(source_height)).min(1.0);
-        let width = ((f64::from(source_width) * scale).round() as i32).max(1);
-        let height = ((f64::from(source_height) * scale).round() as i32).max(1);
+        let width = ((f64::from(source_width) * scale) as i32 & !1).max(2);
+        let height = ((f64::from(source_height) * scale) as i32 & !1).max(2);
         let desktop = GetDC(HWND::default());
         if desktop.0.is_null() {
             return Err("Windows couldn't access the primary display.".into());
@@ -51,7 +58,7 @@ fn capture() -> Result<Handle, String> {
 
 unsafe fn capture_into(
     desktop: HDC, target: HDC, (source_width, source_height): (i32, i32), (width, height): (i32, i32),
-) -> Result<Handle, String> {
+) -> Result<ScreenFrame, String> {
     let info = BITMAPINFO {
         bmiHeader: BITMAPINFOHEADER {
             biSize: std::mem::size_of::<BITMAPINFOHEADER>() as u32,
@@ -80,7 +87,7 @@ unsafe fn capture_into(
                 pixel.swap(0, 2);
                 pixel[3] = 255;
             }
-            Ok(Handle::from_rgba(width as u32, height as u32, rgba))
+            Ok(ScreenFrame { width: width as u32, height: height as u32, rgba })
         } else {
             Err("Windows couldn't read pixels from the primary display.".into())
         };
