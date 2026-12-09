@@ -7,20 +7,25 @@ use std::collections::HashMap;
 
 #[derive(Debug, Clone, Copy, PartialEq)]
 pub struct Palette {
-    pub rail: Color,
-    pub sidebar: Color,
-    pub panel: Color,
-    pub chat: Color,
-    pub input: Color,
-    pub hover: Color,
-    pub selected: Color,
-    pub text: Color,
-    pub muted: Color,
-    pub header: Color,
-    pub accent: Color,
-    pub link: Color,
-    pub green: Color,
-    pub red: Color,
+    pub bg_tertiary: Color,
+    pub bg_secondary: Color,
+    pub bg_secondary_alt: Color,
+    pub bg_primary: Color,
+    pub input_bg: Color,
+    pub bg_modifier_hover: Color,
+    pub bg_modifier_selected: Color,
+    pub text_normal: Color,
+    pub text_muted: Color,
+    pub text_header: Color,
+    pub brand_blurple: Color,
+    pub text_link: Color,
+    pub status_online: Color,
+    pub status_dnd: Color,
+    pub status_idle: Color,
+    pub status_offline: Color,
+    pub bg_floating: Color,
+    pub bg_modifier_active: Color,
+    pub border_subtle: Color,
 }
 
 #[derive(Debug, Clone)]
@@ -34,96 +39,153 @@ const fn c(r: u8, g: u8, b: u8) -> Color {
 }
 
 impl Palette {
+    pub fn status_color(&self, status: &str) -> Color {
+        match status {
+            "online" => self.status_online,
+            "idle" => self.status_idle,
+            "dnd" => self.status_dnd,
+            _ => self.status_offline,
+        }
+    }
+
+    pub const LITE: Palette = Palette {
+        bg_tertiary: c(16, 24, 27),
+        bg_secondary: c(24, 36, 40),
+        bg_secondary_alt: c(29, 44, 48),
+        bg_primary: c(19, 30, 34),
+        input_bg: c(32, 48, 52),
+        bg_modifier_hover: c(36, 54, 58),
+        bg_modifier_selected: c(46, 66, 71),
+        text_normal: c(224, 235, 234),
+        text_muted: c(163, 185, 186),
+        text_header: c(243, 250, 249),
+        brand_blurple: c(22, 110, 102),
+        text_link: c(114, 221, 202),
+        status_online: c(111, 215, 167),
+        status_dnd: c(197, 66, 79),
+        status_idle: c(240, 178, 50),
+        status_offline: c(128, 132, 142),
+        bg_floating: c(16, 24, 27),
+        bg_modifier_active: c(56, 77, 82),
+        border_subtle: c(36, 54, 58),
+    };
+
     pub const DARK: Palette = Palette {
-        rail: c(30, 31, 34),
-        sidebar: c(43, 45, 49),
-        panel: c(35, 36, 40),
-        chat: c(49, 51, 56),
-        input: c(56, 58, 64),
-        hover: c(53, 55, 60),
-        selected: c(64, 66, 73),
-        text: c(219, 222, 225),
-        muted: c(148, 155, 164),
-        header: c(255, 255, 255),
-        accent: c(88, 101, 242),
-        link: c(0, 168, 252),
-        green: c(35, 165, 90),
-        red: c(237, 66, 69),
+        bg_tertiary: c(30, 31, 34),
+        bg_secondary: c(43, 45, 49),
+        bg_secondary_alt: c(35, 36, 40),
+        bg_primary: c(49, 51, 56),
+        input_bg: c(56, 58, 64),
+        bg_modifier_hover: c(53, 55, 60),
+        bg_modifier_selected: c(64, 66, 73),
+        text_normal: c(219, 222, 225),
+        text_muted: c(148, 155, 164),
+        text_header: c(255, 255, 255),
+        brand_blurple: c(88, 101, 242),
+        text_link: c(0, 168, 252),
+        status_online: c(35, 165, 90),
+        status_dnd: c(237, 66, 69),
+        status_idle: c(240, 178, 50),
+        status_offline: c(128, 132, 142),
+        bg_floating: c(20, 22, 27),
+        bg_modifier_active: c(72, 74, 80),
+        border_subtle: c(32, 34, 38),
     };
 
     /// Colors sampled from Discord's current dark theme.
     pub const DISCORD: Palette = Palette {
-        rail: c(18, 18, 20),
-        sidebar: c(18, 18, 20),
-        panel: c(32, 32, 36),
-        chat: c(26, 26, 30),
-        input: c(34, 35, 39),
-        hover: c(35, 35, 40),
-        selected: c(44, 44, 48),
-        text: c(220, 221, 224),
-        muted: c(139, 140, 148),
-        header: c(242, 243, 245),
-        accent: c(88, 101, 242),
-        link: c(0, 168, 252),
-        green: c(35, 165, 90),
-        red: c(237, 66, 69),
+        bg_tertiary: c(18, 18, 20),
+        bg_secondary: c(18, 18, 20),
+        bg_secondary_alt: c(32, 32, 36),
+        bg_primary: c(26, 26, 30),
+        input_bg: c(34, 35, 39),
+        bg_modifier_hover: c(35, 35, 40),
+        bg_modifier_selected: c(44, 44, 48),
+        text_normal: c(220, 221, 224),
+        text_muted: c(139, 140, 148),
+        text_header: c(242, 243, 245),
+        brand_blurple: c(88, 101, 242),
+        text_link: c(0, 168, 252),
+        status_online: c(35, 165, 90),
+        status_dnd: c(242, 63, 67),
+        status_idle: c(240, 178, 50),
+        status_offline: c(128, 132, 142),
+        bg_floating: c(17, 18, 20),
+        bg_modifier_active: c(51, 51, 57),
+        border_subtle: c(35, 36, 41),
     };
 
     /// Light mode colors taken from the user's reference stylesheet.
     pub const DISCORD_LIGHT: Palette = Palette {
-        rail: c(228, 229, 233),
-        sidebar: c(242, 243, 245),
-        panel: c(236, 237, 239),
-        chat: c(255, 255, 255),
-        input: c(228, 229, 233),
-        hover: c(216, 217, 221),
-        selected: c(216, 217, 221),
-        text: c(46, 51, 56),
-        muted: c(91, 94, 101),
-        header: c(6, 6, 6),
-        accent: c(88, 101, 242),
-        link: c(0, 108, 231),
-        green: c(34, 165, 89),
-        red: c(217, 54, 59),
+        bg_tertiary: c(228, 229, 233),
+        bg_secondary: c(242, 243, 245),
+        bg_secondary_alt: c(236, 237, 239),
+        bg_primary: c(255, 255, 255),
+        input_bg: c(228, 229, 233),
+        bg_modifier_hover: c(216, 217, 221),
+        bg_modifier_selected: c(216, 217, 221),
+        text_normal: c(46, 51, 56),
+        text_muted: c(91, 94, 101),
+        text_header: c(6, 6, 6),
+        brand_blurple: c(88, 101, 242),
+        text_link: c(0, 108, 231),
+        status_online: c(34, 165, 89),
+        status_dnd: c(217, 54, 59),
+        status_idle: c(240, 178, 50),
+        status_offline: c(128, 132, 142),
+        bg_floating: c(255, 255, 255),
+        bg_modifier_active: c(207, 210, 216),
+        border_subtle: c(209, 212, 218),
     };
 
     pub const ASH: Palette = Palette {
-        rail: c(35, 38, 41),
-        sidebar: c(46, 49, 54),
-        panel: c(40, 43, 48),
-        chat: c(54, 57, 63),
-        input: c(64, 68, 75),
-        hover: c(60, 63, 69),
-        selected: c(70, 74, 81),
+        bg_tertiary: c(35, 38, 41),
+        bg_secondary: c(46, 49, 54),
+        bg_secondary_alt: c(40, 43, 48),
+        bg_primary: c(54, 57, 63),
+        input_bg: c(64, 68, 75),
+        bg_modifier_hover: c(60, 63, 69),
+        bg_modifier_selected: c(70, 74, 81),
+        bg_floating: c(30, 33, 37),
+        bg_modifier_active: c(78, 82, 90),
+        border_subtle: c(39, 42, 47),
         ..Palette::DARK
     };
 
     pub const ONYX: Palette = Palette {
-        rail: c(0, 0, 0),
-        sidebar: c(10, 10, 10),
-        panel: c(5, 5, 5),
-        chat: c(0, 0, 0),
-        input: c(24, 24, 24),
-        hover: c(22, 22, 22),
-        selected: c(34, 34, 34),
+        bg_tertiary: c(0, 0, 0),
+        bg_secondary: c(10, 10, 10),
+        bg_secondary_alt: c(5, 5, 5),
+        bg_primary: c(0, 0, 0),
+        input_bg: c(24, 24, 24),
+        bg_modifier_hover: c(22, 22, 22),
+        bg_modifier_selected: c(34, 34, 34),
+        bg_floating: c(12, 12, 12),
+        bg_modifier_active: c(43, 43, 43),
+        border_subtle: c(28, 28, 28),
         ..Palette::DARK
     };
 
     pub const LIGHT: Palette = Palette {
-        rail: c(227, 229, 232),
-        sidebar: c(242, 243, 245),
-        panel: c(235, 237, 239),
-        chat: c(255, 255, 255),
-        input: c(235, 237, 239),
-        hover: c(237, 239, 241),
-        selected: c(227, 229, 232),
-        text: c(46, 51, 56),
-        muted: c(94, 103, 114),
-        header: c(6, 6, 7),
-        accent: c(88, 101, 242),
-        link: c(0, 103, 224),
-        green: c(36, 128, 70),
-        red: c(218, 55, 60),
+        bg_tertiary: c(227, 229, 232),
+        bg_secondary: c(242, 243, 245),
+        bg_secondary_alt: c(235, 237, 239),
+        bg_primary: c(255, 255, 255),
+        input_bg: c(235, 237, 239),
+        bg_modifier_hover: c(237, 239, 241),
+        bg_modifier_selected: c(227, 229, 232),
+        text_normal: c(46, 51, 56),
+        text_muted: c(94, 103, 114),
+        text_header: c(6, 6, 7),
+        brand_blurple: c(88, 101, 242),
+        text_link: c(0, 103, 224),
+        status_online: c(36, 128, 70),
+        status_dnd: c(218, 55, 60),
+        status_idle: c(240, 178, 50),
+        status_offline: c(128, 132, 142),
+        bg_floating: c(255, 255, 255),
+        bg_modifier_active: c(216, 220, 226),
+        border_subtle: c(212, 216, 223),
     };
 }
 
@@ -133,6 +195,7 @@ pub fn presets() -> Vec<NamedTheme> {
         palette,
     };
     vec![
+        mk("Lite", Palette::LITE),
         mk("Discord", Palette::DISCORD),
         mk("Dark", Palette::DARK),
         mk("Ash", Palette::ASH),
@@ -142,89 +205,104 @@ pub fn presets() -> Vec<NamedTheme> {
         mk(
             "Nord",
             Palette {
-                rail: c(36, 41, 51),
-                sidebar: c(46, 52, 64),
-                panel: c(41, 46, 57),
-                chat: c(59, 66, 82),
-                input: c(67, 76, 94),
-                hover: c(67, 76, 94),
-                selected: c(76, 86, 106),
-                text: c(216, 222, 233),
-                muted: c(144, 155, 177),
-                accent: c(136, 192, 208),
-                link: c(129, 161, 193),
-                green: c(163, 190, 140),
-                red: c(191, 97, 106),
+                bg_tertiary: c(36, 41, 51),
+                bg_secondary: c(46, 52, 64),
+                bg_secondary_alt: c(41, 46, 57),
+                bg_primary: c(59, 66, 82),
+                input_bg: c(67, 76, 94),
+                bg_modifier_hover: c(67, 76, 94),
+                bg_modifier_selected: c(76, 86, 106),
+                text_normal: c(216, 222, 233),
+                text_muted: c(144, 155, 177),
+                brand_blurple: c(136, 192, 208),
+                text_link: c(129, 161, 193),
+                status_online: c(163, 190, 140),
+                status_dnd: c(191, 97, 106),
+                bg_floating: c(36, 41, 51),
+                border_subtle: c(67, 76, 94),
+                bg_modifier_active: c(76, 86, 106),
                 ..Palette::DARK
             },
         ),
         mk(
             "Catppuccin Mocha",
             Palette {
-                rail: c(17, 17, 27),
-                sidebar: c(24, 24, 37),
-                panel: c(17, 17, 27),
-                chat: c(30, 30, 46),
-                input: c(49, 50, 68),
-                hover: c(49, 50, 68),
-                selected: c(69, 71, 90),
-                text: c(205, 214, 244),
-                muted: c(147, 153, 178),
-                accent: c(203, 166, 247),
-                link: c(137, 180, 250),
-                green: c(166, 227, 161),
-                red: c(243, 139, 168),
+                bg_tertiary: c(17, 17, 27),
+                bg_secondary: c(24, 24, 37),
+                bg_secondary_alt: c(17, 17, 27),
+                bg_primary: c(30, 30, 46),
+                input_bg: c(49, 50, 68),
+                bg_modifier_hover: c(49, 50, 68),
+                bg_modifier_selected: c(69, 71, 90),
+                text_normal: c(205, 214, 244),
+                text_muted: c(147, 153, 178),
+                brand_blurple: c(203, 166, 247),
+                text_link: c(137, 180, 250),
+                status_online: c(166, 227, 161),
+                status_dnd: c(243, 139, 168),
+                bg_floating: c(17, 17, 27),
+                border_subtle: c(49, 50, 68),
+                bg_modifier_active: c(69, 71, 90),
                 ..Palette::DARK
             },
         ),
         mk(
             "Dracula",
             Palette {
-                rail: c(33, 34, 44),
-                sidebar: c(40, 42, 54),
-                panel: c(33, 34, 44),
-                chat: c(40, 42, 54),
-                input: c(68, 71, 90),
-                hover: c(68, 71, 90),
-                selected: c(68, 71, 90),
-                text: c(248, 248, 242),
-                muted: c(139, 148, 190),
-                accent: c(189, 147, 249),
-                link: c(139, 233, 253),
-                green: c(80, 250, 123),
-                red: c(255, 85, 85),
+                bg_tertiary: c(33, 34, 44),
+                bg_secondary: c(40, 42, 54),
+                bg_secondary_alt: c(33, 34, 44),
+                bg_primary: c(40, 42, 54),
+                input_bg: c(68, 71, 90),
+                bg_modifier_hover: c(68, 71, 90),
+                bg_modifier_selected: c(68, 71, 90),
+                text_normal: c(248, 248, 242),
+                text_muted: c(139, 148, 190),
+                brand_blurple: c(189, 147, 249),
+                text_link: c(139, 233, 253),
+                status_online: c(80, 250, 123),
+                status_dnd: c(255, 85, 85),
+                bg_floating: c(33, 34, 44),
+                border_subtle: c(68, 71, 90),
+                bg_modifier_active: c(68, 71, 90),
                 ..Palette::DARK
             },
         ),
         mk(
             "Midnight Red",
             Palette {
-                rail: c(10, 5, 7),
-                sidebar: c(20, 9, 12),
-                panel: c(14, 7, 9),
-                chat: c(26, 11, 15),
-                input: c(38, 17, 23),
-                hover: c(42, 18, 25),
-                selected: c(53, 23, 31),
-                text: c(232, 220, 223),
-                muted: c(160, 138, 144),
-                accent: c(224, 36, 59),
-                link: c(255, 107, 129),
-                red: c(255, 92, 92),
+                bg_tertiary: c(10, 5, 7),
+                bg_secondary: c(20, 9, 12),
+                bg_secondary_alt: c(14, 7, 9),
+                bg_primary: c(26, 11, 15),
+                input_bg: c(38, 17, 23),
+                bg_modifier_hover: c(42, 18, 25),
+                bg_modifier_selected: c(53, 23, 31),
+                text_normal: c(232, 220, 223),
+                text_muted: c(160, 138, 144),
+                brand_blurple: c(224, 36, 59),
+                text_link: c(255, 107, 129),
+                status_dnd: c(255, 92, 92),
+                bg_floating: c(10, 5, 7),
+                border_subtle: c(42, 18, 25),
+                bg_modifier_active: c(53, 23, 31),
                 ..Palette::DARK
             },
         ),
         mk(
             "Midnight Blue",
             Palette {
-                rail: c(9, 13, 24),
-                sidebar: c(15, 21, 37),
-                panel: c(11, 16, 29),
-                chat: c(19, 27, 47),
-                input: c(28, 39, 66),
-                hover: c(25, 35, 60),
-                selected: c(34, 47, 79),
-                accent: c(76, 139, 245),
+                bg_tertiary: c(9, 13, 24),
+                bg_secondary: c(15, 21, 37),
+                bg_secondary_alt: c(11, 16, 29),
+                bg_primary: c(19, 27, 47),
+                input_bg: c(28, 39, 66),
+                bg_modifier_hover: c(25, 35, 60),
+                bg_modifier_selected: c(34, 47, 79),
+                brand_blurple: c(76, 139, 245),
+                bg_floating: c(9, 13, 24),
+                border_subtle: c(25, 35, 60),
+                bg_modifier_active: c(34, 47, 79),
                 ..Palette::DARK
             },
         ),
@@ -292,10 +370,37 @@ pub fn from_json(text: &str, fallback_name: &str) -> Option<NamedTheme> {
     let t: JsonTheme = serde_json::from_str(text).ok()?;
     let mut p = Palette::DARK;
     let get = |k: &str| t.colors.get(k).and_then(|v| parse_color(v)).map(|(c, _)| c);
-    macro_rules! field {
-        ($($f:ident),*) => { $( if let Some(v) = get(stringify!($f)) { p.$f = v; } )* };
+    macro_rules! fields {
+        ($($field:ident => $legacy:literal),+ $(,)?) => {
+            $(if let Some(color) = get(stringify!($field)).or_else(|| get($legacy)) {
+                p.$field = color;
+            })+
+        };
     }
-    field!(rail, sidebar, panel, chat, input, hover, selected, text, muted, header, accent, link, green, red);
+    fields!(
+        bg_tertiary => "rail",
+        bg_secondary => "sidebar",
+        bg_secondary_alt => "panel",
+        bg_primary => "chat",
+        input_bg => "input",
+        bg_modifier_hover => "hover",
+        bg_modifier_selected => "selected",
+        text_normal => "text",
+        text_muted => "muted",
+        text_header => "header",
+        brand_blurple => "accent",
+        text_link => "link",
+        status_online => "green",
+        status_dnd => "red",
+        bg_floating => "floating",
+        bg_modifier_active => "active",
+        border_subtle => "border",
+        status_idle => "idle",
+        status_offline => "offline",
+    );
+    p.bg_floating = get("bg_floating").or_else(|| get("floating")).unwrap_or(p.bg_tertiary);
+    p.bg_modifier_active = get("bg_modifier_active").or_else(|| get("active")).unwrap_or(p.bg_modifier_selected);
+    p.border_subtle = get("border_subtle").or_else(|| get("border")).unwrap_or(p.bg_modifier_hover);
     Some(NamedTheme {
         name: t.name.unwrap_or_else(|| fallback_name.to_string()),
         palette: p,
@@ -385,46 +490,58 @@ pub fn from_css(css: &str, fallback_name: &str) -> Option<NamedTheme> {
 
     let mut p = Palette::DARK;
     if let Some((col, _)) = chat {
-        p.chat = col;
+        p.bg_primary = col;
     }
     if let Some((col, _)) = sidebar {
-        p.sidebar = col;
+        p.bg_secondary = col;
     }
     if let Some((col, _)) = rail {
-        p.rail = col;
+        p.bg_tertiary = col;
     }
-    p.panel = first(&["--background-secondary-alt", "--bg-overlay-2"])
+    p.bg_secondary_alt = first(&["--background-secondary-alt", "--bg-overlay-2"])
         .map(|(c, _)| c)
-        .unwrap_or_else(|| mix(p.rail, p.sidebar));
-    p.input = first(&["--channeltextarea-background", "--input-background"])
-        .map(|v| blend(v, p.chat))
-        .unwrap_or_else(|| lighten(p.chat, 0.05));
-    p.hover = first(&["--background-modifier-hover"])
-        .map(|v| blend(v, p.sidebar))
-        .unwrap_or_else(|| lighten(p.sidebar, 0.04));
-    p.selected = first(&["--background-modifier-selected", "--background-modifier-active"])
-        .map(|v| blend(v, p.sidebar))
-        .unwrap_or_else(|| lighten(p.sidebar, 0.09));
+        .unwrap_or_else(|| mix(p.bg_tertiary, p.bg_secondary));
+    p.input_bg = first(&["--channeltextarea-background", "--input-background"])
+        .map(|v| blend(v, p.bg_primary))
+        .unwrap_or_else(|| lighten(p.bg_primary, 0.05));
+    p.bg_modifier_hover = first(&["--background-modifier-hover"])
+        .map(|v| blend(v, p.bg_secondary))
+        .unwrap_or_else(|| lighten(p.bg_secondary, 0.04));
+    p.bg_modifier_selected = first(&["--background-modifier-selected", "--background-modifier-active"])
+        .map(|v| blend(v, p.bg_secondary))
+        .unwrap_or_else(|| lighten(p.bg_secondary, 0.09));
+    p.bg_modifier_active = first(&["--background-modifier-active"])
+        .map(|value| blend(value, p.bg_secondary)).unwrap_or(p.bg_modifier_selected);
+    p.bg_floating = first(&["--background-floating"])
+        .map(|value| blend(value, p.bg_tertiary)).unwrap_or(p.bg_tertiary);
+    p.border_subtle = first(&["--border-subtle", "--background-modifier-accent"])
+        .map(|value| blend(value, p.bg_secondary)).unwrap_or(p.bg_modifier_hover);
+    if let Some((color, _)) = first(&["--status-idle", "--status-warning", "--yellow-300"]) {
+        p.status_idle = color;
+    }
+    if let Some((color, _)) = first(&["--status-offline", "--primary-400"]) {
+        p.status_offline = color;
+    }
     if let Some((col, _)) = first(&["--text-normal", "--interactive-normal"]) {
-        p.text = col;
+        p.text_normal = col;
     }
     if let Some((col, _)) = first(&["--text-muted", "--channels-default", "--text-secondary"]) {
-        p.muted = col;
+        p.text_muted = col;
     }
     if let Some((col, _)) = first(&["--header-primary", "--interactive-active"]) {
-        p.header = col;
+        p.text_header = col;
     }
     if let Some((col, _)) = first(&["--brand-experiment", "--brand-500", "--brand-experiment-500", "--accent", "--accent-color", "--bg-brand"]) {
-        p.accent = col;
+        p.brand_blurple = col;
     }
     if let Some((col, _)) = first(&["--text-link", "--link"]) {
-        p.link = col;
+        p.text_link = col;
     }
     if let Some((col, _)) = first(&["--status-positive", "--green-360", "--status-positive-background"]) {
-        p.green = col;
+        p.status_online = col;
     }
     if let Some((col, _)) = first(&["--status-danger", "--red-400", "--status-danger-background"]) {
-        p.red = col;
+        p.status_dnd = col;
     }
 
     Some(NamedTheme {
@@ -532,10 +649,10 @@ mod tests {
         "#;
         let t = from_css(css, "fallback").unwrap();
         assert_eq!(t.name, "Midnight Test");
-        assert_eq!(t.palette.chat, c(0x10, 0x18, 0x20)); // var() resolved, light block ignored
-        assert_eq!(t.palette.rail, c(0x08, 0x0c, 0x10));
-        assert_eq!(t.palette.accent, c(0xff, 0x55, 0x00));
-        assert!(t.palette.hover.r > t.palette.sidebar.r); // translucent white blended
+        assert_eq!(t.palette.bg_primary, c(0x10, 0x18, 0x20)); // var() resolved, light block ignored
+        assert_eq!(t.palette.bg_tertiary, c(0x08, 0x0c, 0x10));
+        assert_eq!(t.palette.brand_blurple, c(0xff, 0x55, 0x00));
+        assert!(t.palette.bg_modifier_hover.r > t.palette.bg_secondary.r); // translucent white blended
     }
 
     #[test]
@@ -544,10 +661,18 @@ mod tests {
     }
 
     #[test]
+    fn semantic_json_colors_override_legacy_keys_and_related_tokens_fall_back() {
+        let theme = from_json(r##"{"chat":"#000000","bg_primary":"#ffffff","rail":"#123456","selected":"#234567"}"##, "Mixed").unwrap();
+        assert_eq!(theme.palette.bg_primary, c(255, 255, 255));
+        assert_eq!(theme.palette.bg_floating, c(18, 52, 86));
+        assert_eq!(theme.palette.bg_modifier_active, c(35, 69, 103));
+    }
+
+    #[test]
     fn json_theme_falls_back_to_dark() {
         let t = from_json(r##"{"name":"Mine","chat":"#000000"}"##, "x").unwrap();
         assert_eq!(t.name, "Mine");
-        assert_eq!(t.palette.chat, c(0, 0, 0));
-        assert_eq!(t.palette.rail, Palette::DARK.rail);
+        assert_eq!(t.palette.bg_primary, c(0, 0, 0));
+        assert_eq!(t.palette.bg_tertiary, Palette::DARK.bg_tertiary);
     }
 }

@@ -15,7 +15,7 @@ fn hash(s: &str) -> u64 {
 
 pub fn cache_path(exe_path: &str) -> PathBuf {
     crate::config::dir()
-        .join("icons")
+        .join("icons-v2")
         .join(format!("{:016x}.png", hash(exe_path)))
 }
 
@@ -26,7 +26,10 @@ pub fn script(exe: &str, out: &str) -> String {
     format!(
         "Add-Type -AssemblyName System.Drawing; \
          $i = [System.Drawing.Icon]::ExtractAssociatedIcon('{}'); \
-         if ($i) {{ $b = $i.ToBitmap(); $b.Save('{}', [System.Drawing.Imaging.ImageFormat]::Png) }}",
+         if ($i) {{ \
+             try {{ $b = $i.ToBitmap(); try {{ $b.Save('{}', [System.Drawing.Imaging.ImageFormat]::Png) }} \
+                 finally {{ $b.Dispose() }} }} finally {{ $i.Dispose() }} \
+         }}",
         q(exe),
         q(out)
     )
@@ -42,13 +45,16 @@ pub async fn extract(exe_path: String) -> Option<PathBuf> {
 
 fn extract_blocking(exe_path: &str) -> Option<PathBuf> {
     let out = cache_path(exe_path);
-    if out.exists() {
+    if std::fs::metadata(&out).is_ok_and(|metadata| metadata.len() > 0) {
         return Some(out);
     }
     #[cfg(windows)]
     {
         use std::os::windows::process::CommandExt;
-        let _ = std::fs::create_dir_all(out.parent()?);
+        if !std::path::Path::new(exe_path).is_file() {
+            return None;
+        }
+        std::fs::create_dir_all(out.parent()?).ok()?;
         let status = std::process::Command::new("powershell")
             .args(["-NoProfile", "-NonInteractive", "-Command"])
             .arg(script(exe_path, &out.to_string_lossy()))

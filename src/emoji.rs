@@ -1,6 +1,4 @@
-//! Apple-style emoji: finds emoji in text and loads their images on demand.
-//! Images come from the public iamcal/emoji-data set, are cached in
-//! `%APPDATA%\discord-lite\emoji`, and are only fetched when the AppleEmoji plugin is on.
+//! Detects Unicode emoji sequences and loads an app-local color emoji font.
 
 #[derive(Debug, Clone, PartialEq)]
 pub enum Seg {
@@ -108,6 +106,19 @@ pub fn split(s: &str) -> Vec<Seg> {
     out
 }
 
+/// Up to three Unicode emoji, with no surrounding text other than whitespace.
+pub fn standalone(text: &str) -> Option<Vec<String>> {
+    let mut glyphs = Vec::new();
+    for segment in split(text) {
+        match segment {
+            Seg::Emoji(emoji) if glyphs.len() < 3 => glyphs.push(emoji),
+            Seg::Text(text) if text.trim().is_empty() => {}
+            _ => return None,
+        }
+    }
+    (!glyphs.is_empty()).then_some(glyphs)
+}
+
 pub fn has_emoji(s: &str) -> bool {
     split(s).iter().any(|g| matches!(g, Seg::Emoji(_)))
 }
@@ -161,53 +172,123 @@ fn name_from_table(d: &[u8], off: usize) -> Option<String> {
     best.map(|(_, t)| t)
 }
 
-fn font_dir() -> std::path::PathBuf {
-    crate::config::dir()
+const MAX_FONT_BYTES: u64 = 192 * 1024 * 1024;
+const FONT_FILE: &str = "AppleColorEmoji-Linux.ttf";
+// This build has a distinct family name and uses CBDT/CBLC, which iced's renderer reads.
+const FONT_URL: &str = "https://github.com/samuelngs/apple-emoji-ttf/releases/download/macos-26-20260722-484daf4e/AppleColorEmoji-Linux.ttf";
+
+fn validate_font(bytes: &[u8]) -> Result<String, String> {
+    let family = family_name(bytes).ok_or("The file has no readable font family.")?;
+    if family.eq_ignore_ascii_case("Segoe UI Emoji") {
+        return Err("This file shares the Windows emoji family name. Use the standalone Apple Color Emoji font.".into());
+    }
+    let base = if bytes.starts_with(b"ttcf") {
+        be32(bytes, 12).ok_or("Invalid font collection.")?
+    } else {
+        0
+    };
+    let table_count = be16(bytes, base + 4).ok_or("Invalid font table directory.")?;
+    let mut has_cmap = false;
+    let mut has_color = false;
+    for index in 0..table_count {
+        let record = base + 12 + index * 16;
+        let tag = bytes.get(record..record + 4).ok_or("Truncated font table directory.")?;
+        let offset = be32(bytes, record + 8).ok_or("Invalid font table offset.")?;
+        let length = be32(bytes, record + 12).ok_or("Invalid font table length.")?;
+        if length == 0 || offset.checked_add(length).is_none_or(|end| end > bytes.len()) {
+            continue;
+        }
+        has_cmap |= tag == b"cmap";
+        has_color |= tag == b"CBDT" || tag == b"sbix" || tag == b"COLR";
+    }
+    if !has_cmap || !has_color {
+        return Err("The file has no readable color emoji tables.".into());
+    }
+    Ok(family)
 }
 
-/// Where a downloaded font is stored.
-pub fn download_path() -> std::path::PathBuf {
-    font_dir().join("AppleColorEmoji.ttf")
-}
-
-const FONT_URL: &str =
-    "https://github.com/samuelngs/apple-emoji-ttf/releases/latest/download/AppleColorEmoji.ttf";
-
-/// Looks for an Apple emoji font file in the app folder: anything named like
-/// `*emoji*.ttf/.ttc/.otf`. Returns its family name and bytes.
-pub async fn find_font() -> Result<(String, Vec<u8>), String> {
-    let dir = font_dir();
-    let mut rd = tokio::fs::read_dir(&dir)
+async fn read_font(path: &std::path::Path) -> Result<(String, Vec<u8>), String> {
+    use tokio::io::AsyncReadExt;
+    let file = tokio::fs::File::open(path).await.map_err(|err| err.to_string())?;
+    let mut bytes = Vec::new();
+    file.take(MAX_FONT_BYTES + 1)
+        .read_to_end(&mut bytes)
         .await
-        .map_err(|_| "No emoji font found yet.".to_string())?;
-    while let Ok(Some(entry)) = rd.next_entry().await {
+        .map_err(|err| err.to_string())?;
+    if bytes.len() as u64 > MAX_FONT_BYTES {
+        return Err("Font file exceeds the 192 MiB limit.".into());
+    }
+    Ok((validate_font(&bytes)?, bytes))
+}
+
+/// Try the downloaded font first, then user-provided files in a stable order.
+pub async fn find_font() -> Result<(String, Vec<u8>), String> {
+    let dir = crate::config::dir();
+    let missing = "No emoji font found. Download it or put a color emoji font in the app folder.";
+    let mut entries = tokio::fs::read_dir(&dir).await.map_err(|err| {
+        if err.kind() == std::io::ErrorKind::NotFound { missing.into() } else { err.to_string() }
+    })?;
+    let mut candidates = Vec::new();
+    while let Some(entry) = entries.next_entry().await.map_err(|err| err.to_string())? {
         let name = entry.file_name().to_string_lossy().to_lowercase();
-        let is_font = name.ends_with(".ttf") || name.ends_with(".ttc") || name.ends_with(".otf");
-        if is_font && name.contains("emoji") {
-            let bytes = tokio::fs::read(entry.path()).await.map_err(|e| e.to_string())?;
-            let family = family_name(&bytes).ok_or("That file isn't a readable font.")?;
-            return Ok((family, bytes));
+        if name.contains("emoji") && [".ttf", ".ttc", ".otf"].iter().any(|ext| name.ends_with(*ext)) {
+            candidates.push(entry.path());
         }
     }
-    Err("No emoji font found yet.".into())
+    let preferred = dir.join(FONT_FILE);
+    candidates.sort_by(|a, b| (a != &preferred, a).cmp(&(b != &preferred, b)));
+    let mut first_error = None;
+    for path in candidates {
+        match read_font(&path).await {
+            Ok(font) => return Ok(font),
+            Err(err) => {
+                first_error.get_or_insert_with(|| {
+                    format!("{}: {err}", path.file_name().unwrap_or_default().to_string_lossy())
+                });
+            }
+        }
+    }
+    Err(first_error.unwrap_or_else(|| missing.into()))
 }
 
-/// Downloads the font to disk in chunks (it is large, so it never sits fully in memory).
-pub async fn download_font() -> Result<(), String> {
+/// Download to a temporary file. Only cache complete, validated fonts.
+pub async fn download_font() -> Result<(String, Vec<u8>), String> {
+    let dir = crate::config::dir();
+    tokio::fs::create_dir_all(&dir).await.map_err(|err| err.to_string())?;
+    let part = dir.join("AppleEmoji.download.part");
+    let result = download_to(&part, &dir.join(FONT_FILE)).await;
+    if result.is_err() {
+        let _ = tokio::fs::remove_file(&part).await;
+    }
+    result
+}
+
+async fn download_to(
+    part: &std::path::Path,
+    destination: &std::path::Path,
+) -> Result<(String, Vec<u8>), String> {
     use tokio::io::AsyncWriteExt;
-    let mut resp = reqwest::get(FONT_URL).await.map_err(|e| e.to_string())?;
-    if !resp.status().is_success() {
-        return Err(format!("download failed ({})", resp.status()));
+    let mut response = reqwest::Client::new()
+        .get(FONT_URL)
+        .timeout(std::time::Duration::from_secs(600))
+        .send()
+        .await
+        .and_then(reqwest::Response::error_for_status)
+        .map_err(|err| format!("Could not download the emoji font: {err}"))?;
+    let mut file = tokio::fs::File::create(part).await.map_err(|err| err.to_string())?;
+    let mut size = 0;
+    while let Some(chunk) = response.chunk().await.map_err(|err| err.to_string())? {
+        size += chunk.len() as u64;
+        if size > MAX_FONT_BYTES {
+            return Err("Downloaded font exceeds the 192 MiB limit.".into());
+        }
+        file.write_all(&chunk).await.map_err(|err| err.to_string())?;
     }
-    let _ = tokio::fs::create_dir_all(font_dir()).await;
-    let part = font_dir().join("AppleColorEmoji.part");
-    let mut f = tokio::fs::File::create(&part).await.map_err(|e| e.to_string())?;
-    while let Some(chunk) = resp.chunk().await.map_err(|e| e.to_string())? {
-        f.write_all(&chunk).await.map_err(|e| e.to_string())?;
-    }
-    f.flush().await.map_err(|e| e.to_string())?;
-    drop(f);
-    tokio::fs::rename(&part, download_path()).await.map_err(|e| e.to_string())
+    file.flush().await.map_err(|err| err.to_string())?;
+    drop(file);
+    let font = read_font(part).await?;
+    tokio::fs::rename(part, destination).await.map_err(|err| err.to_string())?;
+    Ok(font)
 }
 
 #[cfg(test)]
@@ -235,6 +316,16 @@ mod tests {
     fn text_symbols_need_selector() {
         assert!(emojis("© ™ ↔ ♥ 1 # *").is_empty());
         assert_eq!(emojis("❤️ ©️"), vec!["❤️", "©️"]);
+    }
+
+    #[test]
+    fn standalone_emoji_accepts_clusters_and_rejects_mixed_content() {
+        assert_eq!(standalone(" 👍🏽 ☠️ "), Some(vec!["👍🏽".into(), "☠️".into()]));
+        assert_eq!(standalone("🇪🇬").unwrap().len(), 1);
+        assert!(standalone("hello ☠️").is_none());
+        assert!(standalone("😂😂😂😂").is_none());
+        assert!(standalone("`☠️`").is_none());
+        assert!(standalone(" ").is_none());
     }
 
     #[test]
@@ -273,6 +364,14 @@ mod tests {
         assert_eq!(family_name(&fake_font("Apple Color Emoji", false)).as_deref(), Some("Apple Color Emoji"));
         assert_eq!(family_name(&fake_font("Apple Color Emoji", true)).as_deref(), Some("Apple Color Emoji"));
         assert_eq!(family_name(b"not a font"), None);
+    }
+
+    #[test]
+    fn rejects_name_collisions_and_fonts_without_color_tables() {
+        let duplicate = validate_font(&fake_font("Segoe UI Emoji", false)).unwrap_err();
+        assert!(duplicate.contains("family name"));
+        let incomplete = validate_font(&fake_font("Apple Color Emoji", true)).unwrap_err();
+        assert!(incomplete.contains("color emoji tables"));
     }
 
     #[test]

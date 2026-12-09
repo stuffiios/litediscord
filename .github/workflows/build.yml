@@ -16,3 +16,4 @@ jobs:
         with:
           name: discord-lite-windows
           path: target/release/discord-lite.exe
+      - run: cargo test --release --locked

@@ -7,7 +7,7 @@ use serde::Deserialize;
 use std::collections::HashMap;
 use std::sync::RwLock;
 use std::time::Duration;
-use sysinfo::{ProcessesToUpdate, System};
+use sysinfo::{ProcessRefreshKind, ProcessesToUpdate, System, UpdateKind};
 
 #[derive(Debug, Clone, PartialEq)]
 pub struct Detected {
@@ -83,7 +83,6 @@ const BUILTIN: &[(&str, &str, bool)] = &[
     ("powerpnt.exe", "Microsoft PowerPoint", false),
     ("musicbee.exe", "MusicBee", false),
     ("foobar2000.exe", "foobar2000", false),
-    ("spotify.exe", "Spotify", false),
     ("vlc.exe", "VLC media player", false),
     ("obs64.exe", "OBS Studio", false),
     ("blender.exe", "Blender", false),
@@ -229,9 +228,25 @@ pub async fn load_detectable() -> Option<Vec<u8>> {
 }
 
 fn pick<'a>(entries: &'a [Entry], path: &str) -> Option<&'a Entry> {
-    entries
-        .iter()
-        .find(|e| e.suffix.as_ref().is_none_or(|s| path.ends_with(s.as_str())))
+    entries.iter().rev()
+        .filter(|entry| entry.suffix.as_ref().is_none_or(|suffix| {
+            path == suffix || path.strip_suffix(suffix).is_some_and(|parent| parent.ends_with('/'))
+        }))
+        .max_by_key(|entry| entry.suffix.as_ref().map_or(0, String::len))
+}
+
+fn detected_match(local: Option<&Entry>, catalog: Option<&Entry>) -> Option<(Detected, bool)> {
+    let entry = local.or(catalog)?;
+    if [local, catalog].into_iter().flatten().any(|entry| entry.name.eq_ignore_ascii_case("Spotify")) {
+        return None;
+    }
+    let mut detected = entry.detected();
+    if let Some(catalog) = catalog {
+        let artwork = catalog.detected();
+        detected.app_id = artwork.app_id;
+        detected.icon_url = artwork.icon_url;
+    }
+    Some((detected, entry.is_game))
 }
 
 /// Finds a running game (preferred) or known app.
@@ -239,32 +254,38 @@ fn scan(local: &Table) -> Option<Detected> {
     let Ok(mut sys) = System::new() else {
         return None;
     };
-    sys.refresh_processes(ProcessesToUpdate::All, true);
+    sys.refresh_processes_specifics(
+        ProcessesToUpdate::All,
+        true,
+        ProcessRefreshKind::nothing().with_exe(UpdateKind::OnlyIfNotSet),
+    );
 
     let guard = DETECTABLE.read().ok();
     let detect = guard.as_ref().and_then(|g| g.as_ref());
 
-    let mut app: Option<Detected> = None;
+    let mut selected: Option<((bool, bool, u64), Detected)> = None;
     for process in sys.processes().values() {
         let name = process.name().to_string_lossy().to_lowercase();
+        if matches!(name.as_str(), "spotify.exe" | "spotify") {
+            continue;
+        }
         let path = process
             .exe()
             .map(|e| e.to_string_lossy().replace('\\', "/").to_lowercase())
             .unwrap_or_default();
-        let hit = local
-            .get(&name)
-            .and_then(|v| pick(v, &path))
-            .or_else(|| detect.and_then(|t| t.get(&name)).and_then(|v| pick(v, &path)));
-        if let Some(e) = hit {
-            let mut d = e.detected();
-            d.exe_path = process.exe().map(|x| x.to_string_lossy().to_string());
-            if e.is_game {
-                return Some(d);
+        let local_entry = local.get(&name).and_then(|entries| pick(entries, &path));
+        let catalog_entry = detect.and_then(|table| table.get(&name)).and_then(|entries| pick(entries, &path));
+        if let Some((mut activity, is_game)) = detected_match(local_entry, catalog_entry) {
+            activity.exe_path = process.exe().map(|exe| exe.to_string_lossy().into_owned());
+            let rank = (is_game, activity.exe_path.is_some(), process.start_time());
+            if selected.as_ref().is_none_or(|(best, current)| {
+                rank > *best || (rank == *best && activity.name < current.name)
+            }) {
+                selected = Some((rank, activity));
             }
-            app.get_or_insert(d);
         }
     }
-    app
+    selected.map(|(_, activity)| activity)
 }
 
 /// Emits the currently detected game/app every 15 seconds.
@@ -321,6 +342,27 @@ mod tests {
             Some("https://cdn.discordapp.com/app-icons/100/abc123.png?size=64")
         );
         assert!(t["deep.exe"][0].detected().icon_url.is_none());
+    }
+
+    #[test]
+    fn local_name_can_use_catalog_artwork() {
+        let table = parse_detectable(SAMPLE.as_bytes()).unwrap();
+        let local = entry("Custom display name", false);
+        let (matched, is_game) = detected_match(Some(&local), Some(&table["void stranger.exe"][0])).unwrap();
+        assert_eq!(matched.name, "Custom display name");
+        assert_eq!(matched.app_id.as_deref(), Some("100"));
+        assert!(matched.icon_url.is_some());
+        assert!(!is_game);
+        assert!(pick(&table["deep.exe"], "c:/testbin/win64/deep.exe").is_none());
+    }
+
+    #[test]
+    fn spotify_is_not_reported_from_the_catalog_or_local_overrides() {
+        let spotify = entry("Spotify", false);
+        let override_name = entry("Custom name", false);
+        assert!(detected_match(None, Some(&spotify)).is_none());
+        assert!(detected_match(Some(&override_name), Some(&spotify)).is_none());
+        assert!(detected_match(Some(&spotify), None).is_none());
     }
 
     #[test]
