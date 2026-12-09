@@ -32,15 +32,21 @@ pub struct PinsPage {
 pub struct Api {
     client: reqwest::Client,
     token: String,
+    bot: bool,
 }
 
 impl Api {
-    pub fn new(token: String) -> Self {
+    pub fn new(token: String, bot: bool) -> Self {
         let client = reqwest::Client::builder()
             .user_agent("discord-lite/0.1 (unofficial client)")
             .build()
             .expect("http client");
-        Self { client, token }
+        let token = if bot { format!("Bot {token}") } else { token };
+        Self { client, token, bot }
+    }
+
+    pub fn is_bot(&self) -> bool {
+        self.bot
     }
 
     async fn get<T: DeserializeOwned>(&self, path: &str) -> Result<T> {
@@ -250,6 +256,10 @@ impl Api {
     }
 
     pub async fn profile(&self, user: &str) -> Result<crate::model::Profile> {
+        if self.bot {
+            let user: serde_json::Value = self.get(&format!("/users/{user}")).await?;
+            return Ok(crate::model::Profile::from_json(&serde_json::json!({"user": user})));
+        }
         let v: serde_json::Value = self
             .get(&format!("/users/{user}/profile?with_mutual_guilds=true&with_mutual_friends_count=true"))
             .await?;

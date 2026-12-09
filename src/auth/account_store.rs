@@ -3,6 +3,8 @@ use serde::{Deserialize, Serialize};
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct SavedAccount {
     pub user: crate::model::User,
+    #[serde(default)]
+    pub bot: bool,
     pub label: String,
     pub last_used: i64,
     pub token_valid: bool,
@@ -115,6 +117,7 @@ mod tests {
             active_user_id: Some("42".to_owned()),
             accounts: vec![SavedAccount {
                 user: serde_json::from_value(serde_json::json!({"id":"42","username":"alt"})).unwrap(),
+                bot: false,
                 label: "Alt".to_owned(),
                 last_used: 100,
                 token_valid: true,

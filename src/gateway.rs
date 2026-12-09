@@ -136,10 +136,10 @@ pub enum GatewayEvent {
 }
 
 /// A self-reconnecting gateway connection exposed as a stream of events.
-pub fn connect(token: String) -> impl Stream<Item = GatewayEvent> {
+pub fn connect(token: String, bot: bool) -> impl Stream<Item = GatewayEvent> {
     iced::stream::channel(256, async move |mut out| {
         loop {
-            let reason = match session(GATEWAY_URL, &token, &mut out).await {
+            let reason = match session(GATEWAY_URL, &token, bot, &mut out).await {
                 Ok(()) => "connection closed".to_string(),
                 Err(e) => e.to_string(),
             };
@@ -168,9 +168,26 @@ fn presence(activity: &Option<Activity>, status: &str) -> Value {
     json!({ "since": null, "activities": activities, "status": status, "afk": false })
 }
 
+fn identify_payload(token: &str, bot: bool) -> Value {
+    let mut identify = json!({
+        "op": 2,
+        "d": {
+            "token": token,
+            "properties": { "os": "windows", "browser": "discord-lite", "device": "discord-lite" },
+            "presence": presence(&None, "online"),
+        }
+    });
+    if bot {
+        // Guilds, guild voice states, guild messages, reactions, and typing.
+        identify["d"]["intents"] = json!((1 << 0) | (1 << 7) | (1 << 9) | (1 << 10) | (1 << 11));
+    }
+    identify
+}
+
 async fn session(
     url: &str,
     token: &str,
+    bot: bool,
     out: &mut futures::channel::mpsc::Sender<GatewayEvent>,
 ) -> Result<()> {
     let (ws, _) = connect_async(url).await?;
@@ -187,16 +204,7 @@ async fn session(
             .ok_or_else(|| anyhow!("missing heartbeat interval"))?,
     );
 
-    // 2. Identify
-    let identify = json!({
-        "op": 2,
-        "d": {
-            "token": token,
-            "properties": { "os": "windows", "browser": "discord-lite", "device": "discord-lite" },
-            "presence": presence(&None, "online"),
-        }
-    });
-    write.send(Ws::text(identify.to_string())).await?;
+    write.send(Ws::text(identify_payload(token, bot).to_string())).await?;
 
     let (tx, mut rx) = mpsc::channel::<GatewayCommand>(16);
     let _ = out.send(GatewayEvent::Connected(tx)).await;
@@ -512,6 +520,15 @@ mod tests {
     use super::*;
 
     #[test]
+    fn bot_identify_requests_voice_events_with_raw_token() {
+        let bot = identify_payload("example-token", true);
+        assert_eq!(bot["d"]["token"], "example-token");
+        assert_ne!(bot["d"]["intents"].as_u64().unwrap() & (1 << 7), 0);
+        assert_eq!(bot["d"]["intents"].as_u64().unwrap() & (1 << 15), 0);
+        assert!(identify_payload("example-token", false)["d"].get("intents").is_none());
+    }
+
+    #[test]
     fn parses_voice_states() {
         let d = json!({"user_id":"5","guild_id":"9","channel_id":"7","self_mute":true,"self_stream":true,
             "member":{"nick":"Zed","avatar":"server_hash","user":{"id":"5","username":"z","avatar":"user_hash"}}});
@@ -630,7 +647,7 @@ mod tests {
         let (tx, mut rx) = futures::channel::mpsc::channel(16);
         let client = tokio::spawn(async move {
             let mut tx = tx;
-            let _ = session(&url, "secret-token", &mut tx).await;
+            let _ = session(&url, "secret-token", false, &mut tx).await;
         });
 
         let mut got_message = false;

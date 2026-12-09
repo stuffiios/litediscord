@@ -20,6 +20,9 @@ impl Drop for ScreenShare {
 
 impl App {
     pub(super) fn toggle_screen_share(&mut self) -> Task<Msg> {
+        if self.bot_session() {
+            return Task::none();
+        }
         self.screen_share_error = None;
         if self.screen_share.is_some() {
             self.stop_screen_share();

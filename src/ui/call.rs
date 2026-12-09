@@ -163,7 +163,11 @@ impl App {
         let controls = if self.voice_joined {
             let title = if self.screen_preview.is_some() { "Stop local preview" } else { "Local preview" };
             let share = if self.screen_share.is_some() { "Stop sharing" } else { "Share primary screen" };
-            let controls = controls.push(self.call_button(share, Msg::ToggleScreenShare));
+            let controls = if self.bot_session() {
+                controls
+            } else {
+                controls.push(self.call_button(share, Msg::ToggleScreenShare))
+            };
             if self.screen_share.is_none() {
                 controls.push(self.call_button(title, Msg::ToggleScreenPreview))
             } else {

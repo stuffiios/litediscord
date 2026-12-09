@@ -387,6 +387,7 @@ enum Msg {
     WindowUnfocused,
     VoiceTalkKey(audio::TalkKey, bool),
     TokenChanged(String),
+    BotLoginToggled(bool),
     RememberToggled(bool),
     Login,
     Loaded(Result<Bootstrap, String>),
@@ -619,6 +620,7 @@ struct App {
     #[cfg(windows)]
     window_id: Option<iced::window::Id>,
     token_input: String,
+    bot_login: bool,
     remember: bool,
     accounts: account_store::AccountStore,
     account_store_unreadable: bool,
@@ -857,6 +859,7 @@ impl App {
             #[cfg(windows)]
             window_id: None,
             token_input: String::new(),
+            bot_login: false,
             remember: cfg!(windows) && migrate_token,
             accounts: account_store::AccountStore::default(),
             account_store_unreadable: false,
@@ -1036,7 +1039,7 @@ impl App {
             }
         }
         let task = if let Some(token) = saved.filter(|token| !token.trim().is_empty()) {
-            app.start_login(token)
+            app.start_login(token, false)
         } else if let Some(id) = app.accounts.active_user_id.clone().filter(|id| {
             app.accounts.accounts.iter().any(|account| account.user.id == *id && account.token_valid)
         }) {
@@ -1494,13 +1497,22 @@ impl App {
         self.account_notice = None;
     }
 
-    fn start_login(&mut self, token: String) -> Task<Msg> {
-        let token = token.trim().trim_matches('"').to_string();
+    fn bot_session(&self) -> bool {
+        self.api.as_ref().is_some_and(Api::is_bot)
+    }
+
+    fn start_login(&mut self, token: String, bot: bool) -> Task<Msg> {
+        let token = token.trim().trim_matches('"').trim();
+        let (token, bot) = match token.split_once(' ') {
+            Some((prefix, raw)) if prefix.eq_ignore_ascii_case("bot") => (raw.trim(), true),
+            _ => (token, bot),
+        };
+        let token = token.to_owned();
         if token.is_empty() || token.len() > 512 || !token.bytes().all(|byte| byte.is_ascii_graphic()) {
             self.account_error = Some("Enter a valid token without spaces.".into());
             return Task::none();
         }
-        let api = Api::new(token.clone());
+        let api = Api::new(token.clone(), bot);
         self.login_secret = Some(token);
         self.login_candidate = Some(api.clone());
         self.account_busy = true;
@@ -1778,6 +1790,9 @@ impl App {
 
     /// Ask Discord for the member list of the server this channel belongs to.
     fn subscribe_members(&self, ch: &Channel) {
+        if self.bot_session() {
+            return;
+        }
         if let (Section::Guild(g), Some(gw)) = (&self.section, &self.gw) {
             if ch.is_text() {
                 let _ = gw.try_send(GatewayCommand::SubscribeMembers {
@@ -1946,6 +1961,10 @@ impl App {
     }
 
     fn join_voice(&mut self, target: VoiceSession) -> Task<Msg> {
+        if self.bot_session() && target.guild_id.is_none() {
+            self.voice_error = Some("Bots can join server voice channels.".into());
+            return Task::none();
+        }
         if self.voice.as_ref().is_some_and(|call| call.channel.id == target.channel.id) {
             return Task::none();
         }
@@ -2043,6 +2062,9 @@ impl App {
     }
 
     fn send_activity(&self) {
+        if self.bot_session() {
+            return;
+        }
         if let Some(gw) = &self.gw {
             let custom = self.setting("custom_rpc").trim();
             let activity = if self.on("custom_rpc") && !custom.is_empty() {
@@ -2360,6 +2382,11 @@ impl App {
             }
             Msg::TokenChanged(t) if !self.account_busy => self.token_input = t,
             Msg::TokenChanged(_) => {}
+            Msg::BotLoginToggled(bot) if !self.account_busy && self.account_target.is_none() => {
+                self.bot_login = bot;
+                self.account_error = None;
+            }
+            Msg::BotLoginToggled(_) => {}
             Msg::RememberToggled(v) => self.remember = cfg!(windows) && v,
             Msg::SessionEvent(..) => {}
             Msg::ManageAccounts if !self.account_busy => {
@@ -2372,6 +2399,7 @@ impl App {
             Msg::CloseAccounts if !self.account_busy => self.close_account_manager(),
             Msg::AddAccount if !self.account_busy => {
                 self.token_input.clear();
+                self.bot_login = false;
                 self.account_show_token = false;
                 self.account_open = true;
                 self.account_adding = true;
@@ -2386,8 +2414,10 @@ impl App {
                 self.account_adding = true;
                 self.account_target = Some(id.clone());
                 self.account_error = None;
-                self.account_label = self.accounts.accounts.iter().find(|account| account.user.id == id)
-                    .map(|account| account.label.clone()).unwrap_or_default();
+                if let Some(account) = self.accounts.accounts.iter().find(|account| account.user.id == id) {
+                    self.account_label = account.label.clone();
+                    self.bot_login = account.bot;
+                }
             }
             Msg::RemoveSavedAccount(id) if !self.account_busy => {
                 let active = self.me.as_ref().is_some_and(|user| user.id == id);
@@ -2406,7 +2436,7 @@ impl App {
                     self.account_error = Some("Paste your account token first.".into());
                 } else {
                     let token = std::mem::take(&mut self.token_input);
-                    return self.start_login(token);
+                    return self.start_login(token, self.bot_login);
                 }
             }
             Msg::Loaded(Ok(b)) => {
@@ -2419,7 +2449,7 @@ impl App {
                     return Task::none();
                 }
                 if cfg!(windows) && (self.remember || self.account_adding || self.account_target.is_some())
-                    && !self.save_login(&b.me, &token)
+                    && !self.save_login(&b.me, &token, api.is_bot())
                 {
                     if self.phase == Phase::Loading { self.phase = Phase::Login; }
                     return Task::none();
@@ -2447,11 +2477,11 @@ impl App {
                 self.section = Section::Home;
                 self.save_config();
                 let friends = match self.api.clone() {
-                    Some(api) => Task::perform(
+                    Some(api) if !api.is_bot() => Task::perform(
                         async move { api.friends().await.map_err(|e| e.to_string()) },
                         Msg::FriendsLoaded,
                     ),
-                    None => Task::none(),
+                    _ => Task::none(),
                 };
                 let font = self.load_emoji_font();
                 let notice = if self.account_notice.is_some() {
@@ -4133,7 +4163,9 @@ impl App {
         if self.phase == Phase::Ready {
             if let Some(token) = &self.token {
                 subs.push(
-                    Subscription::run_with(token.clone(), |t| gateway::connect(t.clone()))
+                    Subscription::run_with((token.clone(), self.bot_session()), |(token, bot)| {
+                        gateway::connect(token.clone(), *bot)
+                    })
                         .with(self.session_epoch)
                         .map(|(epoch, event)| Msg::SessionEvent(epoch, Box::new(Msg::Gateway(event)))),
                 );
@@ -4409,17 +4441,23 @@ impl App {
             .width(Length::Fixed(440.0))
             .push(text("Discord Lite").size(ts(28.0)).font(bold()).color(p.text_header))
             .push(
-                text("Paste your account token to sign in.")
+                text("Paste your account or bot token to sign in.")
                     .size(ts(14.0))
                     .color(p.text_muted),
             )
             .push(
-                text_input("Account token", &self.token_input)
+                text_input(if self.bot_login { "Bot token" } else { "Account token" }, &self.token_input)
                     .secure(true)
                     .on_input(Msg::TokenChanged)
                     .on_submit(Msg::Login)
                     .padding(10)
                     .style(input_style(p)),
+            )
+            .push(
+                checkbox(self.bot_login)
+                    .label("Sign in as a bot")
+                    .on_toggle(Msg::BotLoginToggled)
+                    .text_size(14),
             )
             .push(
                 checkbox(cfg!(windows) && self.remember)
@@ -4501,6 +4539,16 @@ impl App {
                 return stage;
             }
             self.chat()
+        } else if self.section == Section::Home && self.bot_session() {
+            let p = self.palette;
+            container(column![
+                text("Bot account").size(ts(22.0)).font(bold()).color(p.text_header),
+                text(if self.guilds.is_empty() {
+                    "Invite this bot to a server to browse its channels and join voice."
+                } else {
+                    "Select a server to browse its channels or join voice."
+                }).size(ts(14.0)).color(p.text_muted),
+            ].spacing(8)).padding(20).center(Length::Fill).style(bg(p.bg_primary)).into()
         } else if self.section == Section::Home && self.show_friends {
             self.friends_view()
         } else {
@@ -4611,6 +4659,10 @@ impl App {
 
     fn home_sidebar(&self) -> Element<'_, Msg> {
         let p = self.palette;
+        if self.bot_session() {
+            return column![workspace_header(text("Bot account").font(semibold()).color(p.text_header),
+                p.bg_secondary, p.border_subtle), Space::new().height(Length::Fill)].into();
+        }
         let search = workspace_header(
             button(container(row![
                 icons::icon(icons::Icon::Search, 14.0, p.text_muted),
@@ -5132,7 +5184,7 @@ impl App {
             .unwrap_or_default();
         let connected = self.gw.is_some();
 
-        let subtitle: Element<'_, Msg> = match self.current_activity() {
+        let subtitle: Element<'_, Msg> = match self.current_activity().filter(|_| !self.bot_session()) {
             Some((name, detected)) => row![
                 self.activity_icon(name, detected, 16.0),
                 text(format!("Playing {name}")).size(ts(12.0)).color(p.status_online),
@@ -5141,7 +5193,7 @@ impl App {
             .align_y(Alignment::Center)
             .into(),
             None => text(if connected {
-                status_label(&self.my_status).to_string()
+                if self.bot_session() { "Bot account".into() } else { status_label(&self.my_status).to_string() }
             } else {
                 self.gw_status.clone()
             })
@@ -7136,7 +7188,7 @@ impl App {
 async fn bootstrap(api: Api) -> Result<Bootstrap, String> {
     let me = api.me().await.map_err(|e| e.to_string())?;
     let guilds = api.guilds().await.map_err(|e| e.to_string())?;
-    let dms = api.dms().await.unwrap_or_default();
+    let dms = if api.is_bot() { Vec::new() } else { api.dms().await.unwrap_or_default() };
     Ok(Bootstrap { me, guilds, dms })
 }
 

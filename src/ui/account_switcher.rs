@@ -8,6 +8,7 @@ impl App {
         self.account_show_token = false;
         self.account_label.clear();
         self.token_input.clear();
+        self.bot_login = false;
     }
 
     pub(super) fn switch_account(&mut self, id: String) -> Task<Msg> {
@@ -15,7 +16,10 @@ impl App {
         self.account_target = Some(id.clone());
         self.account_error = None;
         match account_store::get(&id) {
-            Ok(Some(token)) => self.start_login(token),
+            Ok(Some(token)) => {
+                let bot = self.accounts.accounts.iter().any(|account| account.user.id == id && account.bot);
+                self.start_login(token, bot)
+            }
             Ok(None) => {
                 if let Some(account) = self.accounts.accounts.iter_mut().find(|a| a.user.id == id) {
                     account.token_valid = false;
@@ -31,7 +35,7 @@ impl App {
         }
     }
 
-    pub(super) fn save_login(&mut self, user: &User, token: &str) -> bool {
+    pub(super) fn save_login(&mut self, user: &User, token: &str, bot: bool) -> bool {
         if self.account_store_unreadable {
             self.account_error = Some("Saved accounts couldn't be read. Sign in without saving to continue.".into());
             return false;
@@ -45,6 +49,7 @@ impl App {
         let previous_label = existing.map(|index| next.accounts.remove(index).label).unwrap_or_default();
         next.accounts.insert(0, account_store::SavedAccount {
             user: user.clone(),
+            bot,
             label: if self.account_adding { self.account_label.trim().to_owned() } else { previous_label },
             last_used: Local::now().timestamp(),
             token_valid: true,
@@ -113,10 +118,15 @@ impl App {
             content = content.push(text(error).size(ts(13.0)).color(p.status_dnd));
         }
         if self.account_adding {
-            let token = text_input("Account token", &self.token_input)
+            let token = text_input(if self.bot_login { "Bot token" } else { "Account token" }, &self.token_input)
                 .secure(!self.account_show_token).on_input(Msg::TokenChanged)
                 .on_submit(Msg::Login).padding(9).style(input_style(p));
             content = content
+                .push(if self.account_target.is_none() {
+                    checkbox(self.bot_login).label("Sign in as a bot").on_toggle(Msg::BotLoginToggled)
+                } else {
+                    checkbox(self.bot_login).label("Sign in as a bot")
+                })
                 .push(section_label("Authentication token", p.text_muted))
                 .push(iced::widget::row![
                     token,
@@ -141,7 +151,7 @@ impl App {
                 let id = &account.user.id;
                 let active = self.me.as_ref().is_some_and(|user| &user.id == id);
                 let subtitle = if account.token_valid {
-                    format!("@{}", account.user.username)
+                    format!("@{}{}", account.user.username, if account.bot { " · Bot" } else { "" })
                 } else { "Session expired or missing".to_owned() };
                 let name = if account.label.is_empty() { account.user.display().to_owned() }
                     else { format!("{} · {}", account.user.display(), account.label) };
